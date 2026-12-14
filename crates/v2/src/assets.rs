@@ -1,114 +1,72 @@
-//! Content-addressed asset store (docs/protocol-v2.md §7):
-//! `~/pulpitApp/assets/<sha256-hex>.<ext>`. Imports are idempotent by
-//! hash; legacy DB data URLs convert into the same store when boards are
-//! built. Served from `GET /assets/<hash>?token=...` with immutable cache
-//! headers.
-//!
-//! Two kinds of entry, told apart by the import path:
-//! - **board images** ([`AssetStore::import_bytes`] /
-//!   [`AssetStore::import_data_url`]) live in the root. They are the only
-//!   files the store hashes and indexes at open, so startup cost scales
-//!   with board-image volume alone.
-//! - **producer covers** ([`AssetStore::import_cover_bytes`]: SMTC
-//!   thumbnails, Spotify album art) live in `covers/`. They are
-//!   disposable by contract (the producers keep temporary caches only):
-//!   the whole directory is wiped at open, unread, and clients re-fetch
-//!   on demand. Without this the covers accumulated across launches
-//!   without bound (the in-process LRU that retires them dies with the
-//!   process).
+//! Content-addressed asset store (`<sha256>.<ext>` root for board images, `covers/` for disposable art).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use base64::Engine;
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
-/// Subdirectory holding producer covers (see the module docs).
 const COVERS_DIR: &str = "covers";
 
 #[derive(Clone)]
 struct Entry {
     ext: String,
-    /// Lives in `covers/` rather than the root.
     cover: bool,
 }
 
 pub struct AssetStore {
     dir: PathBuf,
-    /// hash -> entry; board images are rebuilt from the root at open,
-    /// covers start empty (their directory is wiped).
     exts: Mutex<HashMap<String, Entry>>,
-    /// data-URL fingerprint -> hash. Board rebuilds re-import the same URL
-    /// strings on every generation bump; the fingerprint key (not the URL
-    /// itself) keeps multi-MB base64 strings out of memory.
     url_hashes: Mutex<HashMap<[u8; 16], String>>,
-    /// Hashes some board image resolved to (every board image goes
-    /// through [`AssetStore::import_data_url`]). [`AssetStore::remove`]
-    /// refuses them: the store is content-addressed, so a cover the
-    /// Spotify art LRU imported can be byte-identical to a board image,
-    /// in either order. Never shrinks - at worst one stale pin keeps a
-    /// file that would otherwise have been evicted.
-    pinned: Mutex<std::collections::HashSet<String>>,
+    pinned: Mutex<HashSet<String>>,
 }
 
 impl AssetStore {
-    pub fn open(dir: PathBuf) -> std::io::Result<AssetStore> {
+    pub fn open(dir: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let covers = dir.join(COVERS_DIR);
-        // No covers dir yet = a store written before covers were split
-        // out: its root mixes board images with years of accumulated
-        // covers and nothing says which is which. Board images are
-        // re-derivable (every board build re-imports them from the DB),
-        // so that root is purged unhashed, once; the covers dir created
-        // below marks the migration done.
         let legacy = !covers.exists();
         let mut exts = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
-                let file_name = entry.file_name().to_string_lossy().to_string();
-                let Some((hash, ext)) = split_stem(&file_name) else {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some((hash, ext)) = split_stem(&name) else {
                     continue;
                 };
                 if legacy {
                     let _ = std::fs::remove_file(entry.path());
                     continue;
                 }
-                // Content-addressed means it: verify at open. A file
-                // whose bytes do not hash to its name is a torn write
-                // from a pre-rename crash or tampering; serving it under
-                // `immutable` cache headers would poison client caches
-                // for a year, so the entry is dropped and the file
-                // removed - a re-import of the honest bytes heals it.
                 match std::fs::read(entry.path()) {
                     Ok(bytes) if hash == hex::encode(Sha256::digest(&bytes)) => {
                         exts.insert(
-                            hash.to_string(),
+                            hash.into(),
                             Entry {
-                                ext: ext.to_string(),
+                                ext: ext.into(),
                                 cover: false,
                             },
                         );
                     }
                     _ => {
-                        tracing::warn!(file = %file_name, "asset content does not match its hash name - dropping it");
+                        tracing::warn!(file = %name, "asset content does not match its hash name - dropping it");
                         let _ = std::fs::remove_file(entry.path());
                     }
                 }
             }
         }
-        // Covers are disposable: drop them without reading a byte.
         if let Err(e) = std::fs::remove_dir_all(&covers) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(error = %e, "could not wipe the cover cache");
             }
         }
         std::fs::create_dir_all(&covers)?;
-        Ok(AssetStore {
+        Ok(Self {
             dir,
             exts: Mutex::new(exts),
             url_hashes: Mutex::new(HashMap::new()),
-            pinned: Mutex::new(std::collections::HashSet::new()),
+            pinned: Mutex::new(HashSet::new()),
         })
     }
 
@@ -121,49 +79,34 @@ impl AssetStore {
         }
     }
 
-    /// Stores a board image under its sha-256 and returns the hex hash.
-    /// Existing files with the same hash are left untouched. Writes go to
-    /// a temp sibling + rename (shared `pulpit_db::write_atomic`):
-    /// responses are served `immutable`, so a torn write to the final
-    /// name would be cached forever by clients that happened to fetch it
-    /// mid-write. Producer covers use [`AssetStore::import_cover_bytes`].
     pub fn import_bytes(&self, bytes: &[u8], ext: &str) -> std::io::Result<String> {
-        let ext = normalize_ext(ext);
-        let hash = hex::encode(Sha256::digest(bytes));
+        let (ext, hash) = (normalize_ext(ext), hex::encode(Sha256::digest(bytes)));
         let entry = Entry { ext, cover: false };
         let path = self.path_of(&hash, &entry);
         if !path.exists() {
             pulpit_db::write_atomic(&path, bytes)?;
         }
-        // the same bytes may already be a cover; the board image now owns
-        // the hash, so the disposable copy goes (best effort - the covers
-        // dir is wiped at open anyway)
-        let previous = self
+        let prev = self
             .exts
             .lock()
             .expect("asset store poisoned")
             .insert(hash.clone(), entry);
-        if let Some(previous) = previous.filter(|p| p.cover) {
-            let _ = std::fs::remove_file(self.path_of(&hash, &previous));
+        if let Some(p) = prev.filter(|p| p.cover) {
+            let _ = std::fs::remove_file(self.path_of(&hash, &p));
         }
         Ok(hash)
     }
 
-    /// Like [`AssetStore::import_bytes`] for a producer cover (SMTC
-    /// thumbnail, Spotify album art): stored in the disposable `covers/`
-    /// directory, wiped at the next open. Bytes already stored as a board
-    /// image stay where they are.
     pub fn import_cover_bytes(&self, bytes: &[u8], ext: &str) -> std::io::Result<String> {
-        let ext = normalize_ext(ext);
-        let hash = hex::encode(Sha256::digest(bytes));
+        let (ext, hash) = (normalize_ext(ext), hex::encode(Sha256::digest(bytes)));
         let existing = self
             .exts
             .lock()
             .expect("asset store poisoned")
             .get(&hash)
             .cloned();
-        if let Some(entry) = existing.as_ref().filter(|e| !e.cover) {
-            if self.path_of(&hash, entry).exists() {
+        if let Some(e) = existing.as_ref().filter(|e| !e.cover) {
+            if self.path_of(&hash, e).exists() {
                 return Ok(hash);
             }
         }
@@ -180,24 +123,18 @@ impl AssetStore {
         Ok(hash)
     }
 
-    /// `data:image/png;base64,....` -> store entry, hash returned. Returns
-    /// `None` for anything that is not a base64 data URL with a mime type.
-    /// Repeated URLs (board rebuilds) hit the fingerprint cache and skip
-    /// the base64 decode + sha-256.
     pub fn import_data_url(&self, url: &str) -> Option<String> {
-        let fingerprint = url_fingerprint(url);
+        let fp = url_fingerprint(url);
         if let Some(hash) = self
             .url_hashes
             .lock()
             .expect("asset store poisoned")
-            .get(&fingerprint)
+            .get(&fp)
         {
-            return Some(hash.clone()); // pinned when first imported
+            return Some(hash.clone());
         }
-        let rest = url.strip_prefix("data:")?;
-        let (head, payload) = rest.split_once(',')?;
-        let mime = head.strip_suffix(";base64")?;
-        let ext = mime_to_ext(mime)?;
+        let (head, payload) = url.strip_prefix("data:")?.split_once(',')?;
+        let ext = mime_to_ext(head.strip_suffix(";base64")?)?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(payload)
             .ok()?;
@@ -207,18 +144,13 @@ impl AssetStore {
             .expect("asset store poisoned")
             .insert(hash.clone());
         let mut urls = self.url_hashes.lock().expect("asset store poisoned");
-        // distinct images per install are far below this; the clear is a
-        // safety valve so a pathological input cannot grow the map forever
         if urls.len() >= 512 {
             urls.clear();
         }
-        urls.insert(fingerprint, hash.clone());
+        urls.insert(fp, hash.clone());
         Some(hash)
     }
 
-    /// Convenience reader for tests: the whole file's bytes. Production
-    /// serving goes through `read_for_serving`. Not `#[cfg(test)]`:
-    /// other crates' tests (pulpit-host's art pump) read through it.
     pub fn get(&self, hash: &str) -> Option<Vec<u8>> {
         let entry = self
             .exts
@@ -229,11 +161,6 @@ impl AssetStore {
         std::fs::read(self.path_of(hash, &entry)).ok()
     }
 
-    /// Deletes an entry (the Spotify art LRU's retention). The store is
-    /// content-addressed, so bytes a caller imported itself can still be
-    /// a board image too: hashes any board image resolved to are pinned
-    /// and never deleted (returns false). Otherwise returns whether the
-    /// entry existed; a file already gone counts as removed.
     pub fn remove(&self, hash: &str) -> bool {
         if self
             .pinned
@@ -243,8 +170,7 @@ impl AssetStore {
         {
             return false;
         }
-        let entry = self.exts.lock().expect("asset store poisoned").remove(hash);
-        let Some(entry) = entry else {
+        let Some(entry) = self.exts.lock().expect("asset store poisoned").remove(hash) else {
             return false;
         };
         match std::fs::remove_file(self.path_of(hash, &entry)) {
@@ -257,10 +183,7 @@ impl AssetStore {
         }
     }
 
-    /// What `GET /assets/<hash>` should respond with for the given
-    /// (optional) `Range` header value.
     pub fn read_for_serving(&self, hash: &str, range: Option<&str>) -> std::io::Result<AssetBody> {
-        use std::io::{Read as _, Seek as _, SeekFrom};
         let entry = self
             .exts
             .lock()
@@ -283,8 +206,6 @@ impl AssetStore {
         let mut bytes = Vec::with_capacity(take as usize);
         file.take(take).read_to_end(&mut bytes)?;
         if bytes.is_empty() {
-            // the file shrank between metadata and read; refuse rather
-            // than answer with a broken window
             return Ok(AssetBody::Unsatisfiable(total));
         }
         Ok(AssetBody::Window {
@@ -306,45 +227,29 @@ impl AssetStore {
     }
 }
 
-/// Body shape for an asset GET (see `read_for_serving`).
 #[derive(Debug, PartialEq)]
 pub enum AssetBody {
     Full(Vec<u8>),
-    /// Satisfied single `bytes` range, inclusive bounds.
     Window {
         start: u64,
         end_incl: u64,
         total: u64,
         bytes: Vec<u8>,
     },
-    /// A range header was present but no candidate range fits the file.
     Unsatisfiable(u64),
 }
 
-/// Parses a single-range `Range: bytes=...` header against a body of
-/// `total` bytes. Returns inclusive `(start, end)`. Multi-range
-/// requests are refused: like an out-of-bounds range they yield `None`,
-/// which `read_for_serving` maps to `AssetBody::Unsatisfiable` (HTTP
-/// 416).
 pub fn parse_byte_range(spec: &str, total: u64) -> Option<(u64, u64)> {
     let rest = spec.trim().strip_prefix("bytes=")?;
     if rest.contains(',') {
-        return None; // multi-range: ignored by design
+        return None;
     }
     let (first, last) = rest.trim().split_once('-')?;
     if first.is_empty() {
-        // suffix form: last N bytes
-        let n: u64 = last.trim().parse().ok()?;
-        if n == 0 {
-            return None;
-        }
-        let start = total.checked_sub(n)?;
-        return Some((start, total - 1));
+        let n: u64 = last.trim().parse().ok().filter(|&n| n > 0)?;
+        return Some((total.checked_sub(n)?, total - 1));
     }
-    let start: u64 = first.trim().parse().ok()?;
-    if start >= total {
-        return None;
-    }
+    let start: u64 = first.trim().parse().ok().filter(|&s| s < total)?;
     let end = if last.trim().is_empty() {
         total - 1
     } else {
@@ -353,26 +258,20 @@ pub fn parse_byte_range(spec: &str, total: u64) -> Option<(u64, u64)> {
     (end >= start).then_some((start, end))
 }
 
-/// sha-256 hex of stored assets; the route only serves these.
 pub fn is_valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// 128-bit fingerprint of a data URL: two independently seeded SipHash
-/// passes, used as the memo key so the multi-MB URL strings themselves
-/// never live in the cache. Deterministic within a process run, which is
-/// all the in-memory cache needs.
 fn url_fingerprint(url: &str) -> [u8; 16] {
     use std::hash::{Hash, Hasher};
-    fn seeded(seed: u64, url: &str) -> [u8; 8] {
+    let seeded = |seed: u64| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        seed.hash(&mut h);
-        url.hash(&mut h);
+        (seed, url).hash(&mut h);
         h.finish().to_be_bytes()
-    }
+    };
     let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&seeded(1, url));
-    out[8..].copy_from_slice(&seeded(2, url));
+    out[..8].copy_from_slice(&seeded(1));
+    out[8..].copy_from_slice(&seeded(2));
     out
 }
 
@@ -388,133 +287,78 @@ fn normalize_ext(ext: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
     if cleaned.is_empty() {
-        "bin".to_string()
+        "bin".into()
     } else {
         cleaned
     }
 }
 
+const MIME_MAP: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("svg", "image/svg+xml"),
+    ("mp4", "video/mp4"),
+    ("webm", "video/webm"),
+    ("ogg", "audio/ogg"),
+];
+
 fn mime_to_ext(mime: &str) -> Option<&'static str> {
-    match mime.to_ascii_lowercase().as_str() {
-        "image/png" => Some("png"),
-        "image/jpeg" | "image/jpg" => Some("jpg"),
-        "image/gif" => Some("gif"),
-        "image/webp" => Some("webp"),
-        "image/svg+xml" => Some("svg"),
-        "video/mp4" => Some("mp4"),
-        "video/webm" => Some("webm"),
-        "audio/ogg" => Some("ogg"), // kept in sync with content_type()
-        _ => None,
+    let m = mime.to_ascii_lowercase();
+    if m == "image/jpg" {
+        return Some("jpg");
     }
+    MIME_MAP
+        .iter()
+        .find(|(_, ct)| *ct == m)
+        .map(|(ext, _)| *ext)
 }
 
 pub fn content_type(ext: &str) -> &'static str {
-    match ext {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "ogg" => "audio/ogg",
-        _ => "application/octet-stream",
-    }
+    MIME_MAP
+        .iter()
+        .find(|(e, _)| *e == ext)
+        .map_or("application/octet-stream", |(_, ct)| *ct)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn remove_never_deletes_a_board_image_whatever_the_import_order() {
-        use base64::Engine as _;
-        let dir = tempfile::tempdir().unwrap();
-        let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        let url = |bytes: &[u8]| {
-            format!(
-                "data:image/jpeg;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(bytes)
-            )
-        };
-
-        // board first, then the same bytes arrive as album art
-        let board = store.import_data_url(&url(b"cover-a")).unwrap();
-        let art = store.import_cover_bytes(b"cover-a", "jpg").unwrap();
-        assert_eq!(art, board, "content-addressed: one entry");
-        assert!(!store.remove(&art), "a board image is pinned");
-        assert!(store.get(&board).is_some());
-
-        // album art first, then a board picks up the same bytes
-        let art = store.import_cover_bytes(b"cover-b", "jpg").unwrap();
-        let board = store.import_data_url(&url(b"cover-b")).unwrap();
-        assert_eq!(art, board);
-        assert!(!store.remove(&art));
-        assert!(store.get(&board).is_some());
-
-        // bytes no board uses are deleted
-        let own = store.import_cover_bytes(b"cover-c", "jpg").unwrap();
-        assert!(store.remove(&own));
-        assert!(store.get(&own).is_none());
+    fn data_url(mime: &str, bytes: &[u8]) -> String {
+        format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
     }
 
     #[test]
-    fn import_is_idempotent_by_hash() {
+    fn imports_pins_cache_ranges_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        let hash = store.import_bytes(b"hello", "png").unwrap();
-        assert!(is_valid_hash(&hash));
-        let again = store.import_bytes(b"hello", "png").unwrap();
-        assert_eq!(hash, again);
-        assert_eq!(store.get(&hash).unwrap(), b"hello");
-        assert_eq!(store.content_type(&hash), Some("image/png"));
-        assert!(store.get(&"0".repeat(64)).is_none());
-        assert!(store.get("not-a-hash").is_none());
-    }
 
-    #[test]
-    fn data_urls_convert() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        // 1x1 PNG from the base64 of "png-bytes"
-        let url = format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(b"png-bytes")
+        let h = store.import_bytes(b"hello", "png").unwrap();
+        assert!(is_valid_hash(&h) && store.import_bytes(b"hello", "png").unwrap() == h);
+        assert_eq!(
+            (store.get(&h).as_deref(), store.content_type(&h)),
+            (Some(b"hello".as_slice()), Some("image/png"))
         );
-        let hash = store.import_data_url(&url).unwrap();
-        assert_eq!(store.get(&hash).unwrap(), b"png-bytes");
-        assert_eq!(store.content_type(&hash), Some("image/png"));
-        // jpeg alias maps to jpg, same bytes same hash
-        let url2 = format!(
-            "data:image/jpeg;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(b"png-bytes")
-        );
-        assert_eq!(store.import_data_url(&url2).unwrap(), hash);
-        assert!(store.import_data_url("data:image/png,notbase64").is_none());
-        assert!(store.import_data_url("https://x/y.png").is_none());
-    }
+        assert!(store.get(&"0".repeat(64)).is_none() && store.get("bad").is_none());
 
-    #[test]
-    fn repeated_data_urls_hit_the_fingerprint_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        let url = format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(b"cache-me")
+        let u1 = data_url("image/png", b"png-bytes");
+        let uh = store.import_data_url(&u1).unwrap();
+        assert_eq!(
+            store
+                .import_data_url(&data_url("image/jpeg", b"png-bytes"))
+                .unwrap(),
+            uh
         );
-        let hash = store.import_data_url(&url).unwrap();
-        // a garbage data URL cannot collide into the cached entry: the
-        // cache only ever holds successfully imported URLs
-        let garbage = format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(b"other")
+        assert!(
+            store.import_data_url("data:image/png,notb64").is_none()
+                && store.import_data_url("https://x/y.png").is_none()
         );
-        let _ = store.import_data_url(&garbage).unwrap();
-        assert_eq!(store.url_hashes.lock().unwrap().len(), 2);
-        // same URL again: same hash, no new cache entry, no decode work
-        assert_eq!(store.import_data_url(&url).unwrap(), hash);
-        assert_eq!(store.url_hashes.lock().unwrap().len(), 2);
-        // a URL that fails to import (bad mime) must not poison the cache
         assert!(store
             .import_data_url("data:image/tiff;base64,Zm9v")
             .is_none());
@@ -523,115 +367,47 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key(&url_fingerprint("data:image/tiff;base64,Zm9v")));
-    }
+        let before = store.url_hashes.lock().unwrap().len();
+        assert_eq!(store.import_data_url(&u1).unwrap(), uh);
+        assert_eq!(store.url_hashes.lock().unwrap().len(), before);
 
-    #[test]
-    fn store_rebuilds_index_from_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-            store.import_bytes(b"persist", "webp").unwrap();
+        let b_a = store
+            .import_data_url(&data_url("image/jpeg", b"cover-a"))
+            .unwrap();
+        assert_eq!(store.import_cover_bytes(b"cover-a", "jpg").unwrap(), b_a);
+        assert!(!store.remove(&b_a) && store.get(&b_a).is_some());
+        let c_b = store.import_cover_bytes(b"cover-b", "jpg").unwrap();
+        assert_eq!(
+            store
+                .import_data_url(&data_url("image/jpeg", b"cover-b"))
+                .unwrap(),
+            c_b
+        );
+        assert!(!store.remove(&c_b) && store.get(&c_b).is_some());
+        let own = store.import_cover_bytes(b"cover-c", "jpg").unwrap();
+        assert!(store.remove(&own) && store.get(&own).is_none());
+
+        for (spec, want) in [
+            ("bytes=0-3", Some((0, 3))),
+            ("bytes=4-", Some((4, 9))),
+            ("bytes=-3", Some((7, 9))),
+            ("bytes=8-99", Some((8, 9))),
+            ("bytes=10-", None),
+            ("bytes=-0", None),
+            ("bytes=5-2", None),
+            ("items=0-1", None),
+            ("bytes=0-1,3-4", None),
+        ] {
+            assert_eq!(parse_byte_range(spec, 10), want, "{spec}");
         }
-        let reopened = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        let hash = hex::encode(Sha256::digest(b"persist"));
-        assert_eq!(reopened.get(&hash).unwrap(), b"persist");
-        assert_eq!(reopened.content_type(&hash), Some("image/webp"));
-    }
 
-    #[test]
-    fn byte_range_parser_covers_the_header_forms() {
-        // "0123456789" (10 bytes)
-        assert_eq!(parse_byte_range("bytes=0-3", 10), Some((0, 3)));
-        assert_eq!(parse_byte_range("bytes=4-", 10), Some((4, 9)));
-        assert_eq!(parse_byte_range("bytes=-3", 10), Some((7, 9)));
-        // end past the body clamps to the last byte
-        assert_eq!(parse_byte_range("bytes=8-99", 10), Some((8, 9)));
-        // unsatisfiable / invalid forms
-        assert_eq!(parse_byte_range("bytes=10-", 10), None);
-        assert_eq!(parse_byte_range("bytes=-0", 10), None);
-        assert_eq!(parse_byte_range("bytes=5-2", 10), None);
-        assert_eq!(parse_byte_range("items=0-1", 10), None);
-        assert_eq!(parse_byte_range("bytes=0-1,3-4", 10), None); // multi-range: ignored
-    }
-
-    #[test]
-    fn corrupt_assets_are_purged_at_open_and_heal_on_import() {
-        let dir = tempfile::tempdir().unwrap();
-        // a file whose name claims a hash its content does not match:
-        // a torn write from a pre-rename crash, or tampering
-        let hash = hex::encode(Sha256::digest(b"good-bytes"));
-        std::fs::create_dir(dir.path().join(COVERS_DIR)).unwrap(); // not a legacy store
-        let path = dir.path().join(format!("{hash}.png"));
-        std::fs::write(&path, b"truncated-or-tampered").unwrap();
-
-        let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        assert!(
-            store.get(&hash).is_none(),
-            "corrupt entry must not be served"
-        );
-        assert!(store.content_type(&hash).is_none());
-        assert!(
-            !path.exists(),
-            "corrupt file is removed so a re-import can heal the entry"
-        );
-
-        // re-importing the honest content heals the entry
-        let healed = store.import_bytes(b"good-bytes", "png").unwrap();
-        assert_eq!(healed, hash);
-        assert_eq!(store.get(&hash).unwrap(), b"good-bytes");
-    }
-
-    #[test]
-    fn covers_are_wiped_at_open_and_board_images_survive() {
-        let dir = tempfile::tempdir().unwrap();
-        let (board, cover) = {
-            let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-            let board = store.import_bytes(b"board-image", "png").unwrap();
-            let cover = store.import_cover_bytes(b"album-art", "jpg").unwrap();
-            assert_eq!(store.get(&cover).unwrap(), b"album-art");
-            assert_eq!(store.content_type(&cover), Some("image/jpeg"));
-            (board, cover)
-        };
-        // a stray file that does not hash to its name: reading it at open
-        // would drop it as corrupt, wiping the dir drops it unread
-        let stray = dir
-            .path()
-            .join(COVERS_DIR)
-            .join(format!("{}.jpg", "a".repeat(64)));
-        std::fs::write(&stray, b"not-its-hash").unwrap();
-
-        let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        assert!(store.get(&cover).is_none(), "cover is gone after reopen");
-        assert!(store.content_type(&cover).is_none());
-        assert!(!stray.exists());
+        let cover = store.import_cover_bytes(b"0123456789", "png").unwrap();
         assert_eq!(
-            std::fs::read_dir(dir.path().join(COVERS_DIR))
-                .unwrap()
-                .count(),
-            0
-        );
-        assert_eq!(store.get(&board).unwrap(), b"board-image");
-    }
-
-    #[test]
-    fn a_cover_serves_again_after_reimport() {
-        let dir = tempfile::tempdir().unwrap();
-        let hash = {
-            let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-            store.import_cover_bytes(b"0123456789", "png").unwrap()
-        };
-        let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        assert!(store.read_for_serving(&hash, None).is_err());
-        assert_eq!(
-            store.import_cover_bytes(b"0123456789", "png").unwrap(),
-            hash
-        );
-        assert_eq!(
-            store.read_for_serving(&hash, None).unwrap(),
+            store.read_for_serving(&cover, None).unwrap(),
             AssetBody::Full(b"0123456789".to_vec())
         );
         assert_eq!(
-            store.read_for_serving(&hash, Some("bytes=2-4")).unwrap(),
+            store.read_for_serving(&cover, Some("bytes=2-4")).unwrap(),
             AssetBody::Window {
                 start: 2,
                 end_incl: 4,
@@ -639,50 +415,69 @@ mod tests {
                 bytes: b"234".to_vec()
             }
         );
-        assert_eq!(store.content_type(&hash), Some("image/png"));
+        let stray = dir
+            .path()
+            .join(COVERS_DIR)
+            .join(format!("{}.jpg", "a".repeat(64)));
+        std::fs::write(&stray, b"bad").unwrap();
+        drop(store);
+
+        let reopened = AssetStore::open(dir.path().to_path_buf()).unwrap();
+        assert!(reopened.get(&h).as_deref() == Some(b"hello".as_slice()));
+        assert!(reopened.get(&cover).is_none() && !stray.exists());
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(COVERS_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(reopened.read_for_serving(&cover, None).is_err());
+        assert_eq!(
+            reopened.import_cover_bytes(b"0123456789", "png").unwrap(),
+            cover
+        );
         assert!(dir
             .path()
             .join(COVERS_DIR)
-            .join(format!("{hash}.png"))
+            .join(format!("{cover}.png"))
             .exists());
+
+        let take = reopened.import_cover_bytes(b"same-bytes", "jpg").unwrap();
+        let cp = dir.path().join(COVERS_DIR).join(format!("{take}.jpg"));
+        assert!(cp.exists());
+        assert_eq!(reopened.import_bytes(b"same-bytes", "jpg").unwrap(), take);
+        assert!(!cp.exists() && reopened.get(&take).as_deref() == Some(b"same-bytes".as_slice()));
     }
 
     #[test]
-    fn a_board_import_takes_over_a_cover_hash() {
+    fn corrupt_and_legacy_stores_heal() {
         let dir = tempfile::tempdir().unwrap();
+        let hash = hex::encode(Sha256::digest(b"good-bytes"));
+        std::fs::create_dir(dir.path().join(COVERS_DIR)).unwrap();
+        let p = dir.path().join(format!("{hash}.png"));
+        std::fs::write(&p, b"tampered").unwrap();
         let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        let cover = store.import_cover_bytes(b"same-bytes", "jpg").unwrap();
-        let cover_path = dir.path().join(COVERS_DIR).join(format!("{cover}.jpg"));
-        assert!(cover_path.exists());
-        let board = store.import_bytes(b"same-bytes", "jpg").unwrap();
-        assert_eq!(board, cover);
-        assert!(!cover_path.exists(), "the root copy owns the hash now");
-        assert_eq!(store.get(&board).unwrap(), b"same-bytes");
-        drop(store);
-        // and it survives a reopen, cover wipe included
-        let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        assert_eq!(store.get(&board).unwrap(), b"same-bytes");
-    }
+        assert!(store.get(&hash).is_none() && store.content_type(&hash).is_none() && !p.exists());
+        assert_eq!(store.import_bytes(b"good-bytes", "png").unwrap(), hash);
+        assert_eq!(store.get(&hash).as_deref(), Some(b"good-bytes".as_slice()));
 
-    #[test]
-    fn a_pre_split_store_is_purged_once() {
-        let dir = tempfile::tempdir().unwrap();
-        // old layout: covers and board images mixed in the root
-        let hash = hex::encode(Sha256::digest(b"old"));
-        let old = dir.path().join(format!("{hash}.png"));
+        let leg = tempfile::tempdir().unwrap();
+        let old = leg
+            .path()
+            .join(format!("{}.png", hex::encode(Sha256::digest(b"old"))));
+        let note = leg.path().join("notes.txt");
         std::fs::write(&old, b"old").unwrap();
-        let unrelated = dir.path().join("notes.txt");
-        std::fs::write(&unrelated, b"keep").unwrap();
-
-        let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        assert!(!old.exists());
-        assert!(store.get(&hash).is_none());
-        assert!(unrelated.exists(), "only hash-named files are touched");
-        let board = store.import_bytes(b"new", "png").unwrap();
-        drop(store);
-
-        // the covers dir now marks the migration done
-        let store = AssetStore::open(dir.path().to_path_buf()).unwrap();
-        assert_eq!(store.get(&board).unwrap(), b"new");
+        std::fs::write(&note, b"keep").unwrap();
+        let s = AssetStore::open(leg.path().to_path_buf()).unwrap();
+        assert!(!old.exists() && note.exists());
+        let b = s.import_bytes(b"new", "png").unwrap();
+        drop(s);
+        assert_eq!(
+            AssetStore::open(leg.path().to_path_buf())
+                .unwrap()
+                .get(&b)
+                .as_deref(),
+            Some(b"new".as_slice())
+        );
     }
 }

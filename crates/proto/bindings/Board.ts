@@ -2,7 +2,4 @@
 import type { Background } from "./Background";
 import type { Tile } from "./Tile";
 
-/**
- * Board-level v2 struct: a grid plus free-placement tiles.
- */
 export type Board = { id: bigint, name: string, width: number, height: number, order: number, background: Background | null, tiles?: Array<Tile>, };

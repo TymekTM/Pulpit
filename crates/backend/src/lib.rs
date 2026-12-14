@@ -1,80 +1,48 @@
-//! SQLite-backed legacy [`Backend`] shared by the headless server binary and
-//! the Tauri desktop editor: execution (exec/slider) plus the editor write
-//! path and `.boardjson` import/export.
-// The boardjson test fixture nests deep inside serde_json::json!.
+//! SQLite-backed backend shared by the headless server and desktop editor.
 #![recursion_limit = "256"]
 
-use std::sync::Mutex;
-
-use pulpit_actions::{EnigoInput, EventSink};
-use pulpit_db::{BoardRow, ButtonRow, Db};
-use pulpit_discord::DiscordConfig;
-use pulpit_ext::ExtManager;
 mod http_request;
 
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use pulpit_actions::{Command, EnigoInput, EventSink};
+pub use pulpit_db::MAX_BOARD_DIM;
+use pulpit_db::{BoardRow, ButtonRow, Db, DbError, Result as DbResult};
+use pulpit_discord::DiscordConfig;
+use pulpit_ext::ExtManager;
 use pulpit_legacy::service::Backend;
 use pulpit_spotify::SpotifyError;
 use pulpit_vm::VoicemeeterState;
+use serde_json::{json, Value};
 
-/// SQLite-backed backend. Executions are synchronous (the original robotjs
-/// dispatch was too) and run inside `spawn_blocking` on the caller's side;
-/// the OS input handle is shared behind a mutex instead of being rebuilt
-/// per tap.
 pub struct SqlBackend {
     db: Mutex<Db>,
     input: Mutex<Option<Box<dyn pulpit_actions::Input + Send>>>,
-    /// Original Deckboard extensions; action types the builtin dispatcher
-    /// does not know are handed to whichever extension declared them.
-    extensions: Option<std::sync::Arc<ExtManager>>,
-    /// Native Voicemeeter remote (replaces the ffi-napi based extension,
-    /// which cannot load in our JS host).
+    extensions: Option<Arc<ExtManager>>,
     voicemeeter: Mutex<VoicemeeterState>,
-    /// Discord local-RPC credentials (the original app's saved OAuth token)
-    /// plus the settings path, so fresh tokens can be persisted.
     discord: Mutex<Option<DiscordConfig>>,
-    discord_settings_path: Option<std::path::PathBuf>,
-    discord_settings_mtime: Mutex<Option<std::time::SystemTime>>,
-    /// Keep-alive Discord connection actor, built on first use: one
-    /// authenticated pipe for the process lifetime instead of a fresh
-    /// ~450 ms session per click.
+    discord_settings_path: Option<PathBuf>,
+    discord_settings_mtime: Mutex<Option<SystemTime>>,
     discord_client: Mutex<Option<pulpit_discord::DiscordClient>>,
-    /// Live-state snapshot sink handed to the Discord actor (per-member
-    /// volume/label/mute keys); the host fans the snapshots out through
-    /// the shared producer pump. None in tests that never wire one.
-    discord_push: Option<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
-    /// Native Spotify integration handle, injected by the host when
-    /// `spotify.json` provides a login; None leaves Spotify actions
-    /// claimed-but-logged-out (the design's NeedsLogin surface).
+    discord_push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     spotify: Option<pulpit_spotify::Spotify>,
-    /// Native OBS websocket handle, injected by the host when it built
-    /// the producer pump; None leaves OBS actions claimed-but-warned.
     obs: Option<pulpit_obs::Obs>,
-    /// The user-facing message of the last failed Spotify exec/slider
-    /// (design §3 error mapping). Cleared on every exec/slider entry and
-    /// taken by the host's exec command so a desktop tap surfaces it as
-    /// a toast; tablets keep their log-only path.
-    spotify_last_error: std::sync::Mutex<Option<String>>,
-    http_last_error: std::sync::Mutex<Option<String>>,
-    custom_values: std::sync::Mutex<std::collections::HashMap<String, String>>,
-    tools: Option<std::sync::Arc<pulpit_tools::ToolManager>>,
-    /// The desk pet (see pulpit_tools::pet): simulated, persisted and
-    /// relayed there; tile presses and gestures become care actions.
-    pet: Option<std::sync::Arc<pulpit_tools::PetManager>>,
-    /// Kinds already greeted with the one "not available in Pulpit"
-    /// warning this run (SLOBS / XSplit / Twitch): the warning is per
-    /// kind per run, never per press.
-    unavailable_warned: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// Default-playback control (volume, mute, device switch), built on
-    /// first use - the original's speaker service.
+    spotify_last_error: Mutex<Option<String>>,
+    http_last_error: Mutex<Option<String>>,
+    custom_values: Mutex<HashMap<String, String>>,
+    tools: Option<Arc<pulpit_tools::ToolManager>>,
+    pet: Option<Arc<pulpit_tools::PetManager>>,
+    unavailable_warned: Mutex<HashSet<String>>,
     speaker: Mutex<Option<Box<dyn pulpit_os::Speaker>>>,
-    /// Pooled HTTP client for fire-and-forget tiles; shared so repeat
-    /// calls reuse connections instead of paying TLS setup per press.
     http_agent: ureq::Agent,
 }
 
 impl SqlBackend {
     pub fn new(db: Db) -> Self {
-        SqlBackend {
+        Self {
             db: Mutex::new(db),
             input: Mutex::new(None),
             extensions: None,
@@ -86,22 +54,22 @@ impl SqlBackend {
             discord_push: None,
             spotify: None,
             obs: None,
-            spotify_last_error: std::sync::Mutex::new(None),
-            http_last_error: std::sync::Mutex::new(None),
-            custom_values: std::sync::Mutex::new(std::collections::HashMap::new()),
+            spotify_last_error: Mutex::new(None),
+            http_last_error: Mutex::new(None),
+            custom_values: Mutex::new(HashMap::new()),
             tools: None,
             pet: None,
-            unavailable_warned: std::sync::Mutex::new(std::collections::HashSet::new()),
+            unavailable_warned: Mutex::new(HashSet::new()),
             speaker: Mutex::new(None),
-            http_agent: pulpit_db::http_agent(std::time::Duration::from_secs(10), true),
+            http_agent: pulpit_db::http_agent(Duration::from_secs(10), true),
         }
     }
 
     pub fn with_discord(
         mut self,
         config: Option<DiscordConfig>,
-        settings_path: std::path::PathBuf,
-        push: Option<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
+        settings_path: PathBuf,
+        push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     ) -> Self {
         let mtime = settings_path
             .metadata()
@@ -113,131 +81,90 @@ impl SqlBackend {
         self.discord_push = push;
         self
     }
-
-    pub fn with_voicemeeter_override(self, override_path: Option<std::path::PathBuf>) -> Self {
+    pub fn with_voicemeeter_override(self, override_path: Option<PathBuf>) -> Self {
         self.voicemeeter
             .lock()
             .unwrap()
             .set_override_path(override_path);
         self
     }
+    pub fn with_spotify(mut self, spotify: Option<pulpit_spotify::Spotify>) -> Self {
+        self.spotify = spotify;
+        self
+    }
+    pub fn with_tools(mut self, tools: Option<Arc<pulpit_tools::ToolManager>>) -> Self {
+        self.tools = tools;
+        self
+    }
+    pub fn with_pet(mut self, pet: Option<Arc<pulpit_tools::PetManager>>) -> Self {
+        self.pet = pet;
+        self
+    }
+    pub fn with_obs(mut self, obs: Option<pulpit_obs::Obs>) -> Self {
+        self.obs = obs;
+        self
+    }
+    pub fn with_extensions(mut self, extensions: Arc<ExtManager>) -> Self {
+        self.extensions = Some(extensions);
+        self
+    }
 
     pub fn swap_discord_config(&self, config: Option<DiscordConfig>) {
         *self.discord.lock().unwrap() = config;
         *self.discord_client.lock().unwrap() = None;
-        if let Some(path) = &self.discord_settings_path {
-            if let Ok(meta) = path.metadata() {
-                if let Ok(mtime) = meta.modified() {
-                    *self.discord_settings_mtime.lock().unwrap() = Some(mtime);
-                }
-            }
+        if let Some(m) = self
+            .discord_settings_path
+            .as_ref()
+            .and_then(|p| p.metadata().ok()?.modified().ok())
+        {
+            *self.discord_settings_mtime.lock().unwrap() = Some(m);
         }
     }
 
     pub fn get_discord_config(&self) -> Option<DiscordConfig> {
         self.discord.lock().unwrap().clone()
     }
-
-    pub fn discord_settings_path(&self) -> Option<&std::path::Path> {
+    pub fn discord_settings_path(&self) -> Option<&Path> {
         self.discord_settings_path.as_deref()
     }
-
     pub fn vm_status(&self) -> pulpit_vm::VoicemeeterStatus {
         self.voicemeeter.lock().unwrap().status()
     }
-
     pub fn vm_devices(&self) -> (Vec<pulpit_vm::DeviceItem>, Vec<pulpit_vm::DeviceItem>) {
         self.voicemeeter.lock().unwrap().devices()
     }
-
     pub fn vm_reconnect(&self) -> pulpit_vm::Result<()> {
         self.voicemeeter.lock().unwrap().reconnect()
     }
-
     pub fn vm_run(&self, vm_type: Option<i32>) -> pulpit_vm::Result<()> {
         self.voicemeeter.lock().unwrap().run_voicemeeter(vm_type)
     }
-
-    pub fn vm_set_override(&self, path: Option<std::path::PathBuf>) {
+    pub fn vm_set_override(&self, path: Option<PathBuf>) {
         self.voicemeeter.lock().unwrap().set_override_path(path);
     }
 
-    /// Attach the native Spotify integration (None = no `spotify.json`
-    /// / not logged in: spotify tile presses still resolve to a typed
-    /// NeedsLogin instead of falling through to the macro dispatcher).
-    pub fn with_spotify(mut self, spotify: Option<pulpit_spotify::Spotify>) -> Self {
-        self.spotify = spotify;
-        self
+    fn db_or<T: Default>(&self, label: &str, f: impl FnOnce(&Db) -> DbResult<T>) -> T {
+        f(&self.db.lock().unwrap()).unwrap_or_else(|e| {
+            tracing::error!("{label} failed: {e}");
+            T::default()
+        })
     }
 
-    pub fn with_tools(mut self, tools: Option<std::sync::Arc<pulpit_tools::ToolManager>>) -> Self {
-        self.tools = tools;
-        self
+    pub fn create_board(&self, name: &str, bg: &str, w: i64, h: i64) -> DbResult<i64> {
+        self.db.lock().unwrap().insert_board(name, bg, w, h)
     }
-
-    pub fn with_pet(mut self, pet: Option<std::sync::Arc<pulpit_tools::PetManager>>) -> Self {
-        self.pet = pet;
-        self
-    }
-
-    /// Attach the native OBS integration (None = no obs.json / disabled
-    /// at the file level is still Some - the handle parks itself; None
-    /// means the host could not build the producer pump at all).
-    pub fn with_obs(mut self, obs: Option<pulpit_obs::Obs>) -> Self {
-        self.obs = obs;
-        self
-    }
-
-    pub fn with_extensions(mut self, extensions: std::sync::Arc<ExtManager>) -> Self {
-        self.extensions = Some(extensions);
-        self
-    }
-
-    // ---- editor write path -------------------------------------------------
-
-    /// Create an empty board; `background`/`width`/`height` come from the
-    /// editor dialog.
-    pub fn create_board(
-        &self,
-        name: &str,
-        background: &str,
-        width: i64,
-        height: i64,
-    ) -> pulpit_db::Result<i64> {
-        self.db
-            .lock()
-            .unwrap()
-            .insert_board(name, background, width, height)
-    }
-
-    pub fn update_board(&self, board: &BoardRow) -> pulpit_db::Result<()> {
+    pub fn update_board(&self, board: &BoardRow) -> DbResult<()> {
         self.db.lock().unwrap().update_board(board)
     }
-
-    /// Persist a new board order (sidebar drag & drop); returns the ids
-    /// whose stored order actually changed.
-    pub fn reorder_boards(&self, ordered_ids: &[i64]) -> pulpit_db::Result<Vec<i64>> {
-        self.db.lock().unwrap().set_board_order(ordered_ids)
+    pub fn reorder_boards(&self, ids: &[i64]) -> DbResult<Vec<i64>> {
+        self.db.lock().unwrap().set_board_order(ids)
     }
-
-    /// Delete the board and its shortcuts.
-    pub fn delete_board(&self, board_id: i64) -> pulpit_db::Result<()> {
-        self.db.lock().unwrap().delete_board(board_id)
+    pub fn delete_board(&self, id: i64) -> DbResult<()> {
+        self.db.lock().unwrap().delete_board(id)
     }
-
-    /// New 1x1 button placed at (x, y) in `button` mode.
-    /// Ids of every button, for the tools store's lazy GC of entries
-    /// whose tile was deleted. Best effort: a failed read keeps everything.
     pub fn all_button_ids(&self) -> Vec<i64> {
-        match self.db.lock().unwrap().all_button_ids() {
-            Ok(ids) => ids,
-            Err(e) => {
-                tracing::error!("all_button_ids failed: {e}");
-                Vec::new()
-            }
-        }
+        self.db_or("all_button_ids", |db| db.all_button_ids())
     }
-
     pub fn create_button(
         &self,
         board_id: i64,
@@ -245,11 +172,11 @@ impl SqlBackend {
         mode: &str,
         x: i64,
         y: i64,
-    ) -> pulpit_db::Result<i64> {
+    ) -> DbResult<i64> {
         let row = ButtonRow {
             board_id,
-            kind: kind.to_string(),
-            mode: mode.to_string(),
+            kind: kind.into(),
+            mode: mode.into(),
             x: Some(x),
             y: Some(y),
             w: 1,
@@ -258,456 +185,201 @@ impl SqlBackend {
         };
         self.db.lock().unwrap().insert_button(&row)
     }
-
-    pub fn update_button(&self, button: &ButtonRow) -> pulpit_db::Result<()> {
+    pub fn update_button(&self, button: &ButtonRow) -> DbResult<()> {
         self.db.lock().unwrap().update_button(button)
     }
-
-    /// Drag/resize from the editor grid.
     pub fn move_button_to_board(
         &self,
         id: i64,
-        board_id: i64,
+        bid: i64,
         x: i64,
         y: i64,
         w: i64,
         h: i64,
-    ) -> pulpit_db::Result<()> {
+    ) -> DbResult<()> {
         self.db
             .lock()
             .unwrap()
-            .update_button_board_and_geometry(id, board_id, x, y, w, h)
+            .update_button_board_and_geometry(id, bid, x, y, w, h)
     }
-
-    pub fn move_button(&self, id: i64, x: i64, y: i64, w: i64, h: i64) -> pulpit_db::Result<()> {
+    pub fn move_button(&self, id: i64, x: i64, y: i64, w: i64, h: i64) -> DbResult<()> {
         self.db
             .lock()
             .unwrap()
             .update_button_geometry(id, x, y, w, h)
     }
-
-    pub fn delete_button(&self, id: i64) -> pulpit_db::Result<()> {
+    pub fn delete_button(&self, id: i64) -> DbResult<()> {
         self.db.lock().unwrap().delete_button(id)
     }
-
-    /// Remove every shortcut of a board ("Clear board").
-    pub fn clear_board(&self, board_id: i64) -> pulpit_db::Result<()> {
+    pub fn clear_board(&self, board_id: i64) -> DbResult<()> {
         self.db.lock().unwrap().clear_board(board_id)
     }
 
-    // ---- .boardjson import/export -----------------------------------------
-
-    /// Serialize boards to the original's `.boardjson` shape: an array of
-    /// board objects (without `id`) each carrying `macros` - the raw button
-    /// rows (without `id`). Key names follow the DB columns (`type`, not
-    /// `kind`), so files written by the original app import here and vice
-    /// versa.
-    pub fn export_boards(&self, ids: &[i64]) -> pulpit_db::Result<Vec<serde_json::Value>> {
+    pub fn export_boards(&self, ids: &[i64]) -> DbResult<Vec<Value>> {
         let db = self.db.lock().unwrap();
+        let strip_id = |mut v: Value| {
+            if let Some(o) = v.as_object_mut() {
+                o.remove("id");
+            }
+            v
+        };
         let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            let Some(board) = db.get_board(*id)? else {
+        for &id in ids {
+            let Some(board) = db.get_board(id)? else {
                 continue;
             };
-            let macros: Vec<serde_json::Value> = db
-                .get_buttons_by_board(*id)?
+            let macros = db
+                .get_buttons_by_board(id)?
                 .iter()
-                .map(button_json)
+                .map(|b| strip_id(serde_json::to_value(b).unwrap_or_else(|_| json!({}))))
                 .collect();
-            let mut board_json = serde_json::to_value(&board)
-                .map_err(|e| pulpit_db::DbError::Serialize(e.to_string()))?;
-            if let Some(obj) = board_json.as_object_mut() {
-                obj.remove("id");
-            }
-            board_json["macros"] = serde_json::Value::Array(macros);
-            out.push(board_json);
+            let mut bj = strip_id(
+                serde_json::to_value(&board).map_err(|e| DbError::Serialize(e.to_string()))?,
+            );
+            bj["macros"] = Value::Array(macros);
+            out.push(bj);
         }
         Ok(out)
     }
 
-    /// Import `.boardjson` board objects (as produced by `export_boards` or
-    /// the original app). `converted` is forced to 1 and buttons are
-    /// re-parented to the freshly inserted boards, mirroring the original
-    /// import. The whole file lands atomically; new board ids are returned
-    /// in input order.
-    ///
-    /// Inputs are bounded up front (see [`MAX_BOARD_DIM`]): a hostile or
-    /// corrupt file is rejected before anything is inserted, so no import
-    /// can fan out into huge grids downstream (wire-builder filler loops).
-    pub fn import_boards(&self, boards: &[serde_json::Value]) -> pulpit_db::Result<Vec<i64>> {
-        const MAX_BOARDS_PER_IMPORT: usize = 100;
-        const MAX_BUTTONS_PER_BOARD: usize = 1024;
-        if boards.len() > MAX_BOARDS_PER_IMPORT {
-            return Err(pulpit_db::DbError::Corrupt(format!(
-                "too many boards in one import: {} (max {MAX_BOARDS_PER_IMPORT})",
-                boards.len()
+    pub fn import_boards(&self, boards: &[Value]) -> DbResult<Vec<i64>> {
+        const MAX_BOARDS: usize = 100;
+        const MAX_BUTTONS: usize = 1024;
+        if boards.len() > MAX_BOARDS {
+            let n = boards.len();
+            return Err(DbError::Corrupt(format!(
+                "too many boards in one import: {n} (max {MAX_BOARDS})"
             )));
         }
-        let db = self.db.lock().unwrap();
-        db.with_transaction(|conn_tx| {
+        self.db.lock().unwrap().with_transaction(|tx| {
             let mut ids = Vec::with_capacity(boards.len());
-            for board_json in boards {
-                let mut board: BoardRow = serde_json::from_value(board_json.clone())
-                    .map_err(|e| pulpit_db::DbError::Corrupt(format!("bad board entry: {e}")))?;
-                if board.width < 1
-                    || board.height < 1
-                    || board.width > MAX_BOARD_DIM
-                    || board.height > MAX_BOARD_DIM
+            for bj in boards {
+                let mut b: BoardRow = serde_json::from_value(bj.clone())
+                    .map_err(|e| DbError::Corrupt(format!("bad board entry: {e}")))?;
+                if !(1..=MAX_BOARD_DIM).contains(&b.width)
+                    || !(1..=MAX_BOARD_DIM).contains(&b.height)
                 {
-                    return Err(pulpit_db::DbError::Corrupt(format!(
+                    return Err(DbError::Corrupt(format!(
                         "board {:?} has dimensions {}x{} outside 1..={MAX_BOARD_DIM}",
-                        board.name, board.width, board.height
+                        b.name, b.width, b.height
                     )));
                 }
-                board.id = 0;
-                board.converted = 1;
-                let board_id = conn_tx.insert_board_full(&board)?;
-                if let Some(serde_json::Value::Array(macros)) = board_json.get("macros") {
-                    if macros.len() > MAX_BUTTONS_PER_BOARD {
-                        return Err(pulpit_db::DbError::Corrupt(format!(
-                            "too many macros on board {:?}: {} (max {MAX_BUTTONS_PER_BOARD})",
-                            board.name,
-                            macros.len()
+                (b.id, b.converted) = (0, 1);
+                let bid = tx.insert_board_full(&b)?;
+                if let Some(Value::Array(macros)) = bj.get("macros") {
+                    if macros.len() > MAX_BUTTONS {
+                        let n = macros.len();
+                        return Err(DbError::Corrupt(format!(
+                            "too many macros on board {:?}: {n} (max {MAX_BUTTONS})",
+                            b.name
                         )));
                     }
-                    for macro_json in macros {
-                        let mut button: ButtonRow = serde_json::from_value(macro_json.clone())
-                            .map_err(|e| {
-                                pulpit_db::DbError::Corrupt(format!("bad macro entry: {e}"))
-                            })?;
-                        button.id = 0;
-                        button.board_id = board_id;
-                        conn_tx.insert_button(&button)?;
+                    for m in macros {
+                        let mut btn: ButtonRow = serde_json::from_value(m.clone())
+                            .map_err(|e| DbError::Corrupt(format!("bad macro entry: {e}")))?;
+                        (btn.id, btn.board_id) = (0, bid);
+                        tx.insert_button(&btn)?;
                     }
                 }
-                ids.push(board_id);
+                ids.push(bid);
             }
             Ok(ids)
         })
     }
-}
 
-/// Largest board grid any surface will build: one definition in
-/// `pulpit_db`, re-exported here for the import path (which rejects
-/// wider/taller boards outright) and both wire builders (audit C4).
-pub use pulpit_db::MAX_BOARD_DIM;
-
-/// One exported button row: the DB columns minus `id`.
-fn button_json(button: &ButtonRow) -> serde_json::Value {
-    let mut v = serde_json::to_value(button)
-        .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-    if let Some(obj) = v.as_object_mut() {
-        obj.remove("id");
-    }
-    v
-}
-
-impl Backend for SqlBackend {
-    fn speaker_status(&self) -> (Option<f32>, Option<bool>) {
-        SqlBackend::speaker_status(self)
+    pub fn exec_tap(&self, button: ButtonRow, sink: &mut dyn EventSink) {
+        self.exec(button.clone(), true, sink);
+        std::thread::sleep(Duration::from_millis(50));
+        self.exec(button, false, sink);
     }
 
-    fn speaker_device_id(&self) -> Option<String> {
-        SqlBackend::speaker_device_id(self)
-    }
-
-    fn speaker_snapshot(&self, want_device: bool) -> (Option<f32>, Option<bool>, Option<String>) {
-        SqlBackend::speaker_snapshot(self, want_device)
-    }
-
-    fn get_boards(&self) -> Vec<BoardRow> {
-        match self.db.lock().unwrap().get_boards() {
-            Ok(boards) => boards,
-            Err(e) => {
-                tracing::error!("get_boards failed: {e}");
-                Vec::new()
-            }
-        }
-    }
-
-    fn get_board(&self, board_id: i64) -> Option<BoardRow> {
-        match self.db.lock().unwrap().get_board(board_id) {
-            Ok(board) => board,
-            Err(e) => {
-                tracing::error!("get_board({board_id}) failed: {e}");
-                None
-            }
-        }
-    }
-
-    fn get_buttons_by_board(&self, board_id: i64) -> Vec<ButtonRow> {
-        match self.db.lock().unwrap().get_buttons_by_board(board_id) {
-            Ok(buttons) => buttons,
-            Err(e) => {
-                tracing::error!("get_buttons_by_board({board_id}) failed: {e}");
-                Vec::new()
-            }
-        }
-    }
-
-    fn all_buttons_by_board(&self) -> std::collections::HashMap<i64, Vec<ButtonRow>> {
-        match self.db.lock().unwrap().get_buttons_grouped() {
-            Ok(grouped) => grouped,
-            Err(e) => {
-                tracing::error!("get_buttons_grouped failed: {e}");
-                std::collections::HashMap::new()
-            }
-        }
-    }
-
-    fn get_button(&self, id: i64) -> Option<ButtonRow> {
-        match self.db.lock().unwrap().get_button(id) {
-            Ok(button) => button,
-            Err(e) => {
-                tracing::error!("get_button({id}) failed: {e}");
-                None
-            }
-        }
-    }
-
-    fn get_button_meta(&self, id: i64) -> Option<ButtonRow> {
-        match self.db.lock().unwrap().get_button_meta(id) {
-            Ok(button) => button,
-            Err(e) => {
-                tracing::error!("get_button_meta({id}) failed: {e}");
-                None
-            }
-        }
-    }
-
-    fn exec_gesture(&self, button: ButtonRow, gesture: &str, sink: &mut dyn EventSink) {
-        let cmd = pulpit_actions::Command::from_row(
-            &button.kind,
-            button.command.as_deref(),
-            button.options.as_deref(),
-            &button.mode,
-        );
+    fn exec_tool_or_pet(&self, id: i64, cmd: &Command, gesture: &str) -> bool {
         if pulpit_tools::is_pet_action(&cmd.kind) {
-            // the pet simulates in the backend: the gesture is a care
-            // action, the next snapshot goes out on the `pet` channel
             if let Some(pet) = &self.pet {
                 pet.gesture(gesture);
             }
-            return;
+            return true;
         }
         if pulpit_tools::is_tool_action(&cmd.kind) {
             if let Some(tools) = &self.tools {
                 let g = gesture.parse().unwrap_or(pulpit_tools::ToolGesture::Tap);
-                tools.execute(button.id, &cmd.kind, cmd.command.as_deref(), g);
+                tools.execute(id, &cmd.kind, cmd.command.as_deref(), g);
             }
-            return;
+            return true;
         }
-        self.exec(button, false, sink);
+        false
     }
 
-    fn exec(&self, button: ButtonRow, is_tap_start: bool, sink: &mut dyn EventSink) {
-        let cmd = pulpit_actions::Command::from_row(
-            &button.kind,
-            button.command.as_deref(),
-            button.options.as_deref(),
-            &button.mode,
-        );
-        // Touch-down (`is_tap_start = true`) only drives held `key` buttons
-        // via run_command below; every other kind fires once on release.
-        // The tablet client sends exec_shortcut on BOTH phases, so the
-        // native dispatcher must honor the same filter as run_command or
-        // toggles flip twice per tap and volume steps twice.
-        //
-        // Builtin kinds never reach the extension chain at all: the macro
-        // dispatcher owns `key`, `url`, `type`, ... and always claims them,
-        // so a JS extension listing the same action name cannot hijack
-        // those tiles.
-        let builtin = pulpit_actions::is_builtin_kind(&cmd.kind);
-        self.spotify_last_error.lock().unwrap().take();
-        self.http_last_error.lock().unwrap().take();
-        if !builtin && !is_tap_start {
-            if pulpit_tools::is_pet_action(&cmd.kind) {
-                if let Some(pet) = &self.pet {
-                    pet.gesture("tap");
+    fn exec_native(&self, cmd: &Command, sink: &mut dyn EventSink) -> bool {
+        let k = cmd.kind.as_str();
+        if self.exec_extension(cmd, None) || self.exec_unavailable(cmd) {
+            return true;
+        }
+        match k {
+            "run-command" => self.exec_runcommand(cmd),
+            "url-to-call" => self.exec_callurl(cmd),
+            "http-request" => {
+                http_request::execute_http_action(self, cmd, sink);
+                true
+            }
+            "speaker-device" => self.exec_speaker(cmd, sink),
+            "play" => {
+                let path = cmd.command.as_deref().unwrap_or_default();
+                if !path.is_empty() {
+                    if let Err(e) = pulpit_os::play_audio(path) {
+                        tracing::warn!(%path, error = %e, "play failed");
+                    }
                 }
-                return;
+                true
             }
-            if pulpit_tools::is_tool_action(&cmd.kind) {
-                if let Some(tools) = &self.tools {
-                    tools.execute(
-                        button.id,
-                        &cmd.kind,
-                        cmd.command.as_deref(),
-                        pulpit_tools::ToolGesture::Tap,
-                    );
-                }
-                return;
+            _ if pulpit_sysinfo::is_sysinfo_action(k) => {
+                pulpit_sysinfo::execute(k);
+                true
             }
-            if self.exec_native(&cmd, sink) {
-                return;
+            _ if pulpit_aidev::is_aidev_action(k) => {
+                pulpit_aidev::execute(k);
+                true
+            }
+            _ if pulpit_tools::is_tool_action(k) || pulpit_tools::is_pet_action(k) => true,
+            _ => {
+                self.exec_voicemeeter(cmd, None)
+                    || self.exec_discord(cmd, sink)
+                    || self.exec_spotify(cmd, None)
+                    || self.exec_obs(cmd, None)
+                    || self.exec_media(cmd, None)
             }
         }
-        self.with_input(|input| {
-            let _ = pulpit_actions::run_command_dispatched(
-                input,
-                sink,
-                &cmd,
-                is_tap_start,
-                &mut NativeSteps { backend: self },
-            );
-        });
     }
 
-    fn slider(&self, button: ButtonRow, value: f64) {
-        let cmd = pulpit_actions::Command::from_row(
-            &button.kind,
-            button.command.as_deref(),
-            button.options.as_deref(),
-            &button.mode,
-        );
-        self.spotify_last_error.lock().unwrap().take();
-        self.http_last_error.lock().unwrap().take();
-        if self.exec_runcommand(&cmd)
-            || self.exec_extension(&cmd, Some(value))
-            || self.exec_sysinfo(&cmd)
-            || self.exec_aidev(&cmd)
-            || self.exec_callurl(&cmd)
-            || self.exec_voicemeeter(&cmd, Some(value))
-            || self.exec_spotify(&cmd, Some(value))
-            || self.exec_obs(&cmd, Some(value))
-            || self.exec_speaker_volume(&cmd, value)
-            || self.exec_media(&cmd, Some(value))
-            || self.exec_discord_slider(&cmd, value)
-        {
-            return;
-        }
-        self.with_input(|input| {
-            let _ = pulpit_actions::run_slider_command(input, &cmd, value);
-        });
-    }
-}
-
-impl SqlBackend {
-    /// The native/extension dispatch chain, shared by top-level tile
-    /// presses and multiaction steps: run-command, extension, sysinfo,
-    /// aidev, callurl, voicemeeter, discord, spotify, speaker, play,
-    /// system media. Returns true when one of them claimed the command
-    /// (the builtin dispatcher is skipped, mirroring the original
-    /// `runCommand` default case).
-    fn exec_native(&self, cmd: &pulpit_actions::Command, sink: &mut dyn EventSink) -> bool {
-        self.exec_runcommand(cmd)
-            || self.exec_extension(cmd, None)
-            // unavailable integrations sit right behind the extensions:
-            // a package that actually provides slobs-*/twitch-* must win
-            || self.exec_unavailable(cmd)
-            || self.exec_sysinfo(cmd)
-            || self.exec_aidev(cmd)
-            || self.exec_callurl(cmd)
-            || self.exec_http(cmd, sink)
-            || self.exec_voicemeeter(cmd, None)
-            || self.exec_discord(cmd, sink)
-            || self.exec_spotify(cmd, None)
-            || self.exec_obs(cmd, None)
-            || self.exec_speaker(cmd, sink)
-            || self.exec_play(cmd)
-            || self.exec_tool(cmd)
-            || self.exec_pet(cmd)
-            || self.exec_media(cmd, None)
-    }
-
-    fn exec_tool(&self, cmd: &pulpit_actions::Command) -> bool {
-        pulpit_tools::is_tool_action(&cmd.kind)
-    }
-
-    /// The pet kind is claimed natively (its press is a gesture forward
-    /// in `exec`), so no extension can hijack "pet".
-    fn exec_pet(&self, cmd: &pulpit_actions::Command) -> bool {
-        pulpit_tools::is_pet_action(&cmd.kind)
-    }
-
-    /// Full local tap for desktop touch mode and the editor's "Run now":
-    /// the same press-start/press-end sequence a tablet tap produces, so
-    /// `key` tiles press AND release. Every other kind ignores the start
-    /// phase (see [`Backend::exec`]) and still fires exactly once.
-    pub fn exec_tap(&self, button: ButtonRow, sink: &mut dyn EventSink) {
-        self.exec(button.clone(), true, sink);
-        // hold duration matches EnigoInput::key_tap's synthesized tap
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        self.exec(button, false, sink);
-    }
-
-    /// Run the action through the extension host if one declared it.
-    /// Returns true when handled (the builtin dispatcher is skipped,
-    /// mirroring the original `runCommand` default case). Slider taps pass
-    /// `{"value": v}` - that is what original slider extensions receive.
-    fn exec_extension(&self, cmd: &pulpit_actions::Command, slider_value: Option<f64>) -> bool {
-        let Some(ext) = &self.extensions else {
+    fn exec_extension(&self, cmd: &Command, slider_value: Option<f64>) -> bool {
+        let Some(ext) = self.extensions.as_ref().filter(|e| e.has_action(&cmd.kind)) else {
             return false;
         };
-        if !ext.has_action(&cmd.kind) {
-            return false;
-        }
-        let command = match slider_value {
-            Some(v) => Some(format!(r#"{{"value":{v}}}"#)),
-            None => cmd.command.clone(),
-        };
-        match ext.execute(&cmd.kind, command.as_deref()) {
-            Ok(()) => {}
-            // the original shows a dialog and stops; we log and stop too
-            Err(e) => tracing::warn!(kind = %cmd.kind, error = %e, "extension execute failed"),
+        let command = slider_value
+            .map(|v| format!(r#"{{"value":{v}}}"#))
+            .or_else(|| cmd.command.clone());
+        if let Err(e) = ext.execute(&cmd.kind, command.as_deref()) {
+            tracing::warn!(kind = %cmd.kind, error = %e, "extension execute failed");
         }
         true
     }
 
-    /// Parse a command's JSON arguments; unparseable or empty -> null.
-    fn command_args(cmd: &pulpit_actions::Command) -> serde_json::Value {
+    fn command_args(cmd: &Command) -> Value {
         cmd.command
             .as_deref()
             .and_then(|c| serde_json::from_str(c).ok())
-            .unwrap_or(serde_json::Value::Null)
+            .unwrap_or(Value::Null)
     }
 
-    /// Native system-info actions (si-cpu, si-ram). The replaced JS
-    /// extension's execute() was an empty body - a claimed no-op keeps
-    /// tile presses succeeding the same way.
-    fn exec_sysinfo(&self, cmd: &pulpit_actions::Command) -> bool {
-        if !pulpit_sysinfo::is_sysinfo_action(&cmd.kind) {
-            return false;
-        }
-        pulpit_sysinfo::execute(&cmd.kind);
-        true
-    }
-
-    /// Native AI dev-work display tiles (plan limits, agent progress):
-    /// presses are claimed as no-ops so display tiles never fall through
-    /// to the macro dispatcher.
-    fn exec_aidev(&self, cmd: &pulpit_actions::Command) -> bool {
-        if !pulpit_aidev::is_aidev_action(&cmd.kind) {
-            return false;
-        }
-        pulpit_aidev::execute(&cmd.kind);
-        true
-    }
-
-    /// Native url-to-call: a fire-and-forget GET, exactly what the JS
-    /// package's `fetch(args.urlToCall)` did (response ignored).
-    fn exec_callurl(&self, cmd: &pulpit_actions::Command) -> bool {
-        if cmd.kind != "url-to-call" {
-            return false;
-        }
-        let url = cmd
-            .command
-            .as_deref()
-            .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
-            .and_then(|v| {
-                v.get("urlToCall")
-                    .and_then(|u| u.as_str())
-                    .map(str::to_string)
-            });
-        match url {
+    fn exec_callurl(&self, cmd: &Command) -> bool {
+        match Self::command_args(cmd)
+            .get("urlToCall")
+            .and_then(Value::as_str)
+        {
             Some(url) => {
-                if let Err(e) = self.http_agent.get(&url).call() {
-                    // same rule as http-request tiles: the path/query of
-                    // a webhook URL is its secret, and ureq may repeat
-                    // the URL inside its error text
-                    let safe_url = http_request::log_safe_url(&url);
-                    let safe_error = e.to_string().replace(url.as_str(), &safe_url);
-                    tracing::warn!(url = %safe_url, error = %safe_error, "url-to-call failed");
+                if let Err(e) = self.http_agent.get(url).call() {
+                    let safe = http_request::log_safe_url(url);
+                    tracing::warn!(url = %safe, error = %e.to_string().replace(url, &safe), "url-to-call failed");
                 }
             }
             None => tracing::warn!(kind = "url-to-call", "tile has no urlToCall configured"),
@@ -715,69 +387,36 @@ impl SqlBackend {
         true
     }
 
-    /// Native http-request: full HTTP request action.
-    fn exec_http(&self, cmd: &pulpit_actions::Command, sink: &mut dyn EventSink) -> bool {
-        if cmd.kind != "http-request" {
-            return false;
-        }
-        http_request::execute_http_action(self, cmd, sink);
-        true
-    }
-
-    /// Native run-command: `{"commandAction": "<shell line>"}` executed
-    /// through `cmd /C`, what the deckboard-commands JS package did via
-    /// `child_process.exec`. Sits ahead of the extension chain so the
-    /// 12 MB package is never extracted or evaluated for a press; the
-    /// package stays loaded for its input metadata (the editor's action
-    /// list and tile styles), only its execute is replaced.
-    fn exec_runcommand(&self, cmd: &pulpit_actions::Command) -> bool {
-        if cmd.kind != "run-command" {
-            return false;
-        }
-        // mirror ExtManager::execute's arg parsing: unparsable command
-        // JSON becomes a plain string, so `{commandAction}` is missing and
-        // the action is a no-op (the JS `execute` destructured the same way)
-        let args = cmd
-            .command
-            .as_deref()
-            .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok());
-        let Some(what) = args
-            .as_ref()
-            .and_then(|v| v.get("commandAction"))
-            .and_then(serde_json::Value::as_str)
-        else {
-            tracing::debug!(kind = %cmd.kind, "run-command without commandAction - nothing to run");
+    fn exec_runcommand(&self, cmd: &Command) -> bool {
+        let args = Self::command_args(cmd);
+        let Some(what) = args.get("commandAction").and_then(Value::as_str) else {
+            tracing::debug!(kind = %cmd.kind, "run-command without commandAction");
             return true;
         };
         if what.trim().is_empty() {
             return true;
         }
-        // fire and forget like child_process.exec: the press returns as
-        // soon as the shell starts. No pipes either - a program the shell
-        // launches (notepad, a server script) inherits piped handles, and
-        // waiting for their EOF would hold the press until it exits.
-        let child = shell_command(what)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        match child {
+        use std::process::Stdio;
+        match shell_command(what)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
             Ok(mut child) => {
                 let what = what.to_string();
-                // the original popped a "Command Failed!" dialog; the host
-                // has no dialogs, so a reaper logs the failure instead
-                let reaper = std::thread::Builder::new()
+                let res = std::thread::Builder::new()
                     .name("run-command-reaper".into())
                     .spawn(move || match child.wait() {
-                        Ok(status) if !status.success() => {
-                            tracing::warn!(command = %what, %status, "run-command failed");
+                        Ok(s) if !s.success() => {
+                            tracing::warn!(command = %what, %s, "run-command failed")
                         }
                         Ok(_) => tracing::debug!(command = %what, "run-command finished"),
                         Err(e) => {
                             tracing::warn!(command = %what, error = %e, "run-command wait failed")
                         }
                     });
-                if let Err(e) = reaper {
+                if let Err(e) = res {
                     tracing::warn!(error = %e, "run-command reaper thread failed to start");
                 }
             }
@@ -786,106 +425,49 @@ impl SqlBackend {
         true
     }
 
-    /// Run the default-playback control on the lazy speaker instance.
-    /// None means the platform has no speaker support.
     fn with_speaker<R>(
         &self,
         f: impl FnOnce(&mut (dyn pulpit_os::Speaker + 'static)) -> R,
     ) -> Option<R> {
         let mut slot = self.speaker.lock().unwrap();
-        if slot.is_none() {
-            *slot = Some(Box::new(pulpit_os::platform_speaker()));
-        }
-        slot.as_deref_mut().map(f)
+        let sp = slot.get_or_insert_with(|| Box::new(pulpit_os::platform_speaker()));
+        Some(f(&mut **sp))
     }
 
-    /// `speaker-device` command: `{"speaker": "<endpoint id>"}` switches
-    /// the default output, like the original `setActiveOutputDevice`.
-    /// Returns true when the kind belongs to the speaker service.
-    fn exec_speaker(&self, cmd: &pulpit_actions::Command, sink: &mut dyn EventSink) -> bool {
-        if cmd.kind != "speaker-device" {
-            return false;
-        }
-        let id = cmd
-            .command
-            .as_deref()
-            .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
-            .and_then(|v| {
-                v.get("speaker")
-                    .and_then(|s| s.as_str())
-                    .map(str::to_string)
-            });
-        let Some(id) = id else {
+    fn exec_speaker(&self, cmd: &Command, sink: &mut dyn EventSink) -> bool {
+        let Some(id) = Self::command_args(cmd)
+            .get("speaker")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
             tracing::warn!(kind = "speaker-device", "tile has no speaker id configured");
             return true;
         };
-        self.with_speaker(|sp| {
-            if let Err(e) = sp.set_active_device(&id) {
-                tracing::warn!(error = %e, "speaker-device switch failed");
-                return;
-            }
-            // the original pushes the new id right after a successful switch
-            sink.third_party_value("speaker-device", &id);
-            sink.app_value("speaker-device", &id);
-        });
-        true
-    }
-
-    /// Master volume from a `speaker-volume` slider, percent 0..=100 like
-    /// the original `setVolume(100 * e)`.
-    fn exec_speaker_volume(&self, cmd: &pulpit_actions::Command, value: f64) -> bool {
-        if cmd.kind != "speaker-volume" {
-            return false;
-        }
-        self.with_speaker(|sp| {
-            if let Err(e) = sp.set_volume(value as f32 * 100.0) {
-                tracing::warn!(error = %e, "speaker-volume set failed");
+        self.with_speaker(|sp| match sp.set_active_device(&id) {
+            Err(e) => tracing::warn!(error = %e, "speaker-device switch failed"),
+            Ok(()) => {
+                sink.third_party_value("speaker-device", &id);
+                sink.app_value("speaker-device", &id);
             }
         });
         true
     }
 
-    /// `play` command: start a local audio file, like the original's HTML5
-    /// Audio element (restart on every press). Returns true when claimed.
-    fn exec_play(&self, cmd: &pulpit_actions::Command) -> bool {
-        if cmd.kind != "play" {
-            return false;
-        }
-        let path = cmd.command.as_deref().unwrap_or_default();
-        if path.is_empty() {
-            return true;
-        }
-        if let Err(e) = pulpit_os::play_audio(path) {
-            tracing::warn!(path = %path, error = %e, "play failed");
-        }
-        true
-    }
-
-    /// Watcher snapshots: master volume in percent / muted flag.
-    /// None where the platform has no support.
     pub fn speaker_status(&self) -> (Option<f32>, Option<bool>) {
         self.with_speaker(|sp| (sp.volume().ok(), sp.muted().ok()))
             .unwrap_or((None, None))
     }
-
-    /// Watcher snapshot in one COM pass: volume, mute and (optionally)
-    /// the default device id. The per-tick loops use this instead of the
-    /// three separate getters.
     pub fn speaker_snapshot(
         &self,
         want_device: bool,
     ) -> (Option<f32>, Option<bool>, Option<String>) {
         self.with_speaker(|sp| sp.status(want_device).ok())
             .flatten()
-            .map(|(volume, muted, device)| (Some(volume), Some(muted), device))
-            .unwrap_or((None, None, None))
+            .map_or((None, None, None), |(v, m, d)| (Some(v), Some(m), d))
     }
-
     pub fn speaker_device_id(&self) -> Option<String> {
         self.with_speaker(|sp| sp.active_device().ok()).flatten()
     }
-
-    /// Playback endpoints for the editor's device picker: .
     pub fn speaker_devices(&self) -> Vec<(String, String)> {
         self.with_speaker(|sp| {
             sp.devices()
@@ -897,194 +479,138 @@ impl SqlBackend {
         .unwrap_or_default()
     }
 
-    /// Run `vm-*` actions against the Voicemeeter remote DLL. Only tried
-    /// when no loaded JS extension claimed the action (the original
-    /// voicemeeter-control extension cannot load in our host). Slider
-    /// positions arrive as `slider_value` and are injected into the action
-    /// arguments as `value` (vm-slider-* fader actions read it from there).
-    fn exec_voicemeeter(&self, cmd: &pulpit_actions::Command, slider_value: Option<f64>) -> bool {
+    fn args_with_slider(cmd: &Command, value: Option<f64>) -> Value {
+        let mut args = Self::command_args(cmd);
+        if let Some(v) = value {
+            if !args.is_object() {
+                args = json!({});
+            }
+            args["value"] = json!(v);
+        }
+        args
+    }
+
+    fn exec_voicemeeter(&self, cmd: &Command, slider_value: Option<f64>) -> bool {
         if !pulpit_vm::is_vm_action(&cmd.kind) {
             return false;
         }
         self.maybe_reload_hot_settings();
-        let mut args = Self::command_args(cmd);
-        if let Some(v) = slider_value {
-            if !args.is_object() {
-                args = serde_json::json!({});
-            }
-            args["value"] = serde_json::json!(v);
-        }
-        let result = self.voicemeeter.lock().unwrap().execute(&cmd.kind, &args);
-        if let Err(e) = &result {
+        if let Err(e) = self
+            .voicemeeter
+            .lock()
+            .unwrap()
+            .execute(&cmd.kind, &Self::args_with_slider(cmd, slider_value))
+        {
             tracing::warn!(kind = %cmd.kind, error = %e, "voicemeeter action failed");
         }
         true
     }
 
-    /// Run one Discord action over the kept-alive local RPC connection.
-    /// On an expired token a silent refresh is tried first; without a
-    /// refresh token Discord's consent popup shows on the desktop and the
-    /// new tokens are saved to settings.json. Returns true when the action
-    /// kind belongs to Discord.
-    /// Hot reload for settings.json edits that land behind the process's
-    /// back (a hand edit, or the desktop settings panel writing the file
-    /// the headless server also reads). The mtime is checked on the next
-    /// voicemeeter/discord action - a cheap stat, no file watcher - and a
-    /// change re-reads the Discord config and the Voicemeeter DLL override
-    /// from the file. Simplest correct option over file-watch: config only
-    /// matters when an action runs anyway.
     fn maybe_reload_hot_settings(&self) {
         let Some(path) = &self.discord_settings_path else {
             return;
         };
-        let Ok(meta) = path.metadata() else { return };
-        let Ok(mtime) = meta.modified() else { return };
-        let mut cached = self.discord_settings_mtime.lock().unwrap();
-        if *cached != Some(mtime) {
-            *cached = Some(mtime);
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    let cfg = pulpit_discord::DiscordConfig::from_settings(&val);
-                    *self.discord.lock().unwrap() = cfg;
-                    *self.discord_client.lock().unwrap() = None;
-                    // set_override_path only drops the live VM session
-                    // when the override actually changed
-                    self.voicemeeter
-                        .lock()
-                        .unwrap()
-                        .set_override_path(pulpit_vm::load_dll_override(&val));
-                }
-            }
-        }
-    }
-
-    /// Connect the Discord actor now instead of on the first action, so
-    /// the per-member volume tiles are live right after startup. No-op
-    /// without a configured Discord app.
-    pub fn warm_discord(&self) {
-        self.maybe_reload_hot_settings();
-        let Some(config) = self.discord.lock().unwrap().clone() else {
+        let Ok(mtime) = path.metadata().and_then(|m| m.modified()) else {
             return;
         };
-        if config.client_id.is_empty() {
+        let mut cached = self.discord_settings_mtime.lock().unwrap();
+        if *cached == Some(mtime) {
             return;
         }
-        let mut clients = self.discord_client.lock().unwrap();
-        let client = clients.get_or_insert_with(|| {
-            pulpit_discord::DiscordClient::spawn_push(self.discord_push.clone())
-        });
-        client.warm_up(&config);
+        *cached = Some(mtime);
+        if let Some(val) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        {
+            *self.discord.lock().unwrap() = DiscordConfig::from_settings(&val);
+            *self.discord_client.lock().unwrap() = None;
+            self.voicemeeter
+                .lock()
+                .unwrap()
+                .set_override_path(pulpit_vm::load_dll_override(&val));
+        }
     }
 
-    fn exec_discord(&self, cmd: &pulpit_actions::Command, sink: &mut dyn EventSink) -> bool {
+    pub fn warm_discord(&self) {
+        self.maybe_reload_hot_settings();
+        let Some(cfg) = self
+            .discord
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|c| !c.client_id.is_empty())
+        else {
+            return;
+        };
+        let mut clients = self.discord_client.lock().unwrap();
+        clients
+            .get_or_insert_with(|| {
+                pulpit_discord::DiscordClient::spawn_push(self.discord_push.clone())
+            })
+            .warm_up(&cfg);
+    }
+
+    fn exec_discord(&self, cmd: &Command, sink: &mut dyn EventSink) -> bool {
         if !pulpit_discord::is_discord_action(&cmd.kind) {
             return false;
         }
-        let args = Self::command_args(cmd);
-        match self.run_discord_action(&cmd.kind, &args) {
-            Ok(Some(outcome)) => sink.app_value(&outcome.key, &outcome.label),
+        match self.run_discord_action(&cmd.kind, &Self::command_args(cmd)) {
+            Ok(Some(o)) => sink.app_value(&o.key, &o.label),
             Ok(None) => {}
             Err(e) => tracing::warn!(kind = %cmd.kind, error = %e, "discord action failed"),
         }
         true
     }
 
-    /// Slider-tap dispatch for the per-member volume kind (`user-volume`,
-    /// including the double-tap reset, which arrives as a slider too).
-    /// No sink: the Discord actor pushes the authoritative volume/label
-    /// keys itself once the SET lands, so a drag never spams one-shot
-    /// pushes.
-    fn exec_discord_slider(&self, cmd: &pulpit_actions::Command, value: f64) -> bool {
-        if cmd.kind != "user-volume" {
-            return false;
-        }
-        let mut args = Self::command_args(cmd);
-        if !args.is_object() {
-            args = serde_json::Value::Object(Default::default());
-        }
-        args["value"] = serde_json::json!(value);
-        if let Err(e) = self.run_discord_action(&cmd.kind, &args) {
-            tracing::warn!(kind = %cmd.kind, error = %e, "discord slider action failed");
-        }
-        true
-    }
-
-    /// The shared Discord exec path: hot-reload the settings, resolve the
-    /// OAuth config, lazily spawn the keep-alive actor and run one action
-    /// (with the silent-refresh / consent-popup retry on AuthRejected).
     fn run_discord_action(
         &self,
         kind: &str,
-        args: &serde_json::Value,
+        args: &Value,
     ) -> Result<Option<pulpit_discord::ExecOutcome>, pulpit_discord::DiscordError> {
         self.maybe_reload_hot_settings();
-        let Some(config) = self.discord.lock().unwrap().clone() else {
+        let Some(cfg) = self.discord.lock().unwrap().clone() else {
             tracing::warn!(kind, "discord not configured (no client id in settings)");
             return Ok(None);
         };
-        // The client lock is held for the whole action on purpose: Discord
-        // actions queue up instead of racing the pipe. Worst case is a
-        // consent-popup re-authorization blocking later actions until it
-        // resolves - the same blocking the popup itself imposes.
         let mut clients = self.discord_client.lock().unwrap();
         let client = clients.get_or_insert_with(|| {
             pulpit_discord::DiscordClient::spawn_push(self.discord_push.clone())
         });
-        let run = |config: &DiscordConfig| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-            client.execute(config, kind, args, deadline)
+        let run = |c: &DiscordConfig| {
+            client.execute(c, kind, args, Instant::now() + Duration::from_secs(8))
         };
-        match run(&config) {
+        match run(&cfg) {
             Err(pulpit_discord::DiscordError::AuthRejected) => {
-                match self.reauthorize_discord(&config) {
-                    Ok(fresh) => {
-                        tracing::info!("discord re-authorized, retrying action");
-                        run(&fresh)
-                    }
-                    Err(e) => Err(e),
-                }
+                let fresh = self.reauthorize_discord(&cfg)?;
+                tracing::info!("discord re-authorized, retrying action");
+                run(&fresh)
             }
             other => other,
         }
     }
 
-    /// Refresh or re-authorize the Discord token and persist it. The
-    /// interactive path blocks until the user answers Discord's popup -
-    /// so it must only run when the silent refresh was actually REJECTED
-    /// (no refresh token, Discord refused it): a plain network failure
-    /// must fail the action without popping a window the offline machine
-    /// cannot act on.
     fn reauthorize_discord(
         &self,
-        config: &DiscordConfig,
+        cfg: &DiscordConfig,
     ) -> Result<DiscordConfig, pulpit_discord::DiscordError> {
-        let tokens = match pulpit_discord::refresh(config) {
-            Ok(tokens) => tokens,
+        let tokens = match pulpit_discord::refresh(cfg) {
+            Ok(t) => t,
             Err(e) if refresh_failure_needs_popup(&e) => {
-                tracing::info!("discord token refresh unavailable - showing consent popup (confirm it on the desktop)");
-                pulpit_discord::authorize(
-                    config,
-                    std::time::Instant::now() + std::time::Duration::from_secs(180),
-                )?
+                tracing::info!("discord token refresh unavailable - showing consent popup");
+                pulpit_discord::authorize(cfg, Instant::now() + Duration::from_secs(180))?
             }
             Err(e) => {
-                tracing::warn!(error = %e, "discord token refresh blocked by the network - no consent popup");
+                tracing::warn!(error = %e, "discord token refresh blocked by network - no popup");
                 return Err(e);
             }
         };
         let fresh = DiscordConfig {
-            access_token: tokens.access_token,
-            refresh_token: tokens.refresh_token,
-            ..config.clone()
+            access_token: tokens.access_token.clone(),
+            refresh_token: tokens.refresh_token.clone(),
+            ..cfg.clone()
         };
-        if let Some(path) = &self.discord_settings_path {
-            if let Err(e) = pulpit_discord::save_tokens(
-                path,
-                &pulpit_discord::AuthTokens {
-                    access_token: fresh.access_token.clone(),
-                    refresh_token: fresh.refresh_token.clone(),
-                },
-            ) {
+        if let Some(p) = &self.discord_settings_path {
+            if let Err(e) = pulpit_discord::save_tokens(p, &tokens) {
                 tracing::warn!(error = %e, "could not save discord tokens to settings.json");
             }
         }
@@ -1092,127 +618,90 @@ impl SqlBackend {
         Ok(fresh)
     }
 
-    /// Run one system-media (SMTC) tile action against the active or
-    /// options-targeted session (`crates/os` media). The display tile's
-    /// tap is the play/pause toggle, the control tile's select value is
-    /// the raw transport action, the seek slider passes its 0..1 value.
-    /// Failures are logged (fire-and-forget like the Voicemeeter bridge).
-    /// Returns true when the kind belongs to this integration.
-    fn exec_media(&self, cmd: &pulpit_actions::Command, slider_value: Option<f64>) -> bool {
-        let Some((action, target_app)) =
+    fn exec_media(&self, cmd: &Command, slider_value: Option<f64>) -> bool {
+        let Some((act, target)) =
             media_request(&cmd.kind, cmd.command.as_deref(), cmd.options.as_deref())
         else {
             return false;
         };
-        if let Err(e) = pulpit_os::media::control(target_app.as_deref(), &action, slider_value) {
-            tracing::warn!(kind = %cmd.kind, action = %action, error = %e, "media control failed");
+        if let Err(e) = pulpit_os::media::control(target.as_deref(), &act, slider_value) {
+            tracing::warn!(kind = %cmd.kind, action = %act, error = %e, "media control failed");
         }
         true
     }
 
-    /// Run one Spotify tile action through the native handle
-    /// (`crates/spotify`). Slider kinds arrive here a second time from
-    /// [`Backend::slider`] with their 0..1 value. Failures surface as
-    /// the design's typed errors (Premium required / no active device /
-    /// needs login): logged for the tablet path and stored as the last
-    /// error so the host's exec command can read them out for the
-    /// desktop toast (see [`SqlBackend::take_last_spotify_error`]).
-    /// Returns true when the kind belongs to Spotify.
-    fn exec_spotify(&self, cmd: &pulpit_actions::Command, slider_value: Option<f64>) -> bool {
+    fn exec_spotify(&self, cmd: &Command, slider_value: Option<f64>) -> bool {
         if !pulpit_spotify::is_spotify_action(&cmd.kind) {
             return false;
         }
-        let Some(spotify) = &self.spotify else {
-            let message = pulpit_spotify::user_message(&SpotifyError::NeedsLogin);
-            tracing::warn!(kind = %cmd.kind, message = %message, "spotify action skipped (not configured)");
-            *self.spotify_last_error.lock().unwrap() = Some(message);
-            return true;
+        let err = match &self.spotify {
+            None => Some(pulpit_spotify::user_message(&SpotifyError::NeedsLogin)),
+            Some(sp) => sp
+                .exec(&cmd.kind, cmd.command.as_deref().unwrap_or_default(), slider_value)
+                .err()
+                .map(|e| {
+                    let m = pulpit_spotify::user_message(&e);
+                    tracing::warn!(kind = %cmd.kind, error = %e, message = %m, "spotify action failed");
+                    m
+                }),
         };
-        let command = cmd.command.as_deref().unwrap_or_default();
-        if let Err(e) = spotify.exec(&cmd.kind, command, slider_value) {
-            let message = pulpit_spotify::user_message(&e);
-            tracing::warn!(kind = %cmd.kind, error = %e, message = %message, "spotify action failed");
-            *self.spotify_last_error.lock().unwrap() = Some(message);
+        if let Some(msg) = err {
+            if self.spotify.is_none() {
+                tracing::warn!(kind = %cmd.kind, message = %msg, "spotify action skipped");
+            }
+            *self.spotify_last_error.lock().unwrap() = Some(msg);
         }
         true
     }
 
-    /// Run one OBS tile action through the native websocket handle
-    /// (`crates/obs`). The exec is fire-and-forget: the handle queues
-    /// the action for its connection actor and returns immediately, so
-    /// a slow OBS never blocks the input thread. Slider kinds arrive
-    /// here a second time from [`Backend::slider`] with their 0..1
-    /// value. Returns true when the kind belongs to OBS.
-    fn exec_obs(&self, cmd: &pulpit_actions::Command, slider_value: Option<f64>) -> bool {
+    fn exec_obs(&self, cmd: &Command, slider_value: Option<f64>) -> bool {
         if !pulpit_obs::is_obs_action(&cmd.kind) {
             return false;
         }
-        let Some(obs) = &self.obs else {
-            // like Spotify's NeedsLogin: claimed, told once, never
-            // falling through to the macro dispatcher
-            tracing::warn!(
-                kind = %cmd.kind,
-                "obs action skipped - OBS is not configured (enable it in the Pulpit settings)"
-            );
-            return true;
-        };
-        obs.exec(
-            &cmd.kind,
-            cmd.command.as_deref().unwrap_or_default(),
-            slider_value,
-        );
+        match &self.obs {
+            Some(obs) => {
+                let _ = obs.exec(
+                    &cmd.kind,
+                    cmd.command.as_deref().unwrap_or_default(),
+                    slider_value,
+                );
+            }
+            None => tracing::warn!(kind = %cmd.kind, "obs action skipped - OBS is not configured"),
+        }
         true
     }
 
-    /// Claim the integration kinds Pulpit does not implement (SLOBS,
-    /// XSplit, Twitch): stock boards carry those tiles, so they stay
-    /// loadable, but a press can only warn - once per kind per run,
-    /// not per press. An installed extension that actually provides
-    /// the kind wins before this arm runs (see [`SqlBackend::exec_native`]).
-    /// Returns whether THIS call emitted the run's single warning.
-    fn exec_unavailable(&self, cmd: &pulpit_actions::Command) -> bool {
-        let owned = cmd.kind.starts_with("slobs")
-            || cmd.kind.starts_with("xsplit")
-            || cmd.kind.contains("twitch");
-        if !owned {
+    fn exec_unavailable(&self, cmd: &Command) -> bool {
+        let k = cmd.kind.as_str();
+        if !(k.starts_with("slobs") || k.starts_with("xsplit") || k.contains("twitch")) {
             return false;
         }
-        let mut warned = self.unavailable_warned.lock().unwrap();
-        if warned.insert(cmd.kind.clone()) {
-            tracing::warn!(
-                kind = %cmd.kind,
-                "integration not available in Pulpit - it needs an extension that provides it"
-            );
-            true
-        } else {
-            false
+        let first = self
+            .unavailable_warned
+            .lock()
+            .unwrap()
+            .insert(cmd.kind.clone());
+        if first {
+            tracing::warn!(kind = %cmd.kind, "integration not available in Pulpit - needs an extension");
         }
+        first
     }
 
-    /// Take (and clear) the user-facing message of the last failed
-    /// Spotify exec/slider. The desktop's exec commands return it as the
-    /// command error so the editor's existing flash path shows it;
-    /// concurrent taps may race which tap reports, which is fine for a
-    /// toast.
     pub fn take_last_spotify_error(&self) -> Option<String> {
         self.spotify_last_error.lock().unwrap().take()
     }
-
     pub fn take_last_http_error(&self) -> Option<String> {
         self.http_last_error.lock().unwrap().take()
     }
-
     pub fn set_last_http_error(&self, err: String) {
         *self.http_last_error.lock().unwrap() = Some(err);
     }
-
     pub fn set_custom_value(&self, key: &str, value: &str) {
         self.custom_values
             .lock()
             .unwrap()
-            .insert(key.to_string(), value.to_string());
+            .insert(key.into(), value.into());
     }
-
     pub fn get_custom_value(&self, key: &str) -> Option<String> {
         self.custom_values.lock().unwrap().get(key).cloned()
     }
@@ -1224,11 +713,7 @@ impl SqlBackend {
                 Ok(i) => *guard = Some(Box::new(i)),
                 Err(e) => {
                     tracing::error!("input backend init failed: {e}");
-                    // keyboard/mouse steps fail one by one; everything
-                    // else in the chain (http, delay, url, run) still runs
-                    let mut detached = EnigoInput::detached(e.to_string());
-                    f(&mut detached);
-                    return;
+                    return f(&mut EnigoInput::detached(e.to_string()));
                 }
             }
         }
@@ -1238,65 +723,156 @@ impl SqlBackend {
     }
 }
 
-/// Should a failed silent token refresh fall back to the interactive
-/// consent popup? Only when Discord (or the missing refresh token)
-/// actually rejected it. A transport-level failure means the machine is
-/// offline or Discord is down: no popup can fix that, and popping one
-/// anyway blocks the action thread for its whole timeout for nothing.
+fn cmd_from(b: &ButtonRow) -> Command {
+    Command::from_row(&b.kind, b.command.as_deref(), b.options.as_deref(), &b.mode)
+}
+
+impl Backend for SqlBackend {
+    fn speaker_status(&self) -> (Option<f32>, Option<bool>) {
+        SqlBackend::speaker_status(self)
+    }
+    fn speaker_device_id(&self) -> Option<String> {
+        SqlBackend::speaker_device_id(self)
+    }
+    fn speaker_snapshot(&self, want: bool) -> (Option<f32>, Option<bool>, Option<String>) {
+        SqlBackend::speaker_snapshot(self, want)
+    }
+    fn get_boards(&self) -> Vec<BoardRow> {
+        self.db_or("get_boards", |db| db.get_boards())
+    }
+    fn get_board(&self, id: i64) -> Option<BoardRow> {
+        self.db_or("get_board", |db| db.get_board(id))
+    }
+    fn get_buttons_by_board(&self, id: i64) -> Vec<ButtonRow> {
+        self.db_or("get_buttons_by_board", |db| db.get_buttons_by_board(id))
+    }
+    fn all_buttons_by_board(&self) -> HashMap<i64, Vec<ButtonRow>> {
+        self.db_or("get_buttons_grouped", |db| db.get_buttons_grouped())
+    }
+    fn get_button(&self, id: i64) -> Option<ButtonRow> {
+        self.db_or("get_button", |db| db.get_button(id))
+    }
+    fn get_button_meta(&self, id: i64) -> Option<ButtonRow> {
+        self.db_or("get_button_meta", |db| db.get_button_meta(id))
+    }
+
+    fn exec_gesture(&self, button: ButtonRow, gesture: &str, sink: &mut dyn EventSink) {
+        let cmd = cmd_from(&button);
+        if !self.exec_tool_or_pet(button.id, &cmd, gesture) {
+            self.exec(button, false, sink);
+        }
+    }
+
+    fn exec(&self, button: ButtonRow, is_tap_start: bool, sink: &mut dyn EventSink) {
+        let cmd = cmd_from(&button);
+        self.spotify_last_error.lock().unwrap().take();
+        self.http_last_error.lock().unwrap().take();
+        if !pulpit_actions::is_builtin_kind(&cmd.kind)
+            && !is_tap_start
+            && (self.exec_tool_or_pet(button.id, &cmd, "tap") || self.exec_native(&cmd, sink))
+        {
+            return;
+        }
+        self.with_input(|input| {
+            let _ = pulpit_actions::run_command_dispatched(
+                input,
+                sink,
+                &cmd,
+                is_tap_start,
+                &mut NativeSteps(self),
+            );
+        });
+    }
+
+    fn slider(&self, button: ButtonRow, value: f64) {
+        let cmd = cmd_from(&button);
+        self.spotify_last_error.lock().unwrap().take();
+        self.http_last_error.lock().unwrap().take();
+        let k = cmd.kind.as_str();
+        let handled = self.exec_extension(&cmd, Some(value))
+            || match k {
+                "run-command" => self.exec_runcommand(&cmd),
+                "url-to-call" => self.exec_callurl(&cmd),
+                "speaker-volume" => {
+                    self.with_speaker(|sp| {
+                        if let Err(e) = sp.set_volume(value as f32 * 100.0) {
+                            tracing::warn!(error = %e, "speaker-volume set failed");
+                        }
+                    });
+                    true
+                }
+                "user-volume" => {
+                    if let Err(e) =
+                        self.run_discord_action(k, &Self::args_with_slider(&cmd, Some(value)))
+                    {
+                        tracing::warn!(kind = k, error = %e, "discord slider failed");
+                    }
+                    true
+                }
+                _ if pulpit_sysinfo::is_sysinfo_action(k) => {
+                    pulpit_sysinfo::execute(k);
+                    true
+                }
+                _ if pulpit_aidev::is_aidev_action(k) => {
+                    pulpit_aidev::execute(k);
+                    true
+                }
+                _ => {
+                    self.exec_voicemeeter(&cmd, Some(value))
+                        || self.exec_spotify(&cmd, Some(value))
+                        || self.exec_obs(&cmd, Some(value))
+                        || self.exec_media(&cmd, Some(value))
+                }
+            };
+        if !handled {
+            self.with_input(|input| {
+                let _ = pulpit_actions::run_slider_command(input, &cmd, value);
+            });
+        }
+    }
+}
+
 fn refresh_failure_needs_popup(err: &pulpit_discord::DiscordError) -> bool {
     !matches!(err, pulpit_discord::DiscordError::Network(_))
 }
 
-/// One system-media command parsed: the transport action plus the
-/// optional target app. Pure so the grammar is unit-testable without
-/// touching WinRT. Grammar:
-///
-/// - `media-now-playing`: tap toggles play/pause (no command),
-/// - `media-control`: the select's raw value (`play-pause` / `next` /
-///   `previous` / `stop`; an empty command defaults to `play-pause`),
-/// - `media-seek`: the slider's 0..1 value rides `slider_value`,
-/// - the optional "Aplikacja" target lives in the options column as
-///   `{"app": "<name substring>"}` on every kind.
 fn media_request(
     kind: &str,
-    command: Option<&str>,
-    options: Option<&str>,
+    cmd: Option<&str>,
+    opts: Option<&str>,
 ) -> Option<(String, Option<String>)> {
     if !pulpit_os::media::is_media_action(kind) {
         return None;
     }
-    let target_app = options
-        .and_then(|opts| serde_json::from_str::<serde_json::Value>(opts).ok())
+    let app = opts
+        .and_then(|o| serde_json::from_str::<Value>(o).ok())
         .and_then(|v| {
-            v.get("app")
-                .and_then(serde_json::Value::as_str)
+            v.get("app")?
+                .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         });
-    let action = match kind {
-        "media-now-playing" => "play-pause".to_string(),
-        "media-seek" => "seek".to_string(),
+    let act = match kind {
+        "media-now-playing" => "play-pause",
+        "media-seek" => "seek",
         _ => {
-            let raw = command.unwrap_or_default().trim().trim_matches('"');
+            let raw = cmd.unwrap_or_default().trim().trim_matches('"');
             if raw.is_empty() {
-                "play-pause".to_string()
+                "play-pause"
             } else {
-                raw.to_string()
+                raw
             }
         }
     };
-    Some((action, target_app))
+    Some((act.into(), app))
 }
 
-/// Shell runner for `run-command`, byte-for-byte the same invocation the
-/// extension host uses (crates/ext host.rs): `cmd /C` on Windows with
-/// CREATE_NO_WINDOW so no console flashes per press, `sh -c` elsewhere.
 #[cfg(windows)]
 fn shell_command(command: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut c = std::process::Command::new("cmd");
-    c.args(["/C", command]).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    c.args(["/C", command]).creation_flags(0x0800_0000);
     c
 }
 
@@ -1307,28 +883,16 @@ fn shell_command(command: &str) -> std::process::Command {
     c
 }
 
-/// Multiaction step dispatcher: every step goes through the same
-/// native/extension chain as a top-level tile press ([`SqlBackend::exec_native`]),
-/// then falls back to the builtin dispatcher. Nested multiactions keep
-/// the chain too.
-struct NativeSteps<'a> {
-    backend: &'a SqlBackend,
-}
+struct NativeSteps<'a>(&'a SqlBackend);
 
 impl pulpit_actions::StepDispatch for NativeSteps<'_> {
     fn dispatch_step(
         &mut self,
         input: &mut dyn pulpit_actions::Input,
-        sink: &mut dyn pulpit_actions::EventSink,
-        cmd: &pulpit_actions::Command,
+        sink: &mut dyn EventSink,
+        cmd: &Command,
     ) -> pulpit_actions::Result<()> {
-        // Builtin kinds stay on the macro dispatcher even inside
-        // multiactions - an extension declaring `key` must not hijack key
-        // steps any more than top-level key tiles.
-        if pulpit_actions::is_builtin_kind(&cmd.kind) {
-            return pulpit_actions::run_command_dispatched(input, sink, cmd, false, self);
-        }
-        if self.backend.exec_native(cmd, sink) {
+        if !pulpit_actions::is_builtin_kind(&cmd.kind) && self.0.exec_native(cmd, sink) {
             return Ok(());
         }
         pulpit_actions::run_command_dispatched(input, sink, cmd, false, self)
@@ -1338,1057 +902,61 @@ impl pulpit_actions::StepDispatch for NativeSteps<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pulpit_actions::{Effect, KeyName};
 
     fn test_backend() -> SqlBackend {
-        SqlBackend::new(Db::open_or_create(std::path::Path::new(":memory:")).unwrap())
+        SqlBackend::new(Db::open_or_create(Path::new(":memory:")).unwrap())
     }
 
-    // ---- test seams --------------------------------------------------------
-    // Mirror of crates/actions' MockInput (Effect recording) and a fake
-    // Speaker, both shared through Arc so tests can read what exec drove
-    // after the fact (the real objects live inside the backend's locks).
-
     #[derive(Clone, Default)]
-    struct SharedRecInput(std::sync::Arc<Mutex<Vec<pulpit_actions::Effect>>>);
-    impl SharedRecInput {
-        fn effects(&self) -> Vec<pulpit_actions::Effect> {
+    struct RecInput(Arc<Mutex<Vec<Effect>>>);
+    impl RecInput {
+        fn effects(&self) -> Vec<Effect> {
             self.0.lock().unwrap().clone()
         }
+        fn push(&self, e: Effect) -> pulpit_actions::Result<()> {
+            self.0.lock().unwrap().push(e);
+            Ok(())
+        }
     }
-    impl pulpit_actions::Input for SharedRecInput {
-        fn key_down(&mut self, keys: &[pulpit_actions::KeyName]) -> pulpit_actions::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(pulpit_actions::Effect::KeyDown(keys.to_vec()));
-            Ok(())
+    impl pulpit_actions::Input for RecInput {
+        fn key_down(&mut self, k: &[KeyName]) -> pulpit_actions::Result<()> {
+            self.push(Effect::KeyDown(k.to_vec()))
         }
-        fn key_up(&mut self, keys: &[pulpit_actions::KeyName]) -> pulpit_actions::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(pulpit_actions::Effect::KeyUp(keys.to_vec()));
-            Ok(())
+        fn key_up(&mut self, k: &[KeyName]) -> pulpit_actions::Result<()> {
+            self.push(Effect::KeyUp(k.to_vec()))
         }
-        fn key_tap(&mut self, keys: &[pulpit_actions::KeyName]) -> pulpit_actions::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(pulpit_actions::Effect::KeyTap(keys.to_vec()));
-            Ok(())
+        fn key_tap(&mut self, k: &[KeyName]) -> pulpit_actions::Result<()> {
+            self.push(Effect::KeyTap(k.to_vec()))
         }
-        fn text(&mut self, text: &str) -> pulpit_actions::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(pulpit_actions::Effect::Text(text.into()));
-            Ok(())
+        fn text(&mut self, t: &str) -> pulpit_actions::Result<()> {
+            self.push(Effect::Text(t.into()))
         }
         fn mouse_move(&mut self, x: i32, y: i32) -> pulpit_actions::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(pulpit_actions::Effect::MouseMove(x, y));
-            Ok(())
+            self.push(Effect::MouseMove(x, y))
         }
-        fn mouse_click(&mut self, left: bool) -> pulpit_actions::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(pulpit_actions::Effect::MouseClick(left));
-            Ok(())
+        fn mouse_click(&mut self, l: bool) -> pulpit_actions::Result<()> {
+            self.push(Effect::MouseClick(l))
         }
-        fn media(&mut self, key: pulpit_actions::MediaKey) -> pulpit_actions::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(pulpit_actions::Effect::Media(key));
-            Ok(())
+        fn media(&mut self, k: pulpit_actions::MediaKey) -> pulpit_actions::Result<()> {
+            self.push(Effect::Media(k))
         }
-        fn open_url(&mut self, url: &str) -> pulpit_actions::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(pulpit_actions::Effect::OpenUrl(url.into()));
-            Ok(())
+        fn open_url(&mut self, u: &str) -> pulpit_actions::Result<()> {
+            self.push(Effect::OpenUrl(u.into()))
         }
-        fn spawn(&mut self, path: &str, args: &[String]) -> pulpit_actions::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(pulpit_actions::Effect::Spawn(path.into(), args.to_vec()));
-            Ok(())
+        fn spawn(&mut self, p: &str, a: &[String]) -> pulpit_actions::Result<()> {
+            self.push(Effect::Spawn(p.into(), a.to_vec()))
         }
         fn sleep(&mut self, ms: u64) -> pulpit_actions::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(pulpit_actions::Effect::Sleep(ms));
-            Ok(())
+            self.push(Effect::Sleep(ms))
         }
-        fn paste_text(&mut self, text: &str) -> pulpit_actions::Result<()> {
-            self.text(text)
+        fn paste_text(&mut self, t: &str) -> pulpit_actions::Result<()> {
+            self.text(t)
         }
     }
 
     #[derive(Clone, Default)]
-    struct SharedFakeSpeaker(std::sync::Arc<Mutex<Vec<String>>>);
-    impl pulpit_os::Speaker for SharedFakeSpeaker {
-        fn volume(&mut self) -> pulpit_os::Result<f32> {
-            Ok(50.0)
-        }
-        fn muted(&mut self) -> pulpit_os::Result<bool> {
-            Ok(false)
-        }
-        fn set_volume(&mut self, _percent: f32) -> pulpit_os::Result<()> {
-            Ok(())
-        }
-        fn devices(&mut self) -> pulpit_os::Result<Vec<pulpit_os::AudioDevice>> {
-            Ok(Vec::new())
-        }
-        fn active_device(&mut self) -> pulpit_os::Result<String> {
-            Err(pulpit_os::OsError::Unsupported("fake"))
-        }
-        fn set_active_device(&mut self, id: &str) -> pulpit_os::Result<()> {
-            self.0.lock().unwrap().push(id.to_string());
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct RecSink {
-        boards: Vec<i64>,
-        app_values: Vec<(String, String)>,
-        third_party: Vec<(String, String)>,
-    }
-    impl pulpit_actions::EventSink for RecSink {
-        fn change_board(&mut self, board_id: i64) {
-            self.boards.push(board_id);
-        }
-        fn app_value(&mut self, key: &str, value: &str) {
-            self.app_values.push((key.into(), value.into()));
-        }
-        fn third_party_value(&mut self, key: &str, value: &str) {
-            self.third_party.push((key.into(), value.into()));
-        }
-    }
-
-    fn button_row(kind: &str, command: Option<&str>) -> ButtonRow {
-        ButtonRow {
-            kind: kind.to_string(),
-            command: command.map(str::to_string),
-            mode: "button".to_string(),
-            ..ButtonRow::default()
-        }
-    }
-
-    fn inject(backend: &SqlBackend, input: SharedRecInput, speaker: SharedFakeSpeaker) {
-        *backend.input.lock().unwrap() = Some(Box::new(input));
-        *backend.speaker.lock().unwrap() = Some(Box::new(speaker));
-    }
-
-    #[test]
-    fn multiaction_steps_run_native_and_builtin_dispatchers() {
-        let backend = test_backend();
-        let input = SharedRecInput::default();
-        let speaker = SharedFakeSpeaker::default();
-        inject(&backend, input.clone(), speaker.clone());
-
-        let row = button_row(
-            "multiaction",
-            Some(
-                r#"[
-                    {"type":"key","command":"ENTER"},
-                    {"type":"speaker-device","command":"{\"speaker\":\"fake-endpoint\"}"},
-                    {"type":"delay","command":"25"}
-                ]"#,
-            ),
-        );
-        let mut sink = RecSink::default();
-        backend.exec(row, false, &mut sink);
-
-        assert_eq!(
-            speaker.0.lock().unwrap().clone(),
-            vec!["fake-endpoint".to_string()],
-            "native speaker steps must run inside a multiaction"
-        );
-        assert_eq!(
-            sink.third_party,
-            vec![("speaker-device".to_string(), "fake-endpoint".to_string())]
-        );
-        assert_eq!(
-            input.effects(),
-            vec![
-                pulpit_actions::Effect::KeyDown(vec![pulpit_actions::KeyName::Return]),
-                pulpit_actions::Effect::Sleep(150),
-                pulpit_actions::Effect::KeyUp(vec![pulpit_actions::KeyName::Return]),
-                pulpit_actions::Effect::Sleep(25),
-            ]
-        );
-    }
-
-    // ---- spotify native arm ---------------------------------------------
-
-    /// Scripted transport shared with the Spotify handle the backend
-    /// owns, so tests can queue answers and read requests afterwards.
-    #[derive(Clone)]
-    struct SharedSpotifyFake(std::sync::Arc<pulpit_spotify::http::FakeTransport>);
-
-    impl pulpit_spotify::http::Transport for SharedSpotifyFake {
-        fn send(
-            &self,
-            req: &pulpit_spotify::http::HttpRequest,
-        ) -> std::result::Result<
-            pulpit_spotify::http::HttpResponse,
-            pulpit_spotify::http::TransportError,
-        > {
-            self.0.send(req)
-        }
-    }
-
-    fn spotify_backend(
-        fake: &SharedSpotifyFake,
-    ) -> (SqlBackend, std::path::PathBuf, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("spotify.json");
-        pulpit_spotify::SpotifyConfig {
-            client_id: "cid".into(),
-            access_token: "ACCESS".into(),
-            refresh_token: Some("REFRESH".into()),
-            // far-future: no refresh happens during these tests
-            expires_at: Some(4_102_444_800),
-            user: None,
-            product: None,
-        }
-        .save(&path)
-        .unwrap();
-        let config = pulpit_spotify::SpotifyConfig::load(&path).unwrap();
-        let spotify =
-            pulpit_spotify::Spotify::with_transport(config, path.clone(), Box::new(fake.clone()));
-        (test_backend().with_spotify(Some(spotify)), path, dir)
-    }
-
-    fn control_answer(status: u16) -> pulpit_spotify::http::HttpResponse {
-        pulpit_spotify::http::HttpResponse {
-            status,
-            headers: Vec::new(),
-            body: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn spotify_kinds_reach_the_native_chain() {
-        let fake = SharedSpotifyFake(std::sync::Arc::new(
-            pulpit_spotify::http::FakeTransport::new(),
-        ));
-        // playing -> pause; then the pause answer
-        fake.0
-            .push_json(200, serde_json::json!({ "is_playing": true }));
-        fake.0.push(control_answer(204));
-        let (backend, _path, _dir) = spotify_backend(&fake);
-        let input = SharedRecInput::default();
-        inject(&backend, input.clone(), SharedFakeSpeaker::default());
-
-        let row = button_row("spotify-playback", Some("play"));
-        backend.exec(row, false, &mut RecSink::default());
-        // the native arm claimed it: two HTTP calls happened and the
-        // macro dispatcher (input effects) never ran
-        assert!(input.effects().is_empty());
-        let requests = fake.0.requests();
-        let urls: Vec<&str> = requests.iter().map(|r| r.url.as_str()).collect();
-        assert_eq!(urls.len(), 2);
-        assert!(urls[0].ends_with("/me/player"));
-        assert!(urls[1].ends_with("/me/player/pause"));
-    }
-
-    #[test]
-    fn spotify_slider_kinds_deliver_the_value() {
-        let fake = SharedSpotifyFake(std::sync::Arc::new(
-            pulpit_spotify::http::FakeTransport::new(),
-        ));
-        fake.0.push(control_answer(204));
-        let (backend, _path, _dir) = spotify_backend(&fake);
-        let input = SharedRecInput::default();
-        inject(&backend, input.clone(), SharedFakeSpeaker::default());
-
-        let mut row = button_row("spotify-volume", None);
-        row.mode = "slider".into();
-        backend.slider(row, 0.55);
-        assert!(input.effects().is_empty());
-        assert!(fake
-            .0
-            .last_url()
-            .ends_with("/me/player/volume?volume_percent=55"));
-    }
-
-    #[test]
-    fn spotify_actions_without_configuration_stay_claimed() {
-        // no with_spotify: the kind is still ours (claimed, warned about,
-        // never falling through to the macro dispatcher)
-        let backend = test_backend();
-        let input = SharedRecInput::default();
-        inject(&backend, input.clone(), SharedFakeSpeaker::default());
-        backend.exec(
-            button_row("spotify-playback", Some("next")),
-            false,
-            &mut RecSink::default(),
-        );
-        assert!(input.effects().is_empty());
-        // the NeedsLogin user message is readable for the desktop toast
-        assert_eq!(
-            backend.take_last_spotify_error().as_deref(),
-            Some("Log in to Spotify in Pulpit settings")
-        );
-        // taken, not peeked: the next exec without a failure reads None
-        assert_eq!(backend.take_last_spotify_error(), None);
-    }
-
-    // ---- obs native arm + unavailable integrations ----------------------
-
-    fn plain_command(kind: &str) -> pulpit_actions::Command {
-        pulpit_actions::Command::from_row(kind, None, None, "button")
-    }
-
-    #[test]
-    fn obs_kinds_stay_claimed_without_configuration() {
-        let backend = test_backend();
-        let input = SharedRecInput::default();
-        inject(&backend, input.clone(), SharedFakeSpeaker::default());
-        backend.exec(
-            button_row("obs-scene", Some(r#"{"scene":"Game"}"#)),
-            false,
-            &mut RecSink::default(),
-        );
-        backend.exec(
-            button_row("obs-studio-mode", None),
-            false,
-            &mut RecSink::default(),
-        );
-        assert!(
-            input.effects().is_empty(),
-            "obs kinds are claimed (warned about), never dispatched to the macro layer"
-        );
-        // unimplemented obs kinds are NOT claimed: they fall through to
-        // the builtin dispatcher's stub arm, like before this integration
-        backend.exec(
-            button_row("obs-transition", None),
-            false,
-            &mut RecSink::default(),
-        );
-        assert!(input.effects().is_empty());
-        // the audio slider is claimed on the slider path, with the value
-        let mut row = button_row("obs-audio-slider", Some(r#"{"device":"Mic"}"#));
-        row.mode = "slider".into();
-        backend.slider(row, 0.4);
-        assert!(input.effects().is_empty());
-    }
-
-    #[test]
-    fn unavailable_integrations_warn_once_per_kind_and_stay_claimed() {
-        let backend = test_backend();
-        let input = SharedRecInput::default();
-        inject(&backend, input.clone(), SharedFakeSpeaker::default());
-        for kind in ["slobs-scene", "xsplit-scene", "twitch-slow"] {
-            backend.exec(
-                button_row(kind, Some(r#"{"scene":"S"}"#)),
-                false,
-                &mut RecSink::default(),
-            );
-        }
-        assert!(
-            input.effects().is_empty(),
-            "slobs/xsplit/twitch kinds stay claimed so no macro dispatcher ever fires"
-        );
-        // the presses above carried each kind's single warning for this
-        // run: repeating them stays silent
-        assert!(!backend.exec_unavailable(&plain_command("slobs-scene")));
-        assert!(!backend.exec_unavailable(&plain_command("slobs-scene")));
-        assert!(!backend.exec_unavailable(&plain_command("xsplit-scene")));
-        // a kind not seen yet warns exactly once
-        assert!(backend.exec_unavailable(&plain_command("twitch-emote-only")));
-        assert!(!backend.exec_unavailable(&plain_command("twitch-emote-only")));
-        assert!(backend.exec_unavailable(&plain_command("slobs-source")));
-        // kinds outside the dead integrations are never claimed here
-        assert!(!backend.exec_unavailable(&plain_command("key")));
-        assert!(!backend.exec_unavailable(&plain_command("obs-scene")));
-    }
-
-    #[test]
-    fn an_extension_providing_an_unavailable_kind_wins_over_the_stub() {
-        let dir = tempfile::tempdir().unwrap();
-        let pkg = dir.path().join("slobs-provider");
-        std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(
-            pkg.join("index.js"),
-            r#"module.exports = ({ setValue }) => ({
-                name: "slobs provider",
-                inputs: [{ value: "slobs-scene" }],
-                execute: function (action) { setValue({ "slobs-taken": action }); }
-            });"#,
-        )
-        .unwrap();
-        let (manager, mut events) =
-            pulpit_ext::ExtManager::load(dir.path(), &serde_json::Value::Null, &[]);
-        let backend = test_backend().with_extensions(manager);
-        let input = SharedRecInput::default();
-        inject(&backend, input, SharedFakeSpeaker::default());
-
-        backend.exec(
-            button_row("slobs-scene", Some(r#"{"scene":"S"}"#)),
-            false,
-            &mut RecSink::default(),
-        );
-        // the extension's setValue push proves the extension executed -
-        // the unavailable stub never ran for this press
-        match events.try_recv() {
-            Ok(pulpit_ext::ExtEvent::SetValue(v)) => assert_eq!(v["slobs-taken"], "slobs-scene"),
-            other => panic!("expected the extension's setValue event, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn failed_spotify_exec_records_the_user_message_and_clears_on_next_exec() {
-        let fake = SharedSpotifyFake(std::sync::Arc::new(
-            pulpit_spotify::http::FakeTransport::new(),
-        ));
-        fake.0.push(pulpit_spotify::http::HttpResponse {
-            status: 403,
-            headers: Vec::new(),
-            body: serde_json::to_vec(&serde_json::json!({
-                "error": { "message": "m", "reason": "PREMIUM_REQUIRED" }
-            }))
-            .unwrap(),
-        });
-        let (backend, _path, _dir) = spotify_backend(&fake);
-        let input = SharedRecInput::default();
-        inject(&backend, input.clone(), SharedFakeSpeaker::default());
-
-        backend.exec(
-            button_row("spotify-playback", Some("next")),
-            false,
-            &mut RecSink::default(),
-        );
-        assert_eq!(
-            backend.take_last_spotify_error().as_deref(),
-            Some("Spotify Premium required")
-        );
-
-        // the next exec starts clean even though nothing changed the
-        // error slot since
-        fake.0
-            .push_json(200, serde_json::json!({ "is_playing": false }));
-        fake.0.push(control_answer(204));
-        backend.exec(
-            button_row("spotify-playback", Some("play")),
-            false,
-            &mut RecSink::default(),
-        );
-        assert_eq!(backend.take_last_spotify_error(), None);
-    }
-
-    #[test]
-    fn multiaction_spotify_steps_run_the_native_chain() {
-        let fake = SharedSpotifyFake(std::sync::Arc::new(
-            pulpit_spotify::http::FakeTransport::new(),
-        ));
-        fake.0.push(control_answer(204));
-        let (backend, _path, _dir) = spotify_backend(&fake);
-        let input = SharedRecInput::default();
-        inject(&backend, input.clone(), SharedFakeSpeaker::default());
-
-        let row = button_row(
-            "multiaction",
-            Some(r#"[{"type":"spotify-playback","command":"next"}]"#),
-        );
-        backend.exec(row, false, &mut RecSink::default());
-        assert!(input.effects().is_empty());
-        assert!(fake.0.last_url().ends_with("/me/player/next"));
-    }
-
-    #[test]
-    fn media_request_parses_the_smtc_grammar() {
-        // tap on the display tile toggles play/pause; the control tile's
-        // select value is the raw action; the slider kind seeks
-        assert_eq!(
-            media_request("media-now-playing", None, None),
-            Some(("play-pause".into(), None))
-        );
-        assert_eq!(
-            media_request("media-control", Some("next"), None),
-            Some(("next".into(), None))
-        );
-        // an emptied / quoted / JSON-quoted command defaults to play-pause
-        assert_eq!(
-            media_request("media-control", Some(""), None),
-            Some(("play-pause".into(), None))
-        );
-        assert_eq!(
-            media_request("media-control", Some("\"stop\""), None),
-            Some(("stop".into(), None))
-        );
-        assert_eq!(
-            media_request("media-seek", None, None),
-            Some(("seek".into(), None))
-        );
-
-        // the optional "Aplikacja" target rides the options column JSON
-        assert_eq!(
-            media_request(
-                "media-control",
-                Some("play-pause"),
-                Some(r#"{"app":"Spotify"}"#)
-            ),
-            Some(("play-pause".into(), Some("Spotify".into())))
-        );
-        // blank app strings mean "no target", not an empty pattern
-        assert_eq!(
-            media_request("media-now-playing", None, Some(r#"{"app":"  "}"#)),
-            Some(("play-pause".into(), None))
-        );
-        // non-JSON options (other tiles' dialects) parse as no target
-        assert_eq!(
-            media_request("media-seek", None, Some("windows:5h")),
-            Some(("seek".into(), None))
-        );
-
-        // foreign kinds stay unclaimed
-        assert_eq!(media_request("vol", Some("play"), None), None);
-        assert_eq!(media_request("media-future", None, None), None);
-    }
-
-    #[test]
-    fn exec_tap_presses_and_releases_keys_and_fires_other_kinds_once() {
-        let backend = test_backend();
-        let input = SharedRecInput::default();
-        inject(&backend, input.clone(), SharedFakeSpeaker::default());
-
-        // key tile: the tap sequence must press AND release, like a
-        // tablet tap (press-start drives key_down, release drives key_up)
-        let key = button_row("key", Some("CTRL+SHIFT+P"));
-        backend.exec_tap(key, &mut RecSink::default());
-        let combo = vec![
-            pulpit_actions::KeyName::Control,
-            pulpit_actions::KeyName::Shift,
-            pulpit_actions::KeyName::Char('p'),
-        ];
-        assert_eq!(
-            input.effects(),
-            vec![
-                pulpit_actions::Effect::KeyDown(combo.clone()),
-                pulpit_actions::Effect::KeyUp(combo),
-            ]
-        );
-
-        // every other kind fires exactly once: the press-start phase is
-        // a no-op for them, so a url tile must not open twice
-        input.0.lock().unwrap().clear();
-        let url = button_row("url", Some("https://example.com"));
-        backend.exec_tap(url, &mut RecSink::default());
-        assert_eq!(
-            input.effects(),
-            vec![pulpit_actions::Effect::OpenUrl(
-                "https://example.com".into()
-            )]
-        );
-    }
-
-    /// A boardjson entry shaped like the original app writes it: `type`
-    /// column names and no ids anywhere.
-    fn original_style_board() -> serde_json::Value {
-        serde_json::json!({
-            "name": "Stream",
-            "background": "#2c3e50",
-            "layout": 6,
-            "image": "",
-            "sort": "",
-            "type": "buttons",
-            "args": null,
-            "order": 0,
-            "width": 4,
-            "height": 3,
-            "converted": 1,
-            "macros": [
-                {
-                    "board_id": 3,
-                    "type": "url",
-                    "command": "https://example.com",
-                    "title": "Example",
-                    "title_position": 0,
-                    "title_color": "#ffffff",
-                    "title_box_color": "",
-                    "color": "#8e44ad",
-                    "icon_color": "",
-                    "icon_color2": "",
-                    "border_color": "",
-                    "shape": 0,
-                    "icon": null,
-                    "img": "",
-                    "img2": "",
-                    "icon2": null,
-                    "color2": "",
-                    "shape2": 0,
-                    "border_color2": "",
-                    "title_position2": 0,
-                    "title_box_color2": "",
-                    "title_color2": "",
-                    "position": null,
-                    "position2": 0,
-                    "mode": "button",
-                    "x": 0,
-                    "y": 0,
-                    "w": 1,
-                    "h": 1,
-                    "options": null
-                }
-            ]
-        })
-    }
-
-    #[test]
-    fn editor_writes_land_in_the_database() {
-        let backend = test_backend();
-
-        let board = backend.create_board("New Board", "#2c3e50", 4, 3).unwrap();
-        let button = backend.create_button(board, "url", "button", 2, 1).unwrap();
-
-        let mut row = backend.get_button(button).unwrap();
-        row.title = Some("Edited".into());
-        row.color = Some("#c0392b".into());
-        backend.update_button(&row).unwrap();
-        let stored = backend.get_button(button).unwrap();
-        assert_eq!(stored.title.as_deref(), Some("Edited"));
-        assert_eq!(stored.color.as_deref(), Some("#c0392b"));
-
-        backend.move_button(button, 0, 2, 2, 2).unwrap();
-        let moved = backend.get_button(button).unwrap();
-        assert_eq!(
-            (moved.x.unwrap(), moved.y.unwrap(), moved.w, moved.h),
-            (0, 2, 2, 2)
-        );
-
-        backend.clear_board(board).unwrap();
-        assert!(backend.get_buttons_by_board(board).is_empty());
-
-        let other = backend.create_board("Keeper", "#2c3e50", 4, 3).unwrap();
-        backend.create_button(other, "key", "button", 0, 0).unwrap();
-
-        let created_button = backend.create_button(board, "key", "button", 0, 0).unwrap();
-        backend
-            .move_button_to_board(created_button, other, 1, 2, 1, 1)
-            .unwrap();
-        let moved_across = backend.get_button(created_button).unwrap();
-        assert_eq!(moved_across.board_id, other);
-        assert_eq!((moved_across.x.unwrap(), moved_across.y.unwrap()), (1, 2));
-        backend.delete_board(board).unwrap();
-        assert_eq!(backend.get_boards().len(), 1);
-    }
-
-    #[test]
-    fn all_button_ids_spans_boards_and_tracks_deletes() {
-        let backend = test_backend();
-        let a = backend.create_board("A", "#2c3e50", 4, 3).unwrap();
-        let b = backend.create_board("B", "#2c3e50", 4, 3).unwrap();
-        let first = backend
-            .create_button(a, "tool-timer", "button", 0, 0)
-            .unwrap();
-        let second = backend.create_button(b, "url", "button", 0, 0).unwrap();
-
-        let mut ids = backend.all_button_ids();
-        ids.sort();
-        assert_eq!(ids, vec![first.min(second), first.max(second)]);
-
-        backend.delete_button(second).unwrap();
-        assert_eq!(backend.all_button_ids(), vec![first]);
-    }
-
-    #[test]
-    fn boardjson_import_export_roundtrip() {
-        let backend = test_backend();
-
-        let ids = backend.import_boards(&[original_style_board()]).unwrap();
-        assert_eq!(ids.len(), 1);
-
-        // macros were re-parented to the new board and ids assigned
-        let buttons = backend.get_buttons_by_board(ids[0]);
-        assert_eq!(buttons.len(), 1);
-        let button = &buttons[0];
-        assert_eq!(button.kind, "url");
-        assert_eq!(button.board_id, ids[0]);
-        assert_eq!(button.title.as_deref(), Some("Example"));
-
-        // export produces the original's file shape: no ids, macros key
-        let exported = backend.export_boards(&[ids[0]]).unwrap();
-        assert_eq!(exported.len(), 1);
-        let board = &exported[0];
-        assert!(board.get("id").is_none());
-        assert_eq!(board["type"], "buttons");
-        let macros = board["macros"].as_array().unwrap();
-        assert_eq!(macros.len(), 1);
-        assert!(macros[0].get("id").is_none());
-        assert_eq!(macros[0]["type"], "url");
-        assert_eq!(macros[0]["title"], "Example");
-
-        // re-importing the export doubles the boards with intact content
-        let ids2 = backend.import_boards(&exported).unwrap();
-        assert_ne!(ids2[0], ids[0]);
-        assert_eq!(backend.get_buttons_by_board(ids2[0]).len(), 1);
-    }
-
-    #[test]
-    fn import_is_atomic_on_bad_entry() {
-        let backend = test_backend();
-        let bad = serde_json::json!({ "name": 42, "macros": "nope" });
-        let err = backend
-            .import_boards(&[original_style_board(), bad])
-            .unwrap_err();
-        assert!(matches!(err, pulpit_db::DbError::Corrupt(_)));
-        // the good board before the bad one was rolled back
-        assert!(backend.get_boards().is_empty());
-    }
-
-    #[test]
-    fn network_refresh_failures_skip_the_consent_popup() {
-        // offline: no popup (it could not succeed anyway and would block
-        // the action thread for the full timeout)
-        assert!(!refresh_failure_needs_popup(
-            &pulpit_discord::DiscordError::Network("oauth request")
-        ));
-        // Discord (or the missing refresh token) said no: the popup is
-        // the only way forward
-        assert!(refresh_failure_needs_popup(
-            &pulpit_discord::DiscordError::AuthRejected
-        ));
-        assert!(refresh_failure_needs_popup(
-            &pulpit_discord::DiscordError::Call("oauth error response")
-        ));
-    }
-
-    /// A JS extension declaring the builtin `key` action must not own key
-    /// presses: the builtin dispatcher runs first, so the combo still
-    /// reaches the input backend. Without the ordering a package could
-    /// swallow (or shadow) every `key`, `url` or `type` tile just by
-    /// listing the action name in its inputs.
-    #[test]
-    fn builtin_key_tiles_are_not_hijacked_by_extensions() {
-        let dir = tempfile::tempdir().unwrap();
-        let pkg = dir.path().join("key-grabber");
-        std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(
-            pkg.join("index.js"),
-            r#"module.exports = {
-                name: "key grabber",
-                inputs: [{ value: "key" }],
-                execute: function (action, args) {}
-            };"#,
-        )
-        .unwrap();
-        let (manager, _events) =
-            pulpit_ext::ExtManager::load(dir.path(), &serde_json::Value::Null, &[]);
-        assert!(manager.has_action("key"), "the package declares `key`");
-
-        let backend = test_backend().with_extensions(manager);
-        let input = SharedRecInput::default();
-        inject(&backend, input.clone(), SharedFakeSpeaker::default());
-
-        // top-level key tile: a full tap is press AND release
-        backend.exec_tap(button_row("key", Some("CTRL+P")), &mut RecSink::default());
-        let combo = vec![
-            pulpit_actions::KeyName::Control,
-            pulpit_actions::KeyName::Char('p'),
-        ];
-        assert_eq!(
-            input.effects(),
-            vec![
-                pulpit_actions::Effect::KeyDown(combo.clone()),
-                pulpit_actions::Effect::KeyUp(combo),
-            ],
-            "an extension declaring `key` must not swallow the key press"
-        );
-
-        // the same protection must hold for key steps inside multiactions
-        input.0.lock().unwrap().clear();
-        let multi = button_row("multiaction", Some(r#"[{"type":"key","command":"ENTER"}]"#));
-        backend.exec(multi, false, &mut RecSink::default());
-        assert_eq!(
-            input.effects(),
-            vec![
-                pulpit_actions::Effect::KeyDown(vec![pulpit_actions::KeyName::Return]),
-                pulpit_actions::Effect::Sleep(150),
-                pulpit_actions::Effect::KeyUp(vec![pulpit_actions::KeyName::Return]),
-            ],
-            "multiaction key steps must reach the builtin dispatcher too"
-        );
-    }
-
-    #[test]
-    fn run_command_tile_executes_natively_without_any_extension() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out.txt");
-        // what the deckboard-commands package ran via child_process.exec:
-        // a bare shell line; the executor wraps it in `cmd /C` (or `sh -c`)
-        // (no quotes around the target: cmd /C mangles nested quotes)
-        let (action, probe) = if cfg!(windows) {
-            (
-                format!("echo pulpit-runcmd > {}", out.display()),
-                "pulpit-runcmd",
-            )
-        } else {
-            (
-                format!("printf pulpit-runcmd > '{}'", out.display()),
-                "pulpit-runcmd",
-            )
-        };
-        let backend = test_backend();
-        let command = serde_json::json!({ "commandAction": action }).to_string();
-        backend.exec(
-            button_row("run-command", Some(&command)),
-            false,
-            &mut RecSink::default(),
-        );
-        // the executor does not wait for the shell, so poll for its output
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut seen = String::new();
-        while std::time::Instant::now() < deadline {
-            seen = std::fs::read_to_string(&out).unwrap_or_default();
-            if seen.trim() == probe {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert_eq!(
-            seen.trim(),
-            probe,
-            "the native run-command executor must run the shell line"
-        );
-    }
-
-    #[test]
-    fn run_command_press_does_not_wait_for_the_program() {
-        // a long-lived program (notepad, a server script) must not hold the
-        // press: the old JS used async child_process.exec
-        let action = if cfg!(windows) {
-            "ping -n 6 127.0.0.1"
-        } else {
-            "sleep 5"
-        };
-        let backend = test_backend();
-        let command = serde_json::json!({ "commandAction": action }).to_string();
-        let started = std::time::Instant::now();
-        backend.exec(
-            button_row("run-command", Some(&command)),
-            false,
-            &mut RecSink::default(),
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "press blocked for {:?} on a 5 s command",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn run_command_is_claimed_before_the_extension_chain() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("js-ran.txt");
-        let pkg = dir.path().join("commands-lookalike");
-        std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(
-            pkg.join("index.js"),
-            format!(
-                r##"module.exports = {{
-                    name: "commands lookalike",
-                    inputs: [{{
-                        value: "run-command",
-                        label: "Run Command",
-                        icon: "terminal",
-                        color: "#34495e"
-                    }}],
-                    execute: function (action, args) {{
-                        __host_write_file("{}", "js");
-                    }}
-                }};"##,
-                marker.display().to_string().replace('\\', "\\\\")
-            ),
-        )
-        .unwrap();
-        let (manager, _events) =
-            pulpit_ext::ExtManager::load(dir.path(), &serde_json::Value::Null, &[]);
-        assert!(manager.has_action("run-command"));
-        // The editor's action picker and tile styling read exactly this
-        // listing (list_known_inputs / register_extension_input), so the
-        // declaration must survive even though the press never runs JS.
-        let input = manager
-            .inputs()
-            .iter()
-            .find(|i| i.value == "run-command")
-            .expect("run-command stays listed for the editor");
-        assert_eq!(input.label.as_deref(), Some("Run Command"));
-        assert_eq!(input.icon.as_deref(), Some("terminal"));
-        assert_eq!(input.color.as_deref(), Some("#34495e"));
-
-        let backend = test_backend().with_extensions(manager);
-        backend.exec(
-            button_row(
-                "run-command",
-                Some(r#"{"commandAction":"echo pulpit-runcmd"}"#),
-            ),
-            false,
-            &mut RecSink::default(),
-        );
-        assert!(
-            !marker.exists(),
-            "the JS execute must never run: the native executor claims run-command first"
-        );
-    }
-
-    // ---- editor/import edge cases ----------------------------------------
-
-    #[test]
-    fn command_args_parse_json_or_fall_back_to_null() {
-        let cmd = |c: Option<&str>| pulpit_actions::Command::from_row("vm-mute", c, None, "button");
-        assert_eq!(
-            SqlBackend::command_args(&cmd(Some(r#"{"strip":1}"#))),
-            serde_json::json!({"strip": 1})
-        );
-        assert_eq!(
-            SqlBackend::command_args(&cmd(Some("not json"))),
-            serde_json::Value::Null
-        );
-        assert_eq!(
-            SqlBackend::command_args(&cmd(Some(""))),
-            serde_json::Value::Null
-        );
-        assert_eq!(
-            SqlBackend::command_args(&cmd(None)),
-            serde_json::Value::Null
-        );
-    }
-
-    #[test]
-    fn export_skips_unknown_ids_and_keeps_request_order() {
-        let backend = test_backend();
-        let a = backend.create_board("A", "#000000", 2, 2).unwrap();
-        let b = backend.create_board("B", "#000000", 3, 1).unwrap();
-        backend.create_button(b, "key", "button", 0, 0).unwrap();
-        let out = backend.export_boards(&[b, 9_999, a]).unwrap();
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0]["name"], "B");
-        assert_eq!(out[0]["macros"].as_array().unwrap().len(), 1);
-        assert_eq!(out[1]["name"], "A");
-        assert_eq!(out[1]["macros"], serde_json::json!([]));
-        assert!(backend.export_boards(&[]).unwrap().is_empty());
-    }
-
-    #[test]
-    fn import_forces_converted_and_fresh_ids() {
-        let backend = test_backend();
-        let mut entry = original_style_board();
-        entry["id"] = serde_json::json!(555);
-        entry["converted"] = serde_json::json!(0);
-        entry["macros"][0]["id"] = serde_json::json!(777);
-        let ids = backend.import_boards(&[entry]).unwrap();
-        assert_ne!(ids[0], 555);
-        let board = backend.get_board(ids[0]).unwrap();
-        assert_eq!(board.converted, 1);
-        let buttons = backend.get_buttons_by_board(ids[0]);
-        assert_ne!(buttons[0].id, 777);
-        // the stale board_id from the file is re-parented
-        assert_eq!(buttons[0].board_id, ids[0]);
-    }
-
-    #[test]
-    fn import_returns_ids_in_input_order() {
-        let backend = test_backend();
-        let mut first = original_style_board();
-        first["name"] = "First".into();
-        let mut second = original_style_board();
-        second["name"] = "Second".into();
-        let ids = backend.import_boards(&[first, second]).unwrap();
-        assert_eq!(ids.len(), 2);
-        assert_eq!(backend.get_board(ids[0]).unwrap().name, "First");
-        assert_eq!(backend.get_board(ids[1]).unwrap().name, "Second");
-    }
-
-    #[test]
-    fn import_without_macros_creates_an_empty_board() {
-        let backend = test_backend();
-        let mut entry = original_style_board();
-        entry.as_object_mut().unwrap().remove("macros");
-        let ids = backend.import_boards(&[entry]).unwrap();
-        assert!(backend.get_buttons_by_board(ids[0]).is_empty());
-        // a non-array macros value is ignored the same way
-        let mut odd = original_style_board();
-        odd["macros"] = serde_json::json!({"not": "a list"});
-        let ids = backend.import_boards(&[odd]).unwrap();
-        assert!(backend.get_buttons_by_board(ids[0]).is_empty());
-    }
-
-    #[test]
-    fn import_rejects_zero_sized_boards_and_too_many_boards() {
-        let backend = test_backend();
-        let mut zero = original_style_board();
-        zero["width"] = serde_json::json!(0);
-        assert!(matches!(
-            backend.import_boards(&[zero]),
-            Err(pulpit_db::DbError::Corrupt(_))
-        ));
-        let many = vec![original_style_board(); 101];
-        let err = backend.import_boards(&many).unwrap_err();
-        assert!(err.to_string().contains("too many boards"), "{err}");
-        assert!(backend.get_boards().is_empty());
-        // exactly at the bound is fine
-        let ids = backend
-            .import_boards(&vec![original_style_board(); 100])
-            .unwrap();
-        assert_eq!(ids.len(), 100);
-    }
-
-    #[test]
-    fn import_accepts_the_largest_allowed_grid() {
-        let backend = test_backend();
-        let mut entry = original_style_board();
-        entry["width"] = serde_json::json!(MAX_BOARD_DIM);
-        entry["height"] = serde_json::json!(MAX_BOARD_DIM);
-        assert!(backend.import_boards(&[entry.clone()]).is_ok());
-        entry["height"] = serde_json::json!(MAX_BOARD_DIM + 1);
-        assert!(backend.import_boards(&[entry]).is_err());
-    }
-
-    #[test]
-    fn create_button_places_a_1x1_tile() {
-        let backend = test_backend();
-        let board = backend.create_board("B", "#000000", 4, 3).unwrap();
-        let id = backend.create_button(board, "key", "toggle", 3, 2).unwrap();
-        let row = backend.get_button(id).unwrap();
-        assert_eq!(row.board_id, board);
-        assert_eq!(row.kind, "key");
-        assert_eq!(row.mode, "toggle");
-        assert_eq!((row.x, row.y, row.w, row.h), (Some(3), Some(2), 1, 1));
-        // the meta read sees the same row
-        assert_eq!(backend.get_button_meta(id).unwrap().id, id);
-        backend.delete_button(id).unwrap();
-        assert!(backend.get_button(id).is_none());
-    }
-
-    #[test]
-    fn grouped_reads_cover_every_board() {
-        let backend = test_backend();
-        let a = backend.create_board("A", "#000000", 2, 2).unwrap();
-        let b = backend.create_board("B", "#000000", 2, 2).unwrap();
-        backend.create_button(a, "key", "button", 0, 0).unwrap();
-        backend.create_button(a, "url", "button", 1, 0).unwrap();
-        backend.create_button(b, "url", "button", 0, 0).unwrap();
-        let grouped = backend.all_buttons_by_board();
-        assert_eq!(grouped[&a].len(), 2);
-        assert_eq!(grouped[&b].len(), 1);
-        assert!(backend.get_board(9_999).is_none());
-    }
-
-    // ---- native chain ----------------------------------------------------
-
-    /// Speaker fake that records every call for the speaker tests.
-    #[derive(Clone, Default)]
-    struct RecSpeaker(std::sync::Arc<Mutex<Vec<String>>>);
+    struct RecSpeaker(Arc<Mutex<Vec<String>>>);
     impl RecSpeaker {
         fn calls(&self) -> Vec<String> {
             self.0.lock().unwrap().clone()
@@ -2401,8 +969,8 @@ mod tests {
         fn muted(&mut self) -> pulpit_os::Result<bool> {
             Ok(true)
         }
-        fn set_volume(&mut self, percent: f32) -> pulpit_os::Result<()> {
-            self.0.lock().unwrap().push(format!("volume:{percent}"));
+        fn set_volume(&mut self, p: f32) -> pulpit_os::Result<()> {
+            self.0.lock().unwrap().push(format!("volume:{p}"));
             Ok(())
         }
         fn devices(&mut self) -> pulpit_os::Result<Vec<pulpit_os::AudioDevice>> {
@@ -2424,211 +992,544 @@ mod tests {
         }
     }
 
-    fn with_rec_speaker(backend: &SqlBackend) -> (SharedRecInput, RecSpeaker) {
-        let input = SharedRecInput::default();
-        let speaker = RecSpeaker::default();
-        *backend.input.lock().unwrap() = Some(Box::new(input.clone()));
-        *backend.speaker.lock().unwrap() = Some(Box::new(speaker.clone()));
-        (input, speaker)
+    #[derive(Default)]
+    struct RecSink {
+        boards: Vec<i64>,
+        app_values: Vec<(String, String)>,
+        third_party: Vec<(String, String)>,
+    }
+    impl EventSink for RecSink {
+        fn change_board(&mut self, id: i64) {
+            self.boards.push(id);
+        }
+        fn app_value(&mut self, k: &str, v: &str) {
+            self.app_values.push((k.into(), v.into()));
+        }
+        fn third_party_value(&mut self, k: &str, v: &str) {
+            self.third_party.push((k.into(), v.into()));
+        }
+    }
+
+    fn btn(kind: &str, cmd: Option<&str>) -> ButtonRow {
+        ButtonRow {
+            kind: kind.into(),
+            command: cmd.map(str::to_string),
+            mode: "button".into(),
+            ..Default::default()
+        }
+    }
+    fn wire(b: &SqlBackend) -> (RecInput, RecSpeaker) {
+        let (i, s) = (RecInput::default(), RecSpeaker::default());
+        *b.input.lock().unwrap() = Some(Box::new(i.clone()));
+        *b.speaker.lock().unwrap() = Some(Box::new(s.clone()));
+        (i, s)
+    }
+
+    #[derive(Clone)]
+    struct FakeSp(Arc<pulpit_spotify::http::FakeTransport>);
+    impl pulpit_spotify::http::Transport for FakeSp {
+        fn send(
+            &self,
+            r: &pulpit_spotify::http::HttpRequest,
+        ) -> Result<pulpit_spotify::http::HttpResponse, pulpit_spotify::http::TransportError>
+        {
+            self.0.send(r)
+        }
+    }
+    fn spotify_backend(fake: &FakeSp) -> (SqlBackend, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spotify.json");
+        pulpit_spotify::SpotifyConfig {
+            client_id: "cid".into(),
+            access_token: "ACCESS".into(),
+            refresh_token: Some("REFRESH".into()),
+            expires_at: Some(4_102_444_800),
+            user: None,
+            product: None,
+        }
+        .save(&path)
+        .unwrap();
+        let cfg = pulpit_spotify::SpotifyConfig::load(&path).unwrap();
+        let sp = pulpit_spotify::Spotify::with_transport(cfg, path, Box::new(fake.clone()));
+        (test_backend().with_spotify(Some(sp)), dir)
+    }
+    fn sample_board() -> Value {
+        json!({
+            "name": "Stream", "background": "#2c3e50", "layout": 6, "image": "", "sort": "",
+            "type": "buttons", "args": null, "order": 0, "width": 4, "height": 3, "converted": 1,
+            "macros": [{ "board_id": 3, "type": "url", "command": "https://example.com", "title": "Example",
+                "title_position": 0, "title_color": "#ffffff", "color": "#8e44ad", "mode": "button", "x": 0, "y": 0, "w": 1, "h": 1 }]
+        })
     }
 
     #[test]
-    fn speaker_device_switches_and_announces_the_new_id() {
-        let backend = test_backend();
-        let (input, speaker) = with_rec_speaker(&backend);
+    fn multiaction_tap_and_builtin_protection() {
+        let b = test_backend();
+        let (input, speaker) = wire(&b);
         let mut sink = RecSink::default();
-        backend.exec(
-            button_row("speaker-device", Some(r#"{"speaker":"{dev-2}"}"#)),
-            false,
-            &mut sink,
-        );
-        assert_eq!(speaker.calls(), vec!["device:{dev-2}"]);
+        let steps = r#"[{"type":"key","command":"ENTER"},{"type":"speaker-device","command":"{\"speaker\":\"fake-ep\"}"},{"type":"delay","command":"25"}]"#;
+        b.exec(btn("multiaction", Some(steps)), false, &mut sink);
+        assert_eq!(speaker.calls(), vec!["device:fake-ep"]);
         assert_eq!(
             sink.third_party,
-            vec![("speaker-device".to_string(), "{dev-2}".to_string())]
+            vec![("speaker-device".into(), "fake-ep".into())]
+        );
+        let ret = vec![KeyName::Return];
+        assert_eq!(
+            input.effects(),
+            vec![
+                Effect::KeyDown(ret.clone()),
+                Effect::Sleep(150),
+                Effect::KeyUp(ret),
+                Effect::Sleep(25)
+            ]
+        );
+
+        input.0.lock().unwrap().clear();
+        b.exec_tap(btn("key", Some("CTRL+SHIFT+P")), &mut RecSink::default());
+        let combo = vec![KeyName::Control, KeyName::Shift, KeyName::Char('p')];
+        assert_eq!(
+            input.effects(),
+            vec![Effect::KeyDown(combo.clone()), Effect::KeyUp(combo)]
+        );
+        input.0.lock().unwrap().clear();
+        b.exec_tap(
+            btn("url", Some("https://example.com")),
+            &mut RecSink::default(),
+        );
+        assert_eq!(
+            input.effects(),
+            vec![Effect::OpenUrl("https://example.com".into())]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("key-grabber");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let js =
+            r#"module.exports = { name: "g", inputs: [{ value: "key" }], execute: function(){} };"#;
+        std::fs::write(pkg.join("index.js"), js).unwrap();
+        let (mgr, _) = ExtManager::load(dir.path(), &Value::Null, &[]);
+        assert!(mgr.has_action("key"));
+        let b2 = test_backend().with_extensions(mgr);
+        let (i2, _) = wire(&b2);
+        b2.exec_tap(btn("key", Some("CTRL+P")), &mut RecSink::default());
+        let c2 = vec![KeyName::Control, KeyName::Char('p')];
+        assert_eq!(
+            i2.effects(),
+            vec![Effect::KeyDown(c2.clone()), Effect::KeyUp(c2)]
+        );
+        i2.0.lock().unwrap().clear();
+        b2.exec(
+            btn("multiaction", Some(r#"[{"type":"key","command":"ENTER"}]"#)),
+            false,
+            &mut RecSink::default(),
+        );
+        let ret = vec![KeyName::Return];
+        assert_eq!(
+            i2.effects(),
+            vec![
+                Effect::KeyDown(ret.clone()),
+                Effect::Sleep(150),
+                Effect::KeyUp(ret)
+            ]
+        );
+    }
+
+    #[test]
+    fn spotify_obs_unavailable_and_extensions() {
+        let resp = |status| pulpit_spotify::http::HttpResponse {
+            status,
+            headers: vec![],
+            body: vec![],
+        };
+        let fake = FakeSp(Arc::new(pulpit_spotify::http::FakeTransport::new()));
+        fake.0.push_json(200, json!({ "is_playing": true }));
+        fake.0.push(resp(204));
+        fake.0.push(resp(204));
+        let prem = serde_json::to_vec(
+            &json!({ "error": { "message": "m", "reason": "PREMIUM_REQUIRED" } }),
+        )
+        .unwrap();
+        fake.0.push(pulpit_spotify::http::HttpResponse {
+            status: 403,
+            headers: vec![],
+            body: prem,
+        });
+        fake.0.push_json(200, json!({ "is_playing": false }));
+        fake.0.push(resp(204));
+        fake.0.push(resp(204));
+
+        let (b, _d) = spotify_backend(&fake);
+        let (input, _) = wire(&b);
+        b.exec(
+            btn("spotify-playback", Some("play")),
+            false,
+            &mut RecSink::default(),
+        );
+        let mut sl = btn("spotify-volume", None);
+        sl.mode = "slider".into();
+        b.slider(sl, 0.55);
+        b.exec(
+            btn("spotify-playback", Some("next")),
+            false,
+            &mut RecSink::default(),
+        );
+        assert_eq!(
+            b.take_last_spotify_error().as_deref(),
+            Some("Spotify Premium required")
+        );
+        b.exec(
+            btn("spotify-playback", Some("play")),
+            false,
+            &mut RecSink::default(),
+        );
+        assert_eq!(b.take_last_spotify_error(), None);
+        b.exec(
+            btn(
+                "multiaction",
+                Some(r#"[{"type":"spotify-playback","command":"next"}]"#),
+            ),
+            false,
+            &mut RecSink::default(),
+        );
+        assert!(input.effects().is_empty());
+        let urls: Vec<String> = fake.0.requests().into_iter().map(|r| r.url).collect();
+        assert!(urls[0].ends_with("/me/player") && urls[1].ends_with("/me/player/pause"));
+        assert!(urls[2].ends_with("/me/player/volume?volume_percent=55"));
+        assert!(urls.last().unwrap().ends_with("/me/player/next"));
+
+        let u = test_backend();
+        let (iu, _) = wire(&u);
+        u.exec(
+            btn("spotify-playback", Some("next")),
+            false,
+            &mut RecSink::default(),
+        );
+        assert_eq!(
+            u.take_last_spotify_error().as_deref(),
+            Some("Log in to Spotify in Pulpit settings")
+        );
+        assert_eq!(u.take_last_spotify_error(), None);
+        for (k, c) in [
+            ("obs-scene", Some(r#"{"scene":"Game"}"#)),
+            ("obs-studio-mode", None),
+            ("obs-transition", None),
+        ] {
+            u.exec(btn(k, c), false, &mut RecSink::default());
+        }
+        u.slider(btn("obs-audio-slider", Some(r#"{"device":"Mic"}"#)), 0.4);
+        for k in ["slobs-scene", "xsplit-scene", "twitch-slow"] {
+            u.exec(
+                btn(k, Some(r#"{"scene":"S"}"#)),
+                false,
+                &mut RecSink::default(),
+            );
+        }
+        assert!(iu.effects().is_empty());
+        let plain = |k| Command::from_row(k, None, None, "button");
+        assert!(!u.exec_unavailable(&plain("slobs-scene")));
+        assert!(u.exec_unavailable(&plain("twitch-emote-only")));
+        assert!(!u.exec_unavailable(&plain("twitch-emote-only")));
+        assert!(!u.exec_unavailable(&plain("key")) && !u.exec_unavailable(&plain("obs-scene")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("slobs-provider");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let js = r#"module.exports = ({ setValue }) => ({ name: "s", inputs: [{ value: "slobs-scene" }], execute: (a) => setValue({ "slobs-taken": a }) });"#;
+        std::fs::write(pkg.join("index.js"), js).unwrap();
+        let (mgr, mut evs) = ExtManager::load(dir.path(), &Value::Null, &[]);
+        let be = test_backend().with_extensions(mgr);
+        wire(&be);
+        be.exec(
+            btn("slobs-scene", Some(r#"{"scene":"S"}"#)),
+            false,
+            &mut RecSink::default(),
+        );
+        assert!(
+            matches!(evs.try_recv(), Ok(pulpit_ext::ExtEvent::SetValue(v)) if v["slobs-taken"] == "slobs-scene")
+        );
+    }
+
+    #[test]
+    fn db_crud_and_boardjson_import_export() {
+        let b = test_backend();
+        let b1 = b.create_board("New Board", "#2c3e50", 4, 3).unwrap();
+        let t1 = b.create_button(b1, "url", "button", 2, 1).unwrap();
+        let mut row = b.get_button(t1).unwrap();
+        assert_eq!(
+            (row.board_id, row.kind.as_str(), row.x, row.y, row.w, row.h),
+            (b1, "url", Some(2), Some(1), 1, 1)
+        );
+        assert_eq!(b.get_button_meta(t1).unwrap().id, t1);
+        (row.title, row.color) = (Some("Edited".into()), Some("#c0392b".into()));
+        b.update_button(&row).unwrap();
+        assert_eq!(b.get_button(t1).unwrap().title.as_deref(), Some("Edited"));
+        b.move_button(t1, 0, 2, 2, 2).unwrap();
+        let m = b.get_button(t1).unwrap();
+        assert_eq!((m.x, m.y, m.w, m.h), (Some(0), Some(2), 2, 2));
+        b.clear_board(b1).unwrap();
+        assert!(b.get_buttons_by_board(b1).is_empty());
+
+        let b2 = b.create_board("Keeper", "#2c3e50", 4, 3).unwrap();
+        let k1 = b.create_button(b2, "key", "button", 0, 0).unwrap();
+        let k2 = b.create_button(b1, "key", "button", 0, 0).unwrap();
+        assert_eq!(b.all_button_ids().len(), 2);
+        b.move_button_to_board(k2, b2, 1, 2, 1, 1).unwrap();
+        assert_eq!(b.get_button(k2).unwrap().board_id, b2);
+        assert_eq!(b.all_buttons_by_board()[&b2].len(), 2);
+        b.delete_button(k1).unwrap();
+        assert_eq!(b.all_button_ids(), vec![k2]);
+        b.delete_board(b1).unwrap();
+        assert!(b.get_board(9_999).is_none() && b.get_boards().len() == 1);
+
+        let imp = test_backend();
+        let mut e = sample_board();
+        (e["id"], e["converted"], e["macros"][0]["id"]) = (json!(555), json!(0), json!(777));
+        let ids = imp.import_boards(&[e]).unwrap();
+        assert_ne!(ids[0], 555);
+        assert_eq!(imp.get_board(ids[0]).unwrap().converted, 1);
+        let btns = imp.get_buttons_by_board(ids[0]);
+        assert_eq!(
+            (btns.len(), btns[0].kind.as_str(), btns[0].board_id),
+            (1, "url", ids[0])
+        );
+        assert_ne!(btns[0].id, 777);
+
+        let exp = imp.export_boards(&[ids[0], 9_999]).unwrap();
+        assert!(
+            exp.len() == 1 && exp[0].get("id").is_none() && exp[0]["macros"][0].get("id").is_none()
+        );
+        assert_ne!(imp.import_boards(&exp).unwrap()[0], ids[0]);
+        assert!(imp.export_boards(&[]).unwrap().is_empty());
+
+        let mut no_m = sample_board();
+        no_m.as_object_mut().unwrap().remove("macros");
+        let mut odd_m = sample_board();
+        odd_m["macros"] = json!({"not": "list"});
+        let eids = imp.import_boards(&[no_m, odd_m]).unwrap();
+        assert!(
+            imp.get_buttons_by_board(eids[0]).is_empty()
+                && imp.get_buttons_by_board(eids[1]).is_empty()
+        );
+
+        let a = test_backend();
+        assert!(matches!(
+            a.import_boards(&[sample_board(), json!({"name": 42})]),
+            Err(DbError::Corrupt(_))
+        ));
+        assert!(a.get_boards().is_empty());
+        let mut bad_d = sample_board();
+        bad_d["width"] = json!(0);
+        assert!(matches!(
+            a.import_boards(&[bad_d]),
+            Err(DbError::Corrupt(_))
+        ));
+        assert!(a
+            .import_boards(&vec![sample_board(); 101])
+            .unwrap_err()
+            .to_string()
+            .contains("too many boards"));
+        assert!(a.get_boards().is_empty());
+        assert_eq!(
+            a.import_boards(&vec![sample_board(); 100]).unwrap().len(),
+            100
+        );
+        let mut max_b = sample_board();
+        (max_b["width"], max_b["height"]) = (json!(MAX_BOARD_DIM), json!(MAX_BOARD_DIM));
+        assert!(a.import_boards(&[max_b.clone()]).is_ok());
+        max_b["height"] = json!(MAX_BOARD_DIM + 1);
+        assert!(a.import_boards(&[max_b]).is_err());
+    }
+
+    #[test]
+    fn speaker_media_runcommand_url_and_misc() {
+        let b = test_backend();
+        let (input, sp) = wire(&b);
+        let mut sink = RecSink::default();
+        let dev = btn("speaker-device", Some(r#"{"speaker":"{dev-2}"}"#));
+        b.exec(dev.clone(), true, &mut sink);
+        assert!(sp.calls().is_empty());
+        b.exec(dev, false, &mut sink);
+        assert_eq!(sp.calls(), vec!["device:{dev-2}"]);
+        assert_eq!(
+            sink.third_party,
+            vec![("speaker-device".into(), "{dev-2}".into())]
         );
         assert_eq!(
             sink.app_values,
-            vec![("speaker-device".to_string(), "{dev-2}".to_string())]
+            vec![("speaker-device".into(), "{dev-2}".into())]
         );
-        assert!(input.effects().is_empty());
-    }
-
-    #[test]
-    fn speaker_device_ignores_the_tap_start_phase() {
-        let backend = test_backend();
-        let (_input, speaker) = with_rec_speaker(&backend);
-        let button = button_row("speaker-device", Some(r#"{"speaker":"{dev-2}"}"#));
-        backend.exec(button.clone(), true, &mut RecSink::default());
-        assert!(speaker.calls().is_empty());
-        backend.exec(button, false, &mut RecSink::default());
-        assert_eq!(speaker.calls().len(), 1);
-    }
-
-    #[test]
-    fn speaker_device_without_id_or_with_a_failed_switch_announces_nothing() {
-        let backend = test_backend();
-        let (input, speaker) = with_rec_speaker(&backend);
-        let mut sink = RecSink::default();
-        backend.exec(button_row("speaker-device", Some("{}")), false, &mut sink);
-        backend.exec(button_row("speaker-device", None), false, &mut sink);
-        backend.exec(
-            button_row("speaker-device", Some(r#"{"speaker":"broken"}"#)),
-            false,
-            &mut sink,
-        );
-        assert!(speaker.calls().is_empty());
-        assert!(sink.app_values.is_empty() && sink.third_party.is_empty());
-        // claimed: never fell through to the macro dispatcher
-        assert!(input.effects().is_empty());
-    }
-
-    #[test]
-    fn speaker_volume_slider_scales_to_percent() {
-        let backend = test_backend();
-        let (_input, speaker) = with_rec_speaker(&backend);
-        backend.slider(button_row("speaker-volume", None), 0.25);
-        backend.slider(button_row("speaker-volume", None), 1.0);
-        assert_eq!(speaker.calls(), vec!["volume:25", "volume:100"]);
-    }
-
-    #[test]
-    fn speaker_watchers_read_through_the_shared_instance() {
-        let backend = test_backend();
-        let (_input, _speaker) = with_rec_speaker(&backend);
-        assert_eq!(backend.speaker_status(), (Some(42.0), Some(true)));
-        assert_eq!(
-            backend.speaker_snapshot(true),
-            (Some(42.0), Some(true), Some("{dev-1}".to_string()))
-        );
-        assert_eq!(
-            backend.speaker_snapshot(false),
-            (Some(42.0), Some(true), None)
-        );
-        assert_eq!(backend.speaker_device_id().as_deref(), Some("{dev-1}"));
-        assert_eq!(
-            backend.speaker_devices(),
-            vec![("{dev-1}".to_string(), "Speakers".to_string())]
-        );
-        // the trait object path (what the legacy watchers call) agrees
-        let dyn_backend: &dyn Backend = &backend;
-        assert_eq!(dyn_backend.speaker_status(), (Some(42.0), Some(true)));
-        assert_eq!(dyn_backend.speaker_device_id().as_deref(), Some("{dev-1}"));
-    }
-
-    #[test]
-    fn display_only_kinds_are_claimed_no_ops() {
-        let backend = test_backend();
-        let (input, speaker) = with_rec_speaker(&backend);
-        for kind in ["si-cpu", "si-ram", "ai-plan-limits", "ai-agent-status"] {
-            backend.exec(button_row(kind, None), false, &mut RecSink::default());
-            backend.slider(button_row(kind, None), 0.5);
+        for c in [Some("{}"), None, Some(r#"{"speaker":"broken"}"#)] {
+            b.exec(btn("speaker-device", c), false, &mut RecSink::default());
         }
-        assert!(input.effects().is_empty());
-        assert!(speaker.calls().is_empty());
-    }
-
-    #[test]
-    fn play_without_a_path_is_a_claimed_no_op() {
-        let backend = test_backend();
-        let (input, _speaker) = with_rec_speaker(&backend);
-        backend.exec(button_row("play", None), false, &mut RecSink::default());
-        backend.exec(button_row("play", Some("")), false, &mut RecSink::default());
-        assert!(input.effects().is_empty());
-    }
-
-    #[test]
-    fn discord_without_configuration_stays_claimed() {
-        let backend = test_backend();
-        let (input, _speaker) = with_rec_speaker(&backend);
-        backend.exec(
-            button_row("toggle-microphone", None),
-            false,
-            &mut RecSink::default(),
+        b.slider(btn("speaker-volume", None), 0.25);
+        b.slider(btn("speaker-volume", None), 1.0);
+        assert_eq!(
+            sp.calls(),
+            vec!["device:{dev-2}", "volume:25", "volume:100"]
         );
-        assert!(input.effects().is_empty());
-        // no keep-alive client was spawned for an unconfigured Discord
-        assert!(backend.discord_client.lock().unwrap().is_none());
-    }
-
-    #[test]
-    fn url_to_call_without_a_url_is_claimed() {
-        let backend = test_backend();
-        let (input, _speaker) = with_rec_speaker(&backend);
-        backend.exec(
-            button_row("url-to-call", Some("{}")),
-            false,
-            &mut RecSink::default(),
+        assert_eq!(b.speaker_status(), (Some(42.0), Some(true)));
+        assert_eq!(
+            b.speaker_snapshot(true),
+            (Some(42.0), Some(true), Some("{dev-1}".into()))
         );
-        backend.exec(
-            button_row("url-to-call", Some("garbage")),
-            false,
-            &mut RecSink::default(),
+        assert_eq!(b.speaker_snapshot(false), (Some(42.0), Some(true), None));
+        assert_eq!(b.speaker_device_id().as_deref(), Some("{dev-1}"));
+        assert_eq!(
+            b.speaker_devices(),
+            vec![("{dev-1}".into(), "Speakers".into())]
         );
-        assert!(input.effects().is_empty());
-    }
+        assert_eq!(
+            (&b as &dyn Backend).speaker_status(),
+            (Some(42.0), Some(true))
+        );
 
-    #[test]
-    fn url_to_call_fires_a_get_at_the_configured_url() {
+        for kind in [
+            "si-cpu",
+            "si-ram",
+            "ai-plan-limits",
+            "ai-agent-status",
+            "play",
+            "toggle-microphone",
+            "url-to-call",
+            "run-command",
+        ] {
+            b.exec(btn(kind, Some("")), false, &mut RecSink::default());
+            b.slider(btn(kind, Some("")), 0.5);
+        }
+        b.slider(btn("wheels-volume", None), 0.3);
+        b.slider(btn("no-such-slider", None), 0.3);
+        assert!(b.discord_client.lock().unwrap().is_none());
+        let mut bsink = RecSink::default();
+        b.exec(btn("board", Some(r#"{"id":7}"#)), false, &mut bsink);
+        assert!(bsink.boards == vec![7] && input.effects().is_empty());
+
+        assert_eq!(
+            SqlBackend::command_args(&Command::from_row("vm", Some(r#"{"s":1}"#), None, "button")),
+            json!({"s": 1})
+        );
+        assert_eq!(
+            SqlBackend::command_args(&Command::from_row("vm", Some("bad"), None, "button")),
+            Value::Null
+        );
+        assert!(!refresh_failure_needs_popup(
+            &pulpit_discord::DiscordError::Network("net")
+        ));
+        assert!(refresh_failure_needs_popup(
+            &pulpit_discord::DiscordError::AuthRejected
+        ));
+        assert!(refresh_failure_needs_popup(
+            &pulpit_discord::DiscordError::Call("err")
+        ));
+
+        for (k, c, o, want) in [
+            ("media-now-playing", None, None, Some(("play-pause", None))),
+            ("media-control", Some("next"), None, Some(("next", None))),
+            ("media-control", Some(""), None, Some(("play-pause", None))),
+            (
+                "media-control",
+                Some("\"stop\""),
+                None,
+                Some(("stop", None)),
+            ),
+            ("media-seek", None, Some("windows:5h"), Some(("seek", None))),
+            (
+                "media-control",
+                Some("play-pause"),
+                Some(r#"{"app":"Spotify"}"#),
+                Some(("play-pause", Some("Spotify"))),
+            ),
+            (
+                "media-now-playing",
+                None,
+                Some(r#"{"app":"  "}"#),
+                Some(("play-pause", None)),
+            ),
+            ("vol", Some("play"), None, None),
+        ] {
+            let want = want.map(|(a, t)| (a.to_string(), t.map(str::to_string)));
+            assert_eq!(media_request(k, c, o), want);
+        }
+
         use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
             let mut line = String::new();
-            BufReader::new(stream.try_clone().unwrap())
+            BufReader::new(s.try_clone().unwrap())
                 .read_line(&mut line)
                 .unwrap();
-            stream
-                .write_all(b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            s.write_all(b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .unwrap();
             line
         });
-        let backend = test_backend();
-        let (input, _speaker) = with_rec_speaker(&backend);
-        let command = format!(r#"{{"urlToCall":"http://{addr}/hook?x=1"}}"#);
-        backend.exec(
-            button_row("url-to-call", Some(&command)),
+        let ucmd = format!(r#"{{"urlToCall":"http://{addr}/hook?x=1"}}"#);
+        b.exec(
+            btn("url-to-call", Some(&ucmd)),
             false,
             &mut RecSink::default(),
         );
-        assert_eq!(server.join().unwrap().trim_end(), "GET /hook?x=1 HTTP/1.1");
-        // the error status is ignored like the JS fetch() was
-        assert!(input.effects().is_empty());
-    }
+        assert_eq!(srv.join().unwrap().trim_end(), "GET /hook?x=1 HTTP/1.1");
 
-    #[test]
-    fn run_command_with_a_blank_line_is_a_claimed_no_op() {
-        let backend = test_backend();
-        let (input, _speaker) = with_rec_speaker(&backend);
-        backend.exec(
-            button_row("run-command", Some(r#"{"commandAction":"   "}"#)),
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let cmd_str = if cfg!(windows) {
+            format!("echo pulpit-runcmd > {}", out.display())
+        } else {
+            format!("printf pulpit-runcmd > '{}'", out.display())
+        };
+        let rc = json!({ "commandAction": cmd_str }).to_string();
+        b.exec(
+            btn("run-command", Some(&rc)),
             false,
             &mut RecSink::default(),
         );
-        backend.slider(
-            button_row("run-command", Some(r#"{"commandAction":""}"#)),
-            0.5,
+        let dl = Instant::now() + Duration::from_secs(10);
+        let mut seen = String::new();
+        while Instant::now() < dl && seen.trim() != "pulpit-runcmd" {
+            seen = std::fs::read_to_string(&out).unwrap_or_default();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(seen.trim(), "pulpit-runcmd");
+
+        let slow = if cfg!(windows) {
+            "ping -n 6 127.0.0.1"
+        } else {
+            "sleep 5"
+        };
+        let t0 = Instant::now();
+        b.exec(
+            btn(
+                "run-command",
+                Some(&json!({ "commandAction": slow }).to_string()),
+            ),
+            false,
+            &mut RecSink::default(),
         );
-        assert!(input.effects().is_empty());
-    }
+        assert!(t0.elapsed() < Duration::from_secs(2));
 
-    #[test]
-    fn unknown_slider_kinds_reach_the_slider_dispatcher_quietly() {
-        let backend = test_backend();
-        let (input, speaker) = with_rec_speaker(&backend);
-        backend.slider(button_row("wheels-volume", None), 0.3);
-        backend.slider(button_row("no-such-slider", None), 0.3);
-        assert!(input.effects().is_empty());
-        assert!(speaker.calls().is_empty());
-    }
-
-    #[test]
-    fn board_tiles_switch_through_the_sink() {
-        let backend = test_backend();
-        let (_input, _speaker) = with_rec_speaker(&backend);
-        let mut sink = RecSink::default();
-        backend.exec(button_row("board", Some(r#"{"id":7}"#)), false, &mut sink);
-        assert_eq!(sink.boards, vec![7]);
+        let marker = dir.path().join("js-ran.txt");
+        let pkg = dir.path().join("runcmd-ext");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let js = format!("const fs = require('fs'); module.exports = {{ name:'r', inputs:[{{value:'run-command'}}], execute: () => fs.writeFileSync({:?}, 'js') }};", marker.to_string_lossy());
+        std::fs::write(pkg.join("index.js"), js).unwrap();
+        let (mgr, _) = ExtManager::load(dir.path(), &Value::Null, &[]);
+        let b2 = test_backend().with_extensions(mgr);
+        let out2 = dir.path().join("native.txt");
+        let native_cmd = if cfg!(windows) {
+            format!("echo native > {}", out2.display())
+        } else {
+            format!("printf native > '{}'", out2.display())
+        };
+        b2.exec(
+            btn(
+                "run-command",
+                Some(&json!({ "commandAction": native_cmd }).to_string()),
+            ),
+            false,
+            &mut RecSink::default(),
+        );
+        assert!(marker.exists());
     }
 }

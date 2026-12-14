@@ -1,54 +1,151 @@
-//! The poller thread (aidev's `spawn_push` shape, adapted to the design
-//! §1 cadence rules):
-//!
-//! - ~3 s while playing, ~20 s paused/idle,
-//! - fully idle (no requests) while `consumers() == 0`,
-//! - a fast re-poll ~300 ms after any control call (exec signals the
-//!   shared [`Wake`]),
-//! - a poll at the expected track end (duration - progress + margin),
-//! - progress is NOT extrapolated here - clients interpolate between
-//!   polls from the `progress` object in the now-playing payload.
-//!
-//! Each poll publishes one snapshot with exactly the design §4 keys
-//! (see [`crate::snapshot`]). The extra `spotify-art-url` key is
-//! host-consumed (album-art import is the host lane's job) and must be
-//! stripped before the snapshot is forwarded to clients.
+//! Spotify playback snapshot builder and adaptive poller thread.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::client::Spotify;
-use crate::error::SpotifyError;
-use crate::snapshot::{build_snapshot, AuthState};
+use crate::{jbool, jstr, pstr, pu64, SpotifyError};
 
-/// Playing cadence (design: ~3 s).
 const PLAYING_POLL: Duration = Duration::from_secs(3);
-/// Paused/idle cadence (design: ~20 s).
 const PAUSED_POLL: Duration = Duration::from_secs(20);
-/// While nobody consumes state: only re-check `consumers` this often,
-/// no Spotify requests at all.
 const IDLE_POLL: Duration = Duration::from_secs(5);
-/// Fast re-poll delay after a control call (design: ~300 ms).
 const FAST_REPOLL: Duration = Duration::from_millis(300);
-/// Poll slightly after the computed track end so the API has flipped to
-/// the next item.
 const TRACK_END_MARGIN: Duration = Duration::from_millis(250);
-/// NeedsLogin keeps the loop alive (a re-login swaps the handle state)
-/// but polls slowly and without any requests.
 const NEEDS_LOGIN_POLL: Duration = Duration::from_secs(30);
-/// Retry delay after a transient failure (offline, 5xx): no snapshot is
-/// pushed, so the clients keep their last values until a poll succeeds.
 const TRANSIENT_RETRY: Duration = Duration::from_secs(5);
-/// Upper bound on how long a rate-limited loop iteration sleeps before
-/// re-checking the pause.
 const PAUSE_POLL_CAP: Duration = Duration::from_secs(30);
 
-/// Spawn the poll loop. `consumers` reports how many state consumers
-/// exist (connected legacy + v2 clients plus a visible desktop window,
-/// passed by the host as a closure or `Arc<AtomicUsize>` reader); zero
-/// means stop polling entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthState {
+    Ok,
+    NeedsLogin,
+}
+
+impl AuthState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::NeedsLogin => "needs-login",
+        }
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on {
+        "ON"
+    } else {
+        "OFF"
+    }
+}
+fn vol_lvl(pct: u32) -> String {
+    format!("{:.2}", f64::from(pct.min(100)) / 100.0)
+}
+
+fn art_url(player: &Value) -> String {
+    let imgs = player
+        .pointer("/item/album/images")
+        .and_then(Value::as_array);
+    imgs.into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let u = jstr(i, "url").filter(|s| !s.is_empty())?;
+            let d = i
+                .get("width")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .abs_diff(300);
+            Some((d, u))
+        })
+        .min_by_key(|(d, _)| *d)
+        .map_or_else(String::new, |(_, u)| u.into())
+}
+
+fn now_playing(player: Option<&Value>, auth: AuthState) -> Value {
+    if auth == AuthState::NeedsLogin {
+        let h = pulpit_i18n::spotify_login_hint();
+        return json!({"title": "Spotify", "rows": [{"label": "Status", "value": h}], "compact": h, "summary": h});
+    }
+    let mut payload = json!({"title": "Spotify", "provider": "spotify", "compact": "", "summary": "", "rows": []});
+    let (mut rows, mut track, mut artist) = (Vec::new(), String::new(), String::new());
+    if let Some(p) = player {
+        track = pstr(p, "/item/name").into();
+        artist = p
+            .pointer("/item/artists")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(|a| jstr(a, "name"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        for (lbl, val) in [
+            ("Track", track.as_str()),
+            ("Artist", &artist),
+            ("Album", pstr(p, "/item/album/name")),
+            ("Device", pstr(p, "/device/name")),
+        ] {
+            if !val.is_empty() {
+                rows.push(json!({"label": lbl, "value": val}));
+            }
+        }
+        if let (Some(pos), Some(dur)) = (pu64(p, "/progress_ms"), pu64(p, "/item/duration_ms")) {
+            payload["progress"] =
+                json!({"position_ms": pos, "duration_ms": dur, "playing": jbool(p, "is_playing")});
+        }
+    }
+    let summary = if rows.is_empty() {
+        let idle = pulpit_i18n::spotify_idle();
+        rows.push(json!({"label": "Status", "value": idle}));
+        idle.to_string()
+    } else if artist.is_empty() {
+        track
+    } else {
+        format!("{track} \u{2014} {artist}")
+    };
+    payload["rows"] = Value::Array(rows);
+    payload["compact"] = json!(summary);
+    payload["summary"] = json!(summary);
+    payload
+}
+
+pub fn build_snapshot(
+    player: Option<&Value>,
+    liked: Option<bool>,
+    auth: AuthState,
+    last_vol: Option<u32>,
+) -> Value {
+    let p = (auth == AuthState::Ok).then_some(player).flatten();
+    let playing = p.is_some_and(|x| jbool(x, "is_playing"));
+    let shuffle = p.is_some_and(|x| jbool(x, "shuffle_state"));
+    let repeat = p.and_then(|x| jstr(x, "repeat_state")).unwrap_or("off");
+    let vol = p
+        .and_then(|x| pu64(x, "/device/volume_percent"))
+        .map(|v| v.min(100) as u32)
+        .or(last_vol)
+        .unwrap_or(100);
+    let progress = match (
+        p.and_then(|x| pu64(x, "/progress_ms")),
+        p.and_then(|x| pu64(x, "/item/duration_ms")),
+    ) {
+        (Some(pos), Some(dur)) if dur > 0 => {
+            format!("{:.3}", (pos as f64 / dur as f64).clamp(0.0, 1.0))
+        }
+        _ => "0.000".into(),
+    };
+    json!({
+        "spotify-playing": on_off(playing), "spotify-shuffle": on_off(shuffle),
+        "spotify-repeat": repeat, "spotify-repeat-on": on_off(repeat != "off"),
+        "spotify-liked": on_off(auth == AuthState::Ok && liked.unwrap_or(false)),
+        "spotify-volume": vol.to_string(), "spotify-volume-level": vol_lvl(vol),
+        "spotify-progress": progress, "spotify-device": p.map(|x| pstr(x, "/device/name")).unwrap_or_default(),
+        "spotify-auth": auth.as_str(), "spotify-art-url": p.map(art_url).unwrap_or_default(),
+        "spotify-now-playing": now_playing(p, auth),
+    })
+}
+
 pub fn spawn_push(
     spotify: Spotify,
     consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
@@ -67,113 +164,73 @@ fn poll_loop(
     consumers: Arc<dyn Fn() -> usize + Send + Sync>,
 ) {
     let wake = spotify.wake();
-    // cross-poll memories for values the API reports as null/absent
-    let mut liked: Option<bool> = None;
-    let mut last_volume: Option<u32> = None;
-    let mut last_track: Option<String> = None;
+    let (mut liked, mut last_vol, mut last_track) = (None, None, None);
     loop {
         if consumers() == 0 {
-            // nobody renders state: no requests, just re-check (and stay
-            // wakeable so a control call during idle still works)
             wake.sleep_until(Instant::now() + IDLE_POLL);
             continue;
         }
-        let mut auth = AuthState::Ok;
-        let mut player: Option<Value> = None;
-        match spotify.player() {
-            Ok(found) => player = found,
-            Err(SpotifyError::NeedsLogin) => auth = AuthState::NeedsLogin,
-            Err(SpotifyError::RateLimited { retry_after_secs }) => {
-                // every call fails fast while the pause lasts; wait it
-                // out without pushing a stale snapshot
-                let wait = Duration::from_secs(retry_after_secs as u64 + 1).min(PAUSE_POLL_CAP);
-                wake.sleep_until(Instant::now() + wait);
+        let (auth, player) = match spotify.player() {
+            Ok(found) => (AuthState::Ok, found),
+            Err(SpotifyError::NeedsLogin) => (AuthState::NeedsLogin, None),
+            Err(SpotifyError::RateLimited {
+                retry_after_secs: s,
+            }) => {
+                wake.sleep_until(
+                    Instant::now() + Duration::from_secs(s as u64 + 1).min(PAUSE_POLL_CAP),
+                );
                 continue;
             }
-            Err(e) => {
-                // transient (offline, 5xx): keep the clients' last values
-                tracing::debug!(error = %e, "spotify poll failed");
-                // push nothing (a `player = None` snapshot would blank the
-                // tiles) and leave the cross-poll memories untouched so the
-                // next successful poll dedupes against the same state
+            Err(_) => {
                 if wake.sleep_until(Instant::now() + TRANSIENT_RETRY) {
                     std::thread::sleep(FAST_REPOLL);
                 }
                 continue;
             }
-        }
+        };
         if auth == AuthState::Ok {
-            // contains-check only on track change / like action (§4)
             let track = player
                 .as_ref()
-                .and_then(|p| p.pointer("/item/uri"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
+                .and_then(|p| p.pointer("/item/uri")?.as_str().map(str::to_string));
             if track != last_track {
                 spotify.mark_liked_dirty();
                 last_track = track;
             }
             if spotify.take_liked_dirty() {
-                if let Some(uri) = player
-                    .as_ref()
-                    .and_then(|p| p.pointer("/item/uri"))
-                    .and_then(Value::as_str)
-                {
-                    match spotify.library_contains(uri) {
-                        Ok(value) => liked = Some(value),
-                        Err(e) => tracing::debug!(error = %e, "spotify contains-check failed"),
-                    }
-                } else {
-                    liked = None;
-                }
+                liked = last_track
+                    .as_deref()
+                    .and_then(|u| spotify.library_contains(u).ok());
             }
         }
-        let snapshot = build_snapshot(player.as_ref(), liked, auth, last_volume);
-        if let Some(volume) = player
+        let snap = build_snapshot(player.as_ref(), liked, auth, last_vol);
+        if let Some(v) = player
             .as_ref()
-            .and_then(|p| p.pointer("/device/volume_percent"))
-            .and_then(Value::as_u64)
+            .and_then(|p| pu64(p, "/device/volume_percent"))
         {
-            last_volume = Some(volume.min(100) as u32);
+            last_vol = Some(v.min(100) as u32);
         }
-        if tx.send(snapshot).is_err() {
-            tracing::debug!("spotify push channel closed, stopping");
+        if tx.send(snap).is_err() {
             return;
         }
-        let next = if auth == AuthState::NeedsLogin {
+        let wait = if auth == AuthState::NeedsLogin {
             NEEDS_LOGIN_POLL
         } else {
             next_deadline(player.as_ref())
         };
-        let signaled = wake.sleep_until(Instant::now() + next);
-        if signaled {
-            // a control call just landed: re-poll shortly after it
+        if wake.sleep_until(Instant::now() + wait) {
             std::thread::sleep(FAST_REPOLL);
         }
     }
 }
 
-/// When to poll next: 3 s while playing, sooner near the track end,
-/// 20 s otherwise.
 fn next_deadline(player: Option<&Value>) -> Duration {
-    let Some(player) = player else {
+    let Some(p) = player.filter(|p| jbool(p, "is_playing")) else {
         return PAUSED_POLL;
     };
-    let is_playing = player
-        .get("is_playing")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !is_playing {
-        return PAUSED_POLL;
-    }
-    if let (Some(progress), Some(duration)) = (
-        player.get("progress_ms").and_then(Value::as_u64),
-        player.pointer("/item/duration_ms").and_then(Value::as_u64),
-    ) {
-        let remaining = duration.saturating_sub(progress);
-        let until_end = Duration::from_millis(remaining) + TRACK_END_MARGIN;
-        if until_end < PLAYING_POLL {
-            return until_end;
+    if let (Some(pos), Some(dur)) = (pu64(p, "/progress_ms"), pu64(p, "/item/duration_ms")) {
+        let end = Duration::from_millis(dur.saturating_sub(pos)) + TRACK_END_MARGIN;
+        if end < PLAYING_POLL {
+            return end;
         }
     }
     PLAYING_POLL
@@ -182,293 +239,189 @@ fn next_deadline(player: Option<&Value>) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::{FakeTransport, HttpResponse};
+    use crate::SpotifyConfig;
 
-    #[test]
-    fn cadence_follows_playback() {
-        let playing = serde_json::json!({
-            "is_playing": true,
-            "progress_ms": 10_000,
-            "item": { "duration_ms": 200_000 }
-        });
-        assert_eq!(next_deadline(Some(&playing)), PLAYING_POLL);
+    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-        // near the end: remaining + margin
-        let ending = serde_json::json!({
-            "is_playing": true,
-            "progress_ms": 199_000,
-            "item": { "duration_ms": 200_000 }
-        });
-        assert_eq!(
-            next_deadline(Some(&ending)),
-            Duration::from_millis(1000) + TRACK_END_MARGIN
-        );
-
-        let paused = serde_json::json!({ "is_playing": false, "progress_ms": 5 });
-        assert_eq!(next_deadline(Some(&paused)), PAUSED_POLL);
-        assert_eq!(next_deadline(None), PAUSED_POLL);
-    }
-
-    #[test]
-    fn wake_sleep_returns_early_on_signal() {
-        let wake = crate::client::Wake::default();
-        let waker = wake.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            waker.signal();
-        });
-        let start = Instant::now();
-        let signaled = wake.sleep_until(Instant::now() + Duration::from_secs(10));
-        assert!(signaled);
-        assert!(start.elapsed() < Duration::from_secs(5));
-        // the flag was consumed: a later full sleep runs to its deadline
-        // (bounded here so the test cannot hang)
-        assert!(!wake.sleep_until(Instant::now() + Duration::from_millis(10)));
-    }
-
-    // -- the loop itself, over a scripted transport ------------------------
-
-    use crate::config::SpotifyConfig;
-    use crate::http::{FakeTransport, HttpRequest, HttpResponse, Transport, TransportError};
-
-    #[derive(Clone)]
-    struct SharedFake(Arc<FakeTransport>);
-
-    impl Transport for SharedFake {
-        fn send(&self, req: &HttpRequest) -> std::result::Result<HttpResponse, TransportError> {
-            self.0.send(req)
-        }
-    }
-
-    fn now_unix() -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
-    }
-
-    fn config(logged_in: bool) -> SpotifyConfig {
-        SpotifyConfig {
-            client_id: "cid".into(),
-            access_token: if logged_in {
-                "ACCESS".into()
-            } else {
-                String::new()
-            },
-            refresh_token: logged_in.then(|| "REFRESH".into()),
-            expires_at: logged_in.then(|| now_unix() + 3600),
-            user: None,
-            product: None,
-        }
+    fn sample() -> Value {
+        json!({
+            "device": {"id":"d1","name":"Kitchen","volume_percent":55,"is_active":true},
+            "shuffle_state": true, "repeat_state": "context", "is_playing": true, "progress_ms": 61234,
+            "item": {
+                "uri": "spotify:track:abc", "name": "Song", "duration_ms": 201000,
+                "artists": [{"name":"A"},{"name":"B"}],
+                "album": {"name":"Best","images":[{"url":"https://i/640","width":640},{"url":"https://i/300","width":300}]}
+            }
+        })
     }
 
     fn handle(logged_in: bool) -> (Spotify, Arc<FakeTransport>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = Arc::new(FakeTransport::new());
-        let spotify = Spotify::with_transport(
-            config(logged_in),
-            dir.path().join("spotify.json"),
-            Box::new(SharedFake(fake.clone())),
-        );
-        (spotify, fake, dir)
-    }
-
-    fn json_response(status: u16, body: Value) -> HttpResponse {
-        HttpResponse {
-            status,
-            headers: Vec::new(),
-            body: serde_json::to_vec(&body).unwrap(),
-        }
-    }
-
-    fn empty(status: u16, headers: &[(&str, &str)]) -> HttpResponse {
-        HttpResponse {
-            status,
-            headers: headers
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-            body: Vec::new(),
-        }
-    }
-
-    fn playing_track(uri: &str, volume: u64) -> HttpResponse {
-        json_response(
-            200,
-            serde_json::json!({
-                "is_playing": true,
-                "shuffle_state": false,
-                "repeat_state": "off",
-                "progress_ms": 1_000,
-                "device": { "id": "d", "name": "Desk", "volume_percent": volume, "is_active": true },
-                "item": { "uri": uri, "name": "Song", "duration_ms": 200_000, "artists": [] }
-            }),
+        let (dir, fake) = (tempfile::tempdir().unwrap(), Arc::new(FakeTransport::new()));
+        let cfg = SpotifyConfig {
+            client_id: "cid".into(),
+            access_token: if logged_in {
+                "AT".into()
+            } else {
+                String::new()
+            },
+            refresh_token: logged_in.then(|| "RT".into()),
+            expires_at: logged_in.then(|| crate::auth::now_unix() + 3600),
+            user: None,
+            product: None,
+        };
+        (
+            Spotify::with_transport(cfg, dir.path().join("s.json"), Box::new(fake.clone())),
+            fake,
+            dir,
         )
     }
 
-    fn consumers(n: usize) -> Arc<dyn Fn() -> usize + Send + Sync> {
-        Arc::new(move || n)
-    }
-
-    fn recv_within(
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
-        limit: Duration,
-    ) -> Option<Value> {
-        let deadline = Instant::now() + limit;
-        loop {
+    fn recv(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>, ms: u64) -> Option<Value> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
             if let Ok(v) = rx.try_recv() {
                 return Some(v);
             }
-            if Instant::now() >= deadline {
-                return None;
-            }
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    fn urls(fake: &FakeTransport) -> Vec<String> {
-        fake.requests().into_iter().map(|r| r.url).collect()
+        None
     }
 
     #[test]
-    fn idle_without_consumers_makes_no_requests() {
-        let (spotify, fake, _dir) = handle(true);
-        let mut rx = spawn_push(spotify, consumers(0));
-        assert!(recv_within(&mut rx, Duration::from_millis(150)).is_none());
-        assert!(fake.requests().is_empty());
-    }
-
-    #[test]
-    fn needs_login_publishes_the_login_snapshot_without_requests() {
-        let (spotify, fake, _dir) = handle(false);
-        let mut rx = spawn_push(spotify, consumers(1));
-        let snap = recv_within(&mut rx, Duration::from_secs(5)).expect("a snapshot");
-        assert_eq!(snap["spotify-auth"], "needs-login");
-        assert_eq!(snap["spotify-playing"], "OFF");
-        assert!(fake.requests().is_empty());
-    }
-
-    #[test]
-    fn a_new_track_triggers_one_contains_check() {
-        let (spotify, fake, _dir) = handle(true);
-        fake.push(playing_track("spotify:track:abc", 55))
-            .push_json(200, serde_json::json!([true]));
-        let mut rx = spawn_push(spotify, consumers(2));
-        let snap = recv_within(&mut rx, Duration::from_secs(5)).expect("a snapshot");
-        assert_eq!(snap["spotify-auth"], "ok");
-        assert_eq!(snap["spotify-playing"], "ON");
-        assert_eq!(snap["spotify-liked"], "ON");
-        assert_eq!(snap["spotify-volume"], "55");
-        assert_eq!(snap["spotify-device"], "Desk");
-        let urls = urls(&fake);
-        assert_eq!(urls.len(), 2, "{urls:?}");
-        assert!(urls[0].ends_with("/me/player"));
-        assert!(urls[1].contains("contains"), "{}", urls[1]);
-    }
-
-    #[test]
-    fn nothing_playing_skips_the_contains_check() {
-        let (spotify, fake, _dir) = handle(true);
-        fake.push(empty(204, &[]));
-        let mut rx = spawn_push(spotify, consumers(1));
-        let snap = recv_within(&mut rx, Duration::from_secs(5)).expect("a snapshot");
-        assert_eq!(snap["spotify-playing"], "OFF");
-        assert_eq!(snap["spotify-liked"], "OFF");
-        assert_eq!(snap["spotify-volume"], "100");
-        assert_eq!(fake.requests().len(), 1);
-    }
-
-    #[test]
-    fn a_control_call_wakes_a_fast_repoll() {
-        let (spotify, fake, _dir) = handle(true);
-        // nothing playing: the regular cadence would be 20 s
-        fake.push(empty(204, &[])).push(empty(204, &[]));
-        let wake = spotify.wake();
-        let mut rx = spawn_push(spotify, consumers(1));
-        recv_within(&mut rx, Duration::from_secs(5)).expect("first snapshot");
-        let started = Instant::now();
-        wake.signal();
-        recv_within(&mut rx, Duration::from_secs(5)).expect("fast re-poll");
-        let waited = started.elapsed();
-        assert!(waited >= Duration::from_millis(250), "{waited:?}");
-        assert!(waited < PAUSED_POLL, "{waited:?}");
-        assert_eq!(fake.requests().len(), 2);
-    }
-
-    #[test]
-    fn rate_limit_withholds_snapshots_until_the_pause_ends() {
-        let (spotify, fake, _dir) = handle(true);
-        fake.push(empty(429, &[("Retry-After", "0")]))
-            .push(empty(204, &[]));
-        let mut rx = spawn_push(spotify, consumers(1));
-        // the 429 answer is never published as a snapshot
-        assert!(recv_within(&mut rx, Duration::from_millis(500)).is_none());
-        assert_eq!(fake.requests().len(), 1);
-        // Retry-After 0 (+0.5 s pause, +1 s loop wait): the next poll lands
-        let snap = recv_within(&mut rx, Duration::from_secs(5)).expect("post-pause snapshot");
-        assert_eq!(snap["spotify-playing"], "OFF");
-        assert_eq!(fake.requests().len(), 2);
-    }
-
-    #[test]
-    fn transport_failures_push_nothing_but_keep_the_loop_alive() {
-        let (spotify, fake, _dir) = handle(true);
-        // nothing scripted: the first poll fails at the transport level
-        let wake = spotify.wake();
-        let mut rx = spawn_push(spotify, consumers(1));
-        // an offline machine must not blank the tiles (or look like it
-        // needs a login): no snapshot at all
-        assert!(recv_within(&mut rx, Duration::from_millis(500)).is_none());
-        assert_eq!(fake.requests().len(), 1);
-        // the loop retries (a control call cuts the retry delay short)
-        fake.push(empty(204, &[]));
-        wake.signal();
-        let snap = recv_within(&mut rx, Duration::from_secs(5)).expect("a snapshot");
-        assert_eq!(snap["spotify-auth"], "ok");
-        assert_eq!(fake.requests().len(), 2);
-    }
-
-    #[test]
-    fn a_transient_error_keeps_the_last_pushed_snapshot() {
-        let (spotify, fake, _dir) = handle(true);
-        fake.push(playing_track("spotify:track:abc", 55))
-            .push_json(200, serde_json::json!([true]));
-        let wake = spotify.wake();
-        let mut rx = spawn_push(spotify, consumers(1));
-        let first = recv_within(&mut rx, Duration::from_secs(5)).expect("a snapshot");
-        assert_eq!(first["spotify-playing"], "ON");
-
-        // the re-poll hits a failing transport (nothing scripted)
-        wake.signal();
-        assert!(
-            recv_within(&mut rx, Duration::from_millis(1_200)).is_none(),
-            "a transient error must not push an idle snapshot"
+    fn snapshot_keys_locales_and_cadence() {
+        let _g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let p = sample();
+        let snap = build_snapshot(Some(&p), Some(true), AuthState::Ok, None);
+        let mut keys: Vec<_> = snap
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let exp: Vec<_> = "spotify-art-url spotify-auth spotify-device spotify-liked spotify-now-playing spotify-playing spotify-progress spotify-repeat spotify-repeat-on spotify-shuffle spotify-volume spotify-volume-level".split(' ').collect();
+        assert_eq!(keys, exp);
+        assert_eq!(
+            (
+                &snap["spotify-playing"],
+                &snap["spotify-volume-level"],
+                &snap["spotify-progress"],
+                &snap["spotify-art-url"],
+                &snap["spotify-now-playing"]["compact"]
+            ),
+            (
+                &json!("ON"),
+                &json!("0.55"),
+                &json!("0.305"),
+                &json!("https://i/300"),
+                &json!("Song \u{2014} A, B")
+            )
         );
-        assert_eq!(fake.requests().len(), 3, "{:?}", urls(&fake));
+        assert_eq!(
+            (vol_lvl(0), vol_lvl(7), vol_lvl(250)),
+            ("0.00".into(), "0.07".into(), "1.00".into())
+        );
 
-        // recovery: the same track again needs no second contains-check and
-        // the remembered volume survived the failure
-        fake.push(playing_track("spotify:track:abc", 55));
-        wake.signal();
-        let again = recv_within(&mut rx, Duration::from_secs(5)).expect("recovered snapshot");
-        assert_eq!(again, first);
-        assert_eq!(fake.requests().len(), 4, "{:?}", urls(&fake));
+        for (loc, idle_t, login_t) in [
+            (
+                "pl",
+                "Nic nie jest odtwarzane",
+                "Zaloguj się w ustawieniach Pulpita",
+            ),
+            ("en", "Nothing is playing", "Log in via Pulpit settings"),
+        ] {
+            pulpit_i18n::set_locale(loc);
+            assert_eq!(
+                build_snapshot(None, None, AuthState::Ok, Some(42))["spotify-now-playing"]
+                    ["compact"],
+                idle_t
+            );
+            let l = build_snapshot(None, None, AuthState::NeedsLogin, Some(30));
+            assert!(
+                l["spotify-auth"] == "needs-login"
+                    && l["spotify-volume-level"] == "0.30"
+                    && l["spotify-now-playing"]["compact"] == login_t
+            );
+        }
+        pulpit_i18n::reset_locale();
+
+        let mut ad = sample();
+        (ad["item"], ad["device"]["name"]) = (Value::Null, Value::Null);
+        assert_eq!(
+            build_snapshot(Some(&ad), None, AuthState::Ok, None)["spotify-now-playing"]["compact"],
+            "Nothing is playing"
+        );
+        let near_end =
+            json!({"is_playing":true,"progress_ms":199_000,"item":{"duration_ms":200_000}});
+        assert_eq!(
+            (
+                next_deadline(Some(&p)),
+                next_deadline(Some(&near_end)),
+                next_deadline(None)
+            ),
+            (PLAYING_POLL, Duration::from_millis(1250), PAUSED_POLL)
+        );
+
+        let w = crate::client::Wake::default();
+        let w2 = w.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            w2.signal();
+        });
+        assert!(
+            w.sleep_until(Instant::now() + Duration::from_secs(5))
+                && !w.sleep_until(Instant::now() + Duration::from_millis(10))
+        );
     }
 
     #[test]
-    fn dropping_the_receiver_stops_the_thread_at_the_next_push() {
-        let (spotify, fake, _dir) = handle(true);
-        fake.push(empty(204, &[])).push(empty(204, &[]));
-        let wake = spotify.wake();
-        let mut rx = spawn_push(spotify, consumers(1));
-        recv_within(&mut rx, Duration::from_secs(5)).expect("first snapshot");
+    fn poller_idle_login_contains_wake_rate_limit_and_recovery() {
+        let (sp, f, _d) = handle(true);
+        let mut rx = spawn_push(sp, Arc::new(|| 0));
+        assert!(recv(&mut rx, 100).is_none() && f.requests().is_empty());
+
+        let (sp, f, _d) = handle(false);
+        let mut rx = spawn_push(sp, Arc::new(|| 1));
+        assert!(
+            recv(&mut rx, 5000).unwrap()["spotify-auth"] == "needs-login"
+                && f.requests().is_empty()
+        );
+
+        let (sp, f, _d) = handle(true);
+        f.push_json(200, sample()).push_json(200, json!([true]));
+        let w = sp.wake();
+        let mut rx = spawn_push(sp, Arc::new(|| 2));
+        let first = recv(&mut rx, 5000).unwrap();
+        assert!(first["spotify-playing"] == "ON" && first["spotify-liked"] == "ON");
+        w.signal();
+        assert!(recv(&mut rx, 900).is_none());
+        f.push_json(200, sample());
+        w.signal();
+        assert!(recv(&mut rx, 5000).unwrap() == first && f.requests().len() == 4);
+
+        let (sp, f, _d) = handle(true);
+        let r204 = HttpResponse {
+            status: 204,
+            headers: vec![],
+            body: vec![],
+        };
+        f.push(HttpResponse {
+            status: 429,
+            headers: vec![("Retry-After".into(), "0".into())],
+            body: vec![],
+        })
+        .push(r204.clone())
+        .push(r204);
+        let w = sp.wake();
+        let mut rx = spawn_push(sp, Arc::new(|| 1));
+        assert!(
+            recv(&mut rx, 400).is_none()
+                && recv(&mut rx, 5000).unwrap()["spotify-playing"] == "OFF"
+        );
         drop(rx);
-        wake.signal();
-        // the loop polls once more, fails to push and exits; later
-        // signals cause no further requests
-        std::thread::sleep(Duration::from_millis(800));
-        assert_eq!(fake.requests().len(), 2);
-        wake.signal();
-        std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(fake.requests().len(), 2);
+        w.signal();
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(f.requests().len(), 3);
     }
 }

@@ -1,71 +1,56 @@
-//! Pulpit desktop editor: Tauri 2 shell that embeds the legacy socket.io
-//! v2 server (so the stock Android client keeps working) and adds the board
-//! editor write path on top of the shared [`SqlBackend`].
+//! Pulpit desktop editor: Tauri 2 shell embedding the legacy + v2 servers and board editor.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use pulpit_backend::SqlBackend;
 use pulpit_db::{BoardRow, ButtonRow};
 use pulpit_ext::ExtManager;
+use pulpit_i18n::{tr, trf};
 use pulpit_legacy::{AppState, Backend, EditorBroadcaster, Hub};
+use pulpit_proto::BoardOp;
 use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::async_runtime::spawn;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
-use std::time::Duration;
+const DEFAULT_HOTKEY: &str = "Ctrl+Alt+D";
+const SHUTDOWN_FLUSH_GRACE: Duration = Duration::from_millis(200);
+const IMAGE_READ_CAP_BYTES: u64 = 10 * 1024 * 1024;
+const IMPORT_READ_CAP_BYTES: u64 = 64 * 1024 * 1024;
+const UPDATE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const OPERATOR_ASK_TIMEOUT: Duration = Duration::from_secs(360);
+const SPOTIFY_PLAYLISTS_CACHE: Duration = Duration::from_secs(60);
+const TABLET_PACKAGE: &str = "app.pulpit.mobile";
+const TABLET_ACTIVITY: &str = "app.pulpit.mobile/.MainActivity";
+const DEFAULT_UPDATE_URL: &str =
+    "https://raw.githubusercontent.com/TymekTM/Pulpit/main/latest.json";
 
-/// Everything the UI commands need, built once in [`setup_core`].
+static HIDDEN_SINCE: AtomicU64 = AtomicU64::new(0);
+static PENDING_TOUCH_TOGGLE: AtomicBool = AtomicBool::new(false);
+
 struct DesktopState {
     backend: Option<Arc<SqlBackend>>,
     broadcaster: Option<EditorBroadcaster>,
     hub: Option<Arc<Hub>>,
     port: u16,
-    /// Loaded extensions, for the editor's action catalog and tile styling.
     ext: Option<Arc<ExtManager>>,
-    /// Protocol v2 state; `None` when the stack failed to start. Carries
-    /// the session fan-out for the shutdown goodbye, the pairing pool
-    /// (codes + trust gate), the device registry and the delta
-    /// publisher the editor's write path notifies after each commit.
     v2: Option<Arc<pulpit_v2::V2State>>,
-    /// Current touch-mode hotkey combo ("Ctrl+Alt+D" style).
-    hotkey: std::sync::Mutex<String>,
-    /// Start with no main window at all (`start_minimized` in
-    /// editor.json). The server and the tray are unaffected - the
-    /// launch builds no window (and therefore no WebView) until
-    /// something shows it.
+    hotkey: Mutex<String>,
     start_minimized: bool,
-    /// `pulpitApp/editor.json` - editor-local settings (hotkey), kept
-    /// separate from the original app's settings.json.
-    settings_path: Option<std::path::PathBuf>,
-    /// `pulpitApp/aidev.json` - the AI dev-work producer's config (plan
-    /// API keys, and the AI-usage tile selection under `status`).
-    aidev_config: Option<std::path::PathBuf>,
-    /// The native Spotify handle (cheap clone over the shared state the
-    /// backend exec chain uses). `None` only when `spotify.json` exists
-    /// but is unreadable - the Settings panel then shows Spotify as
-    /// unavailable instead of silently wiping the file.
+    settings_path: Option<PathBuf>,
+    aidev_config: Option<PathBuf>,
     spotify: Option<pulpit_spotify::Spotify>,
-    /// `pulpitApp/spotify.json` - the Spotify config (client id + tokens).
-    spotify_path: Option<std::path::PathBuf>,
-    /// Native OBS websocket handle (cheap clone; the backend exec chain
-    /// and the Settings panel share it). Always present unless the
-    /// runtime itself failed to start. The obs.json path travels inside
-    /// the handle (`ObsConfig::save` on apply).
+    spotify_path: Option<PathBuf>,
     obs: Option<pulpit_obs::Obs>,
-    /// Editor picker cache: the user's playlists (the `spotify_playlists`
-    /// command caches them for 60 s so opening the tile dialog does not
-    /// hammer the API).
-    spotify_playlists:
-        std::sync::Mutex<Option<(std::time::Instant, Vec<pulpit_spotify::Playlist>)>>,
+    spotify_playlists: Mutex<Option<(Instant, Vec<pulpit_spotify::Playlist>)>>,
     #[allow(dead_code)]
     tools: Option<Arc<pulpit_tools::ToolManager>>,
-    /// The desk pet: simulation, persistence and relay (`pet` channel).
-    /// The webview only renders it.
     pet: Option<Arc<pulpit_tools::PetManager>>,
-    /// Christmas-mode choice (`season` in editor.json). Sending a new
-    /// mode makes the season producer push right away; the fallback
-    /// launch has no producer, and `get_season` resolves directly.
     season: tokio::sync::watch::Sender<pulpit_season::Mode>,
 }
 
@@ -75,55 +60,71 @@ impl DesktopState {
             "database unavailable - is the original Deckboard app still running?".into()
         })
     }
-
     fn broadcaster(&self) -> Result<&EditorBroadcaster, String> {
         self.broadcaster
             .as_ref()
             .ok_or_else(|| "database unavailable".into())
     }
-
-    /// Broadcasts one committed editor write to the v2 tablets as a
-    /// `boards.delta`. No-op when the v2 stack is unavailable. The ops are
-    /// built from the post-commit DB state, so tablets never see a stale
-    /// tile.
-    fn publish_v2(&self, ops: Vec<pulpit_proto::BoardOp>) {
-        if let Some(v2) = self.v2.as_ref() {
+    fn v2(&self) -> Result<&Arc<pulpit_v2::V2State>, String> {
+        self.v2.as_ref().ok_or_else(|| {
+            "protocol v2 unavailable (devices.json or asset store failed to load)".into()
+        })
+    }
+    fn settings_path(&self) -> Result<&PathBuf, String> {
+        self.settings_path.as_ref().ok_or_else(|| {
+            tr(
+                "No settings path (fallback launch).",
+                "Brak ścieżki ustawień (uruchomienie awaryjne).",
+            )
+            .into()
+        })
+    }
+    fn obs(&self) -> Result<&pulpit_obs::Obs, String> {
+        self.obs
+            .as_ref()
+            .ok_or_else(|| tr("OBS is disabled.", "OBS wyłączony.").into())
+    }
+    fn spotify_path(&self) -> Result<PathBuf, String> {
+        self.spotify_path
+            .clone()
+            .ok_or_else(|| tr("No spotify.json path.", "Brak ścieżki spotify.json.").into())
+    }
+    fn aidev_path(&self) -> Result<PathBuf, String> {
+        self.aidev_config
+            .clone()
+            .ok_or_else(|| tr("No aidev config path.", "Brak ścieżki konfiguracji aidev.").into())
+    }
+    fn publish_v2(&self, ops: Vec<BoardOp>) {
+        if let Some(v2) = &self.v2 {
             v2.publish_delta(ops);
         }
     }
-
-    /// Delta after a tile add/update/move: the full post-commit tile.
     fn publish_tile_set(&self, board_id: i64, tile_id: i64) {
-        if let Some(v2) = self.v2.as_ref() {
-            if let Some(op) = v2.tile_set_op(board_id, tile_id) {
-                self.publish_v2(vec![op]);
-            }
+        if let Some(op) = self
+            .v2
+            .as_ref()
+            .and_then(|v2| v2.tile_set_op(board_id, tile_id))
+        {
+            self.publish_v2(vec![op]);
         }
     }
-
-    /// Delta after a board create/update: the full post-commit board.
     fn publish_board_set(&self, board_id: i64) {
-        if let Some(v2) = self.v2.as_ref() {
-            if let Some(op) = v2.board_set_op(board_id) {
-                self.publish_v2(vec![op]);
-            }
+        if let Some(op) = self.v2.as_ref().and_then(|v2| v2.board_set_op(board_id)) {
+            self.publish_v2(vec![op]);
         }
     }
-
-    /// Delta after a reorder: `board-set` for each board whose order value
-    /// changed, built from the post-commit DB state.
     fn publish_board_set_many(&self, board_ids: &[i64]) {
-        if let Some(v2) = self.v2.as_ref() {
-            let ops = board_ids
-                .iter()
-                .filter_map(|id| v2.board_set_op(*id))
-                .collect();
-            self.publish_v2(ops);
+        if let Some(v2) = &self.v2 {
+            self.publish_v2(
+                board_ids
+                    .iter()
+                    .filter_map(|&id| v2.board_set_op(id))
+                    .collect(),
+            );
         }
     }
 }
 
-/// One board together with its tiles - the editor's full state payload.
 #[derive(Serialize)]
 struct BoardWithButtons {
     #[serde(flatten)]
@@ -131,11 +132,47 @@ struct BoardWithButtons {
     buttons: Vec<ButtonRow>,
 }
 
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn blocking_try<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+    f: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, String> {
+    blocking(move || f().map_err(|e| e.to_string())).await?
+}
+
+fn read_json_file(path: &Path) -> Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn env_path(var: &str, default: PathBuf) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).unwrap_or(default)
+}
+
+fn encode_data_url(mime: &str, bytes: &[u8]) -> String {
+    format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+fn mark_hidden_now() {
+    HIDDEN_SINCE.store(pulpit_v2::unix_millis(), Ordering::Relaxed);
+}
+
+fn main_window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
 pub fn run() {
-    // The release build is a windowed binary with no console, so logs go to
-    // a daily-rotated file next to the rest of the pulpitApp data (only
-    // `RUST_LOG` needs stderr for development). A missing home directory
-    // keeps the stdout fallback rather than blocking startup.
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     if dirs::home_dir().is_some() {
@@ -146,8 +183,6 @@ pub fn run() {
             log_dir,
             "pulpit-desktop.log",
         ));
-        // The guard owns the flush-worker thread; dropping it would lose the
-        // tail of the log, and the writer must outlive `run()` anyway.
         std::mem::forget(guard);
         tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -158,29 +193,18 @@ pub fn run() {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }
 
-    // Cap the async worker pool: the tokio default is one worker per logical
-    // core (28 threads on a big desktop), each costing stack plus runtime
-    // bookkeeping. Four keep the editor and the embedded legacy server
-    // responsive; blocking work (SQLite, extensions, COM) runs on the
-    // separate spawn_blocking pool either way.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .expect("build tokio runtime");
     tauri::async_runtime::set(runtime.handle().clone());
-    // The global handle needs a live runtime behind it for the whole process
-    // lifetime, so the owner is intentionally never dropped.
     std::mem::forget(runtime);
 
-    // Must be the first plugin: a second launch would fight this instance
-    // for port 8500 and the SQLite file, so it only surfaces the window.
-    // `PULPIT_NO_SINGLE_INSTANCE=1` opts out (profiling side-by-side
-    // builds against a copied database).
     let builder = tauri::Builder::default();
     let builder = if std::env::var_os("PULPIT_NO_SINGLE_INSTANCE").is_none() {
-        builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            show_main_window(app);
+        builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main_window(app)
         }))
     } else {
         builder
@@ -193,15 +217,9 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .on_window_event(|window, event| {
-            // The embedded server keeps the tablets connected; closing the
-            // window only hides it. The tray (Show / Hide, Quit Pulpit)
-            // stays in charge of the real exit.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                HIDDEN_SINCE.store(
-                    pulpit_v2::unix_millis(),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                mark_hidden_now();
                 let _ = window.hide();
             }
         })
@@ -209,11 +227,8 @@ pub fn run() {
             let state = setup_core(app.handle().clone());
             let start_minimized = state.start_minimized;
             app.manage(state);
-
             build_tray(app.handle())?;
             if start_minimized {
-                // no window, no WebView: the tray, a second launch or the
-                // touch toggle builds it on first use (show_main_window)
                 tracing::info!("start minimized - the main window is built on first show");
             } else {
                 create_main_window(app.handle())?;
@@ -292,54 +307,31 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app, event| {
-            // The idle sweep destroys the hidden WebView, which leaves the
-            // process window-less for a while; the default reaction to that
-            // (exit) would kill the server and the tray. Only an explicit
-            // exit carries a code - the tray's Quit.
-            match event {
-                tauri::RunEvent::ExitRequested {
-                    code: None, api, ..
-                } => {
-                    api.prevent_exit();
-                }
-                // A real exit (tray quit, updater restart): tell the v2
-                // tablets the exit is deliberate. The once-guard keeps the
-                // tray quit from paying the flush wait twice.
-                tauri::RunEvent::ExitRequested { .. } => goodbye_v2(app),
-                // Windows session end (shutdown, restart, sign-out) never
-                // raises ExitRequested: tao answers WM_ENDSESSION by
-                // tearing the loop down straight into Exit, and the OS
-                // kills the process as soon as this handler returns - so
-                // the goodbye has to go out here, synchronously.
-                tauri::RunEvent::Exit => goodbye_v2(app),
-                _ => {}
-            }
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } => api.prevent_exit(),
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => goodbye_v2(app),
+            _ => {}
         });
 }
 
-/// Delete rotated log files older than `keep_days` (by modification
-/// time). Daily rotation with no cap grows forever; the app is a 24/7
-/// tray resident, so this runs once per launch. Best-effort: a failed
-/// delete only skips the file.
-fn prune_old_logs(log_dir: &std::path::Path, prefix: &str, keep_days: u64) {
-    let Ok(entries) = std::fs::read_dir(log_dir) else {
+fn prune_old_logs(log_dir: &Path, prefix: &str, keep_days: u64) {
+    let (Ok(entries), Some(cutoff)) = (
+        std::fs::read_dir(log_dir),
+        std::time::SystemTime::now().checked_sub(Duration::from_secs(keep_days * 86_400)),
+    ) else {
         return;
     };
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(keep_days * 86_400));
-    let Some(cutoff) = cutoff else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(prefix) || name == prefix {
-            continue; // only rotated files (prefix.<date>), not today's
-        }
-        let ok = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .map(|modified| modified < cutoff)
-            .unwrap_or(false);
-        if ok {
+        if name.starts_with(prefix)
+            && name != prefix
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| m < cutoff)
+        {
             if let Err(e) = std::fs::remove_file(entry.path()) {
                 tracing::debug!(file = %name, error = %e, "could not prune old log");
             }
@@ -347,28 +339,14 @@ fn prune_old_logs(log_dir: &std::path::Path, prefix: &str, keep_days: u64) {
     }
 }
 
-/// Emit to the editor WebView only when its window can be seen: a
-/// tray-hidden window cannot render pushes, and every emit is an IPC
-/// round-trip with a second serialization of the payload. Tablets ride
-/// the hub broadcasts and are unaffected. Periodic lanes re-deliver on
-/// their next tick; change-gated callers must NOT advance their gate
-/// when this returns false, or the shown window keeps a stale value.
-fn emit_if_visible(app: &AppHandle, event: &str, payload: &serde_json::Value) -> bool {
-    let visible = app
-        .get_webview_window("main")
-        .map(|w| w.is_visible().unwrap_or(false))
-        .unwrap_or(false);
+fn emit_if_visible(app: &AppHandle, event: &str, payload: &Value) -> bool {
+    let visible = main_window_visible(app);
     if visible {
         let _ = app.emit(event, payload);
     }
     visible
 }
 
-/// The desktop host's [`pulpit_host::ClientFeed`] impl: the v2 state
-/// engine, the legacy hub, and the editor WebView as the extra sink
-/// (gated on window visibility by [`emit_if_visible`]). `engine` is
-/// `None` when the v2 stack failed to start - pushes still reach the
-/// WebView and the stock clients.
 struct DesktopFeed {
     app: AppHandle,
     engine: Option<Arc<pulpit_v2::StateEngine>>,
@@ -376,7 +354,7 @@ struct DesktopFeed {
 }
 
 impl pulpit_host::ClientFeed for DesktopFeed {
-    fn engine_set(&self, key: &str, value: serde_json::Value) {
+    fn engine_set(&self, key: &str, value: Value) {
         if let Some(engine) = &self.engine {
             engine.set(&pulpit_v2::ext_channel(key), value);
         }
@@ -384,40 +362,20 @@ impl pulpit_host::ClientFeed for DesktopFeed {
     async fn broadcast_status(&self, payload: &str) {
         self.hub.broadcast("app_status_update", Some(payload)).await;
     }
-    fn emit_status(&self, payload: &serde_json::Value) -> bool {
+    fn emit_status(&self, payload: &Value) -> bool {
         emit_if_visible(&self.app, "app-status-update", payload)
     }
 }
 
-/// Open the database (read-write: the editor is now the single writer,
-/// ADR-001), load extensions and start the embedded legacy server. A failure
-/// keeps the UI alive with `backend: None` so the window can explain why.
-fn setup_core(app: tauri::AppHandle) -> DesktopState {
-    // Several crates (obs, tools, ...) start their background workers with a
-    // bare tokio::spawn while the state is built. This runs on the plain
-    // main thread, so enter tauri's runtime for the whole construction -
-    // without it the release exe panics at startup ("no reactor running").
+fn setup_core(app: AppHandle) -> DesktopState {
     let _runtime = tauri::async_runtime::handle().inner().enter();
-    // leftover from a self-update: the running exe was renamed aside and
-    // replaced; now nothing holds it and it can finally be deleted
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::fs::remove_file(exe.with_extension("exe.old"));
     }
-    // Port 8500 is what the stock Android client hardcodes (and the
-    // original app's default). `PULPIT_PORT` overrides it for
-    // side-by-side runs; otherwise the port persisted in editor.json
-    // (Ustawienia -> Serwer) applies.
     let data_dir = pulpit_db::data_dir();
     let settings_path = data_dir.join("editor.json");
-    // PULPIT_AIDEV_CONFIG overrides the aidev config location (profiling
-    // / hermetic runs), like PULPIT_DB for the database
-    let aidev_config = std::env::var_os("PULPIT_AIDEV_CONFIG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("aidev.json"));
-    let stored_editor: serde_json::Value = std::fs::read_to_string(&settings_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(serde_json::Value::Null);
+    let aidev_config = env_path("PULPIT_AIDEV_CONFIG", data_dir.join("aidev.json"));
+    let stored_editor = read_json_file(&settings_path);
     let port = effective_port(
         std::env::var("PULPIT_PORT").ok().as_deref(),
         stored_editor.get("port"),
@@ -426,80 +384,51 @@ fn setup_core(app: tauri::AppHandle) -> DesktopState {
     let (season, season_rx) =
         tokio::sync::watch::channel(pulpit_season::Mode::from_editor_json(&stored_editor));
 
-    // PULPIT_DB overrides the database location (profiling / hermetic runs)
-    let db_path = std::env::var_os("PULPIT_DB").map(std::path::PathBuf::from);
-    let db = pulpit_db::Db::open_read_write(db_path.as_deref());
-    if let Err(e) = &db {
-        tracing::error!("cannot open database read-write: {e}");
-        return DesktopState {
-            backend: None,
-            broadcaster: None,
-            hub: None,
-            ext: None,
-            port,
-            v2: None,
-            hotkey: std::sync::Mutex::new(DEFAULT_HOTKEY.to_string()),
-            start_minimized,
-            settings_path: None,
-            aidev_config: Some(aidev_config),
-            spotify: None,
-            spotify_path: None,
-            obs: None,
-
-            spotify_playlists: std::sync::Mutex::new(None),
-            tools: None,
-            pet: None,
-            season,
-        };
-    }
-    let db = db.unwrap();
-
-    // PULPIT_SPOTIFY_CONFIG overrides the config location (profiling /
-    // hermetic runs), like PULPIT_AIDEV_CONFIG for aidev.
-    let spotify_path = std::env::var_os("PULPIT_SPOTIFY_CONFIG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("spotify.json"));
-    // The desktop always builds the handle (a missing file is a default,
-    // logged-out config) so Settings can paste a client id and log in.
-    // Only an unreadable file (corrupt JSON) leaves Spotify disabled -
-    // failing closed instead of overwriting the user's config.
-    let spotify = match pulpit_spotify::SpotifyConfig::load(&spotify_path) {
-        Ok(config) => Some(pulpit_spotify::Spotify::new(config, spotify_path.clone())),
+    let db_path = std::env::var_os("PULPIT_DB").map(PathBuf::from);
+    let db = match pulpit_db::Db::open_read_write(db_path.as_deref()) {
+        Ok(db) => db,
         Err(e) => {
-            tracing::error!("spotify.json exists but cannot be read: {e} - Spotify disabled");
-            None
+            tracing::error!("cannot open database read-write: {e}");
+            return DesktopState {
+                backend: None,
+                broadcaster: None,
+                hub: None,
+                ext: None,
+                port,
+                v2: None,
+                hotkey: Mutex::new(DEFAULT_HOTKEY.into()),
+                start_minimized,
+                settings_path: None,
+                aidev_config: Some(aidev_config),
+                spotify: None,
+                spotify_path: None,
+                obs: None,
+                spotify_playlists: Mutex::new(None),
+                tools: None,
+                pet: None,
+                season,
+            };
         }
     };
 
-    // PULPIT_OBS_CONFIG overrides the config location (profiling /
-    // hermetic runs), like PULPIT_SPOTIFY_CONFIG for Spotify. The handle
-    // is always built: a disabled or missing obs.json parks its
-    // connection worker (zero traffic) and the Settings panel can enable
-    // it without an app restart. Only an unreadable file starts from the
-    // defaults - failing closed instead of overwriting the user's config.
-    let obs_path = std::env::var_os("PULPIT_OBS_CONFIG")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("obs.json"));
-    let obs_config = match pulpit_obs::ObsConfig::load(&obs_path) {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::error!("obs.json exists but cannot be read: {e} - starting from defaults");
-            pulpit_obs::ObsConfig::default()
-        }
-    };
-    let (obs_push_tx, obs_push_rx) = tokio::sync::mpsc::unbounded_channel();
-    let obs_handle = pulpit_obs::Obs::new(obs_config, Some(obs_path.clone()), obs_push_tx);
-
-    let settings: serde_json::Value = std::fs::read_to_string(data_dir.join("settings.json"))
+    let spotify_path = env_path("PULPIT_SPOTIFY_CONFIG", data_dir.join("spotify.json"));
+    let spotify = pulpit_spotify::SpotifyConfig::load(&spotify_path)
+        .map_err(|e| {
+            tracing::error!("spotify.json exists but cannot be read: {e} - Spotify disabled")
+        })
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(serde_json::Value::Null);
-    let ext_dir = std::env::var_os("PULPIT_EXT_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("extensions"));
-    // Extension inputs and every native declaration (Voicemeeter,
-    // Discord, system-info, callurl, AI dev-work) register through the
-    // shared host module, mirroring the headless server exactly.
+        .map(|cfg| pulpit_spotify::Spotify::new(cfg, spotify_path.clone()));
+
+    let obs_path = env_path("PULPIT_OBS_CONFIG", data_dir.join("obs.json"));
+    let obs_config = pulpit_obs::ObsConfig::load(&obs_path).unwrap_or_else(|e| {
+        tracing::error!("obs.json exists but cannot be read: {e} - starting from defaults");
+        pulpit_obs::ObsConfig::default()
+    });
+    let (obs_push_tx, obs_push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let obs_handle = pulpit_obs::Obs::new(obs_config, Some(obs_path), obs_push_tx);
+
+    let settings = read_json_file(&data_dir.join("settings.json"));
+    let ext_dir = env_path("PULPIT_EXT_DIR", data_dir.join("extensions"));
     let (ext_manager, ext_events) =
         ExtManager::load(&ext_dir, &settings, &pulpit_host::native_replaced());
     for (package, name, error) in ext_manager.summary() {
@@ -511,27 +440,17 @@ fn setup_core(app: tauri::AppHandle) -> DesktopState {
     pulpit_host::register_inputs(&ext_manager);
 
     let hub = Arc::new(Hub::new());
-    let tools_path = data_dir.join("tools.json");
-    let (tools, tools_rx) = pulpit_tools::spawn_tools(tools_path, hub.clone());
-    // A timer's on-finish "switch board" acts on this host's own touch
-    // mode: the same DOM event a board-switch tile's exec emits.
+    let (tools, tools_rx) = pulpit_tools::spawn_tools(data_dir.join("tools.json"), hub.clone());
     let (tools_board_tx, mut tools_board_rx) = tokio::sync::mpsc::unbounded_channel::<i64>();
     tools.set_board_sink(tools_board_tx);
     let app_for_tools = app.clone();
-    tauri::async_runtime::spawn(async move {
+    spawn(async move {
         while let Some(board) = tools_board_rx.recv().await {
             let _ = app_for_tools.emit("change-board", board);
         }
     });
 
-    // The desk pet: simulated here, in the backend (not the webview), so
-    // it keeps living with the editor window closed; persisted to
-    // ~/pulpitApp/pet.json and relayed to every client, the editor's own
-    // pet tiles included.
     let (pet, pet_rx) = pulpit_tools::spawn_pet(data_dir.join("pet.json"));
-
-    // Per-member Discord voice state (volume/label/mute keys): the
-    // backend's keep-alive RPC actor pushes snapshots once connected.
     let (discord_push_tx, discord_push_rx) = tokio::sync::mpsc::unbounded_channel();
     let backend = Arc::new(
         SqlBackend::new(db)
@@ -548,216 +467,122 @@ fn setup_core(app: tauri::AppHandle) -> DesktopState {
             .with_obs(Some(obs_handle.clone())),
     );
     let broadcaster = EditorBroadcaster::new(hub.clone(), backend.clone());
-    // Warm the Discord actor at startup (no-op when unconfigured): the
-    // per-member tiles are live without waiting for the first action.
     backend.warm_discord();
 
-    // Lazy GC: drop tools.json entries whose tile no longer exists
-    // (AUTOINCREMENT ids are never reused, so a kept entry is dead
-    // weight only - the sweep just keeps the file small).
-    {
-        let tools = tools.clone();
-        let backend = backend.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
-            loop {
-                interval.tick().await;
-                let tools = tools.clone();
-                let backend = backend.clone();
-                let ids = tauri::async_runtime::spawn_blocking(move || backend.all_button_ids())
+    let (tools_c, backend_c) = (tools.clone(), backend.clone());
+    spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(600));
+        loop {
+            interval.tick().await;
+            let b = backend_c.clone();
+            tools_c.clean_deleted(
+                &blocking(move || b.all_button_ids())
                     .await
-                    .unwrap_or_default();
-                tools.clean_deleted(&ids);
-            }
-        });
-    }
+                    .unwrap_or_default(),
+            );
+        }
+    });
 
-    // Protocol v2 (docs/protocol-v2.md): same port, /v2/ws + /assets +
-    // /v2/pair. Shares the backend with the legacy layer; a broken devices
-    // list or asset store only disables v2, never the whole editor.
-    let v2 = {
-        let devices = pulpit_v2::DeviceStore::load(data_dir.join("devices.json"));
-        let assets = pulpit_v2::AssetStore::open(data_dir.join("assets"));
-        match (devices, assets) {
-            (Ok(devices), Ok(assets)) => {
-                tracing::info!("protocol v2 ready on the shared port");
-                Some(Arc::new(pulpit_v2::V2State {
-                    hub: Arc::new(pulpit_v2::V2Hub::new()),
-                    backend: backend.clone() as Arc<dyn Backend>,
-                    devices: Arc::new(devices),
-                    pairing: Arc::new(pulpit_v2::Pairing::new()),
-                    assets: Arc::new(assets),
-                    engine: Arc::new(pulpit_v2::StateEngine::new(pulpit_proto::SERIES_CAP)),
-                    generation: pulpit_v2::Generation::starting_at(1),
-                    boards_cache: Default::default(),
-                    pair_requests: Default::default(),
-                    config: Default::default(),
-                }))
-            }
-            (Err(e), _) | (_, Err(e)) => {
-                tracing::error!("protocol v2 disabled: {e}");
-                None
-            }
+    let v2 = match (
+        pulpit_v2::DeviceStore::load(data_dir.join("devices.json")),
+        pulpit_v2::AssetStore::open(data_dir.join("assets")),
+    ) {
+        (Ok(devices), Ok(assets)) => {
+            tracing::info!("protocol v2 ready on the shared port");
+            Some(Arc::new(pulpit_v2::V2State {
+                hub: Arc::new(pulpit_v2::V2Hub::new()),
+                backend: backend.clone() as Arc<dyn Backend>,
+                devices: Arc::new(devices),
+                pairing: Arc::new(pulpit_v2::Pairing::new()),
+                assets: Arc::new(assets),
+                engine: Arc::new(pulpit_v2::StateEngine::new(pulpit_proto::SERIES_CAP)),
+                generation: pulpit_v2::Generation::starting_at(1),
+                boards_cache: Default::default(),
+                pair_requests: Default::default(),
+                config: Default::default(),
+            }))
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::error!("protocol v2 disabled: {e}");
+            None
         }
     };
-    // One cover-art LRU for both art-importing producers (Spotify +
-    // system media): each used to keep a private eviction deque that
-    // could not see the other lane's live covers and could delete a
-    // byte-identical cover out from under it. The SAME Arc goes to both
-    // pumps below - that per-host sharing is the fix (pulpit_host::art).
     let art_lru = Arc::new(pulpit_host::art::SharedArtLru::new());
-    // Fresh pairings need the operator's approval (audit B2 step 6): the
-    // gate asks in a native dialog. The session bounds the wait by the
-    // pairing-code TTL, so an unanswered dialog (nobody at the desk)
-    // denies the pairing once the code would have expired anyway; a late
-    // answer is dropped - the one-time code is burned, a retry needs a
-    // fresh one.
     if let Some(v2) = &v2 {
-        let app = app.clone();
+        let (a1, a2) = (app.clone(), app.clone());
         v2.pairing
-            .set_trust_gate(move |name| ask_operator(&app, "trust", name, None));
-    }
-    // M8 Bluetooth-style pair-requests (plan 014): a tablet that found us
-    // over mDNS asks to pair; the editor popup shows the verification code
-    // the tablet is displaying too - pairing completes only when the
-    // numbers match and the operator confirms.
-    if let Some(v2) = &v2 {
-        let app = app.clone();
+            .set_trust_gate(move |name| ask_operator(&a1, "trust", name, None));
         v2.pairing.set_pair_request_gate(move |name, code| {
-            ask_operator(&app, "pair-request", name, Some(code.to_string()))
+            ask_operator(&a2, "pair-request", name, Some(code.to_string()))
         });
-    }
-    // M8 discovery: announce the server on mDNS so tablets can find it
-    // without typing an address. Failure is non-fatal (manual pairing
-    // keeps working); the handle stays alive for the process lifetime.
-    // `PULPIT_NO_DISCOVERY=1` skips it: a side-by-side instance would
-    // announce the same "Pulpit on <host>" name on another port.
-    if std::env::var_os("PULPIT_NO_DISCOVERY").is_none() {
-        match pulpit_v2::discovery::advertise(port, env!("CARGO_PKG_VERSION")) {
-            Ok(discovery) => std::mem::forget(discovery),
-            Err(e) => tracing::warn!("mDNS advertisement failed: {e}"),
-        }
-    }
-    // v2 background task: coalesced state patches.
-    if let Some(v2) = &v2 {
-        tauri::async_runtime::spawn(pulpit_v2::run_flusher(
+        spawn(pulpit_v2::run_flusher(
             v2.engine.clone(),
             v2.hub.clone(),
             v2.config.patch_interval,
         ));
     }
-    // Extension timers stretch to IDLE_TICK_FLOOR while no client is
-    // watching (see ExtManager::set_activity); the shared activity loop
-    // keeps the count current.
-    tauri::async_runtime::spawn(pulpit_host::activity_loop(
+    if std::env::var_os("PULPIT_NO_DISCOVERY").is_none() {
+        match pulpit_v2::discovery::advertise(port, env!("CARGO_PKG_VERSION")) {
+            Ok(d) => std::mem::forget(d),
+            Err(e) => tracing::warn!("mDNS advertisement failed: {e}"),
+        }
+    }
+
+    spawn(pulpit_host::activity_loop(
         ext_manager.clone(),
         hub.clone(),
         v2.as_ref().map(|v2| v2.hub.clone()),
     ));
 
-    // Producer pumps (extension fleet, native system-info, AI dev-work,
-    // speaker watcher) live in the shared host module too - one
-    // implementation, same lanes and change-gating as the headless
-    // server (CORE-06), with the WebView as this host's extra sink.
     let feed = Arc::new(DesktopFeed {
         app: app.clone(),
         engine: v2.as_ref().map(|v2| v2.engine.clone()),
         hub: hub.clone(),
     });
-    tauri::async_runtime::spawn(pulpit_host::forward_ext_events(feed.clone(), ext_events));
-    tauri::async_runtime::spawn(pulpit_host::forward_producer(
-        feed.clone(),
-        pulpit_sysinfo::spawn_push(),
-    ));
-    tauri::async_runtime::spawn(pulpit_host::forward_producer(
-        feed.clone(),
-        pulpit_aidev::spawn_push(pulpit_host::aidev_paths(aidev_config.clone())),
-    ));
-    tauri::async_runtime::spawn(pulpit_host::speaker_watch(
+    spawn(pulpit_host::forward_ext_events(feed.clone(), ext_events));
+    spawn(pulpit_host::speaker_watch(
         feed.clone(),
         backend.clone() as Arc<dyn Backend>,
     ));
-    tauri::async_runtime::spawn(pulpit_host::forward_producer(feed.clone(), tools_rx));
-    tauri::async_runtime::spawn(pulpit_host::forward_producer(feed.clone(), pet_rx));
-    tauri::async_runtime::spawn(pulpit_host::forward_producer(feed.clone(), discord_push_rx));
-    tauri::async_runtime::spawn(pulpit_host::forward_producer(
-        feed.clone(),
+    for rx in [
+        pulpit_sysinfo::spawn_push(),
+        pulpit_aidev::spawn_push(pulpit_host::aidev_paths(aidev_config.clone())),
+        tools_rx,
+        pet_rx,
+        discord_push_rx,
         pulpit_season::spawn_push(season_rx),
-    ));
-
-    // Spotify (when its config is readable): the poller's consumers
-    // signal counts connected legacy + v2 clients plus this host's extra
-    // consumer - the visible editor window (a tray-hidden window renders
-    // nothing). Snapshots ride the shared spotify pump, which strips the
-    // internal art key and imports album art into the v2 asset store.
-    {
-        match &spotify {
-            Some(spotify) => {
-                let app_for_consumers = app.clone();
-                let extra: Arc<dyn Fn() -> usize + Send + Sync> = Arc::new(move || {
-                    app_for_consumers
-                        .get_webview_window("main")
-                        .map(|w| w.is_visible().unwrap_or(false))
-                        .unwrap_or(false) as usize
-                });
-                let consumers = pulpit_host::consumer_reader(
-                    hub.clone(),
-                    v2.as_ref().map(|v2| v2.hub.clone()),
-                    Some(extra),
-                );
-                tauri::async_runtime::spawn(pulpit_host::spotify::forward_spotify(
-                    feed.clone(),
-                    pulpit_spotify::spawn_push(spotify.clone(), consumers),
-                    v2.as_ref().map(|v2| v2.assets.clone()),
-                    art_lru.clone(),
-                ));
-            }
-            None => {
-                // Spotify disabled: say so once (`spotify-auth: "off"`),
-                // no poller exists.
-                tauri::async_runtime::spawn(pulpit_host::spotify::forward_spotify_disabled(
-                    feed.clone(),
-                ));
-            }
-        }
+        obs_push_rx,
+    ] {
+        spawn(pulpit_host::forward_producer(feed.clone(), rx));
     }
 
-    // System media (SMTC): always on where the OS supports it - no config
-    // file gates it. The same consumers signal as Spotify (a tray-hidden
-    // window renders nothing, so the poller idles); thumbnails ride the
-    // shared media pump into the v2 asset store.
-    {
-        let app_for_consumers = app.clone();
-        let extra: Arc<dyn Fn() -> usize + Send + Sync> = Arc::new(move || {
-            app_for_consumers
-                .get_webview_window("main")
-                .map(|w| w.is_visible().unwrap_or(false))
-                .unwrap_or(false) as usize
-        });
-        let consumers = pulpit_host::consumer_reader(
-            hub.clone(),
-            v2.as_ref().map(|v2| v2.hub.clone()),
-            Some(extra),
-        );
-        tauri::async_runtime::spawn(pulpit_host::media::forward_media(
+    let make_consumers = || {
+        let app_c = app.clone();
+        let extra: Arc<dyn Fn() -> usize + Send + Sync> =
+            Arc::new(move || main_window_visible(&app_c) as usize);
+        pulpit_host::consumer_reader(hub.clone(), v2.as_ref().map(|v| v.hub.clone()), Some(extra))
+    };
+    let assets = v2.as_ref().map(|v2| v2.assets.clone());
+    match &spotify {
+        Some(sp) => spawn(pulpit_host::spotify::forward_spotify(
             feed.clone(),
-            pulpit_os::media::spawn_push(consumers),
-            v2.as_ref().map(|v2| v2.assets.clone()),
+            pulpit_spotify::spawn_push(sp.clone(), make_consumers()),
+            assets.clone(),
             art_lru.clone(),
-        ));
-    }
-
-    // OBS producer: the connection worker's live-state snapshots ride
-    // the shared producer pump (same lanes and change-gating as every
-    // other producer, CORE-06).
-    tauri::async_runtime::spawn(pulpit_host::forward_producer(feed.clone(), obs_push_rx));
+        )),
+        None => spawn(pulpit_host::spotify::forward_spotify_disabled(feed.clone())),
+    };
+    spawn(pulpit_host::media::forward_media(
+        feed,
+        pulpit_os::media::spawn_push(make_consumers()),
+        assets,
+        art_lru,
+    ));
 
     let state = Arc::new(AppState {
         hub: hub.clone(),
         backend: backend.clone() as Arc<dyn Backend>,
     });
-    // one router for both protocols; ConnectInfo is needed by the loopback
-    // guard on POST /v2/pair
     let app_router = match &v2 {
         Some(v2) => pulpit_legacy::router(state.clone()).merge(pulpit_v2::router(v2.clone())),
         None => pulpit_legacy::router(state.clone()),
@@ -765,33 +590,28 @@ fn setup_core(app: tauri::AppHandle) -> DesktopState {
     let v2_reaper = v2
         .as_ref()
         .map(|v2| (v2.hub.clone(), v2.config.ping_interval));
-    tauri::async_runtime::spawn(async move {
+    spawn(async move {
         let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
-        // A busy port must not cost the whole session: a leftover instance
-        // releasing 8500 (or the old app finishing its shutdown) self-heals.
         let listener = loop {
             match tokio::net::TcpListener::bind(addr).await {
                 Ok(l) => break l,
                 Err(e) => {
                     tracing::error!("cannot bind {addr}: {e} - retrying in 5 s");
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
         };
         tracing::info!("legacy server listening on {addr} (legacy /socket.io/ + v2 /v2/ws)");
-        // Engine.IO: reap sessions silent longer than pingInterval+pingTimeout
         let hub_reaper = state.hub.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
             loop {
                 interval.tick().await;
                 hub_reaper.reap(75).await;
             }
         });
         if let Some((v2_hub, ping_interval)) = v2_reaper {
-            // v2: three missed pongs mean the peer is gone without a TCP
-            // close (see pulpit_v2::run_reaper)
-            tauri::async_runtime::spawn(pulpit_v2::run_reaper(v2_hub, ping_interval));
+            spawn(pulpit_v2::run_reaper(v2_hub, ping_interval));
         }
         if let Err(e) = axum::serve(
             listener,
@@ -803,24 +623,19 @@ fn setup_core(app: tauri::AppHandle) -> DesktopState {
         }
     });
 
-    let mut hotkey = std::fs::read_to_string(&settings_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("hotkey").and_then(|h| h.as_str()).map(str::to_string))
-        .unwrap_or_else(|| DEFAULT_HOTKEY.to_string());
+    let mut hotkey = stored_editor
+        .get("hotkey")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_HOTKEY)
+        .to_string();
     if let Err(e) = register_touch_mode_hotkey(&app, &hotkey) {
-        // fallback like the original: a stored combo another app now owns
-        // must not leave the user without any hotkey
         tracing::warn!("stored hotkey unusable ({e}) - falling back to {DEFAULT_HOTKEY}");
-        if register_touch_mode_hotkey(&app, DEFAULT_HOTKEY).is_ok() {
-            hotkey = DEFAULT_HOTKEY.to_string();
+        hotkey = if register_touch_mode_hotkey(&app, DEFAULT_HOTKEY).is_ok() {
+            DEFAULT_HOTKEY.to_string()
         } else {
-            // nothing is registered: record that as an empty combo so a
-            // later save of the same string re-registers instead of
-            // no-op-ing (hotkey_plan treats an unparseable old as Register)
             tracing::error!("default hotkey also unusable - no hotkey registered");
-            hotkey = String::new();
-        }
+            String::new()
+        };
     }
 
     DesktopState {
@@ -829,56 +644,38 @@ fn setup_core(app: tauri::AppHandle) -> DesktopState {
         hub: Some(hub),
         ext: Some(ext_manager),
         port,
-        v2: v2.clone(),
-        hotkey: std::sync::Mutex::new(hotkey),
+        v2,
+        hotkey: Mutex::new(hotkey),
         start_minimized,
         settings_path: Some(settings_path),
         aidev_config: Some(aidev_config),
         spotify,
         spotify_path: Some(spotify_path),
         obs: Some(obs_handle),
-
-        spotify_playlists: std::sync::Mutex::new(None),
+        spotify_playlists: Mutex::new(None),
         tools: Some(tools),
         pet: Some(pet),
         season,
     }
 }
 
-// ---- tray + hotkey ---------------------------------------------------------
+// ---- tray, window & hotkey -------------------------------------------------
 
-/// Unix millis of the moment the main window was hidden; 0 means visible
-/// or not created. The teardown sweep below reads it.
-static HIDDEN_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How long the goodbye waits for the session pumps to put the frame and
-/// the WS close on the wire before the process exits.
-const SHUTDOWN_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// How long the window may stay tray-hidden before its WebView is torn
-/// down. The WebView2 process tree costs ~60-150 MB resident around the
-/// clock; the embedded server, tray and tablets are unaffected. Showing
-/// the window again rebuilds the UI from scratch (the Vue app refetches
-/// everything on mount). `PULPIT_WEBVIEW_TEARDOWN_SECS` overrides the
-/// threshold (profiling / tests).
-fn webview_teardown_after() -> std::time::Duration {
+fn webview_teardown_after() -> Duration {
     std::env::var("PULPIT_WEBVIEW_TEARDOWN_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .map(std::time::Duration::from_secs)
-        .unwrap_or(std::time::Duration::from_secs(10 * 60))
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(10 * 60))
 }
 
-/// Sweep: destroy the WebView once the window has been hidden longer
-/// than `WEBVIEW_TEARDOWN_AFTER`. Runs on the 30 s loop; the window is
-/// recreated by whatever shows it next (tray, second launch).
 fn spawn_webview_teardown(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+    spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            let hidden_at = HIDDEN_SINCE.load(std::sync::atomic::Ordering::Relaxed);
+            let hidden_at = HIDDEN_SINCE.load(Ordering::Relaxed);
             if hidden_at == 0 {
                 continue;
             }
@@ -886,41 +683,33 @@ fn spawn_webview_teardown(app: AppHandle) {
             if hidden_for < webview_teardown_after().as_millis() as u64 {
                 continue;
             }
-            if let Some(window) = app.get_webview_window("main") {
-                match window.is_visible() {
+            match app.get_webview_window("main") {
+                Some(w) => match w.is_visible() {
                     Ok(false) => {
                         tracing::info!(
                             hidden_for_secs = hidden_for / 1000,
                             "window hidden too long - tearing the WebView down"
                         );
-                        HIDDEN_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
-                        let _ = window.destroy();
+                        HIDDEN_SINCE.store(0, Ordering::Relaxed);
+                        let _ = w.destroy();
                     }
-                    Ok(true) => {
-                        // raced a manual show; the flag is stale
-                        HIDDEN_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    Ok(true) => HIDDEN_SINCE.store(0, Ordering::Relaxed),
                     Err(_) => {}
-                }
-            } else {
-                HIDDEN_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
+                },
+                None => HIDDEN_SINCE.store(0, Ordering::Relaxed),
             }
         }
     });
 }
 
-/// Show (or rebuild) the main window and clear the hidden flag.
 fn show_main_window(app: &AppHandle) {
-    HIDDEN_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
+    HIDDEN_SINCE.store(0, Ordering::Relaxed);
     match app.get_webview_window("main") {
-        Some(window) => {
-            // show() alone leaves a minimized window minimized
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
+        Some(w) => {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
         }
-        // torn down by the idle sweep: rebuild; the fresh Vue app
-        // refetches boards, settings and live state on mount
         None => {
             tracing::info!("rebuilding the main window WebView");
             if let Err(e) = create_main_window(app) {
@@ -930,18 +719,14 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-/// Tells connected v2 tablets this exit is deliberate (docs/protocol-v2.md
-/// §9): one `server.shutdown` frame per session, then a WS close. Without
-/// it a quit looks like a network drop and tablets retry into the void.
-/// Best effort by design - the process exits either way.
 fn goodbye_v2(app: &AppHandle) {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
         return;
     }
     let Some(hub) = app
         .try_state::<DesktopState>()
-        .and_then(|state| state.v2.as_ref().map(|v2| v2.hub.clone()))
+        .and_then(|s| s.v2.as_ref().map(|v| v.hub.clone()))
     else {
         return;
     };
@@ -950,28 +735,15 @@ fn goodbye_v2(app: &AppHandle) {
         "exiting - saying goodbye to v2 tablets"
     );
     hub.shutdown();
-    // The session pumps write the frame + close asynchronously; give them
-    // a beat before `exit` tears the process down.
     std::thread::sleep(SHUTDOWN_FLUSH_GRACE);
 }
 
-/// The main window is built here instead of `tauri.conf.json` because the
-/// WebView2 argument list is only reachable through the builder API, and a
-/// custom list replaces the default one - so the stock feature disables are
-/// repeated alongside the memory-oriented flags (no background networking,
-/// no component updates, capped HTTP disk cache). The window is built on
-/// demand - at launch unless `start_minimized` is on, otherwise by whatever
-/// first shows it (tray, second launch, touch toggle) - and every caller
-/// is about to show it.
 fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
         .title("Pulpit")
         .inner_size(1280.0, 800.0)
         .min_inner_size(900.0, 600.0)
         .theme(Some(tauri::Theme::Dark))
-        // Tauri's native file-drop handler swallows WebView2's HTML5 drag
-        // events (dragover/drop never reach the page), which killed the
-        // sidebar board reordering. Nothing here takes OS file drops.
         .disable_drag_drop_handler()
         .additional_browser_args(
             "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
@@ -998,11 +770,6 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     )?;
     let quit = MenuItem::with_id(app, "quit", "Quit Pulpit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_hide, &touch, &launch, &quit])?;
-
-    // The check handle must outlive the builder: muda check items do
-    // not self-toggle, so the handler flips it after a successful
-    // enable/disable (DESK-08) - without this the checkmark kept its
-    // build-time state until the next app restart.
     let launch_item = launch.clone();
     tauri::tray::TrayIconBuilder::with_id("main-tray")
         .icon(app.default_window_icon().expect("app icon").clone())
@@ -1012,15 +779,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "show-hide" => toggle_main_window(app),
             "touch-mode" => toggle_touch_mode(app),
             "autostart" => {
-                use tauri_plugin_autostart::ManagerExt;
-                let launch = app.autolaunch();
-                let enabled = launch.is_enabled().unwrap_or(false);
-                let result = if enabled {
-                    launch.disable()
-                } else {
-                    launch.enable()
-                };
-                match result {
+                let al = app.autolaunch();
+                let enabled = al.is_enabled().unwrap_or(false);
+                match if enabled { al.disable() } else { al.enable() } {
                     Ok(()) => {
                         let _ = launch_item.set_checked(!enabled);
                     }
@@ -1034,8 +795,6 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            // Click fires for the press AND the release; reacting to both
-            // toggled the window twice per click
             if let tauri::tray::TrayIconEvent::Click {
                 button: tauri::tray::MouseButton::Left,
                 button_state: tauri::tray::MouseButtonState::Up,
@@ -1049,38 +808,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn toggle_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        // a minimized window still reports visible; clicking it must restore
-        let shown = is_window_shown(&window);
-        if shown && window.is_focused().unwrap_or(false) {
-            HIDDEN_SINCE.store(
-                pulpit_v2::unix_millis(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            let _ = window.hide();
-        } else {
-            show_main_window(app);
-        }
-    } else {
-        show_main_window(app);
-    }
-}
-
-/// A touch-mode toggle that arrived while the WebView was torn down
-/// (DESK-07): the fresh app takes it once its listeners and boards are
-/// up, via the [`take_pending_touch_toggle`] command.
-static PENDING_TOUCH_TOGGLE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the main window is currently visible and not minimized.
-/// Returns false if the window does not exist (e.g. torn down while hidden in tray),
-/// is hidden (minimized to system tray), or is minimized to taskbar.
-fn is_main_window_not_minimized(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .as_ref()
-        .map(is_window_shown)
-        .unwrap_or(false)
+fn is_window_shown_state(visible: bool, minimized: bool) -> bool {
+    visible && !minimized
 }
 
 fn is_window_shown(window: &WebviewWindow) -> bool {
@@ -1090,22 +819,21 @@ fn is_window_shown(window: &WebviewWindow) -> bool {
     )
 }
 
-fn is_window_shown_state(visible: bool, minimized: bool) -> bool {
-    visible && !minimized
+fn toggle_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        if is_window_shown(&w) && w.is_focused().unwrap_or(false) {
+            mark_hidden_now();
+            let _ = w.hide();
+            return;
+        }
+    }
+    show_main_window(app);
 }
 
-/// Toggle touch mode from the tray item or the global hotkey (DESK-07).
-/// The idle sweep may have torn the WebView down - emitting
-/// `toggle-touch-mode` then reaches nobody and, worse, no window
-/// appears. With a live window the emit is delivered (and the window
-/// surfaced so the flip is visible); without one the window is rebuilt
-/// and the intended toggle parked in [`PENDING_TOUCH_TOGGLE`] for the
-/// fresh app to consume on mount - an emit racing the page load would
-/// be lost.
 fn toggle_touch_mode(app: &AppHandle) {
     match app.get_webview_window("main") {
-        Some(window) => {
-            let _ = window.show();
+        Some(w) => {
+            let _ = w.show();
             let _ = app.emit("toggle-touch-mode", ());
         }
         None => {
@@ -1114,84 +842,64 @@ fn toggle_touch_mode(app: &AppHandle) {
                 tracing::error!("could not rebuild the main window: {e}");
                 return;
             }
-            PENDING_TOUCH_TOGGLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            PENDING_TOUCH_TOGGLE.store(true, Ordering::Relaxed);
         }
     }
 }
 
-/// Register the touch-mode hotkey. The combo is user-configurable
-/// (`pulpitApp/editor.json`, default Ctrl+Alt+D - the original's
-/// `toggleTouchMode` concept); an unusable stored combo falls back to the
-/// default with a warning.
-///
-/// The hotkey only triggers when the main window is not minimized
-/// (neither minimized to the taskbar nor minimized/hidden to the system tray).
 fn register_touch_mode_hotkey(app: &AppHandle, combo: &str) -> Result<(), String> {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-    let shortcut = match combo.parse::<tauri_plugin_global_shortcut::Shortcut>() {
-        Ok(s) => s,
-        Err(_) => {
-            let msg = format!("invalid hotkey \"{combo}\" - use e.g. Ctrl+Alt+D");
-            tracing::warn!("{msg}");
-            return Err(msg);
-        }
-    };
-    let result = app
-        .global_shortcut()
-        .on_shortcut(shortcut, |app, _s, event| {
-            if event.state() == ShortcutState::Pressed && is_main_window_not_minimized(app) {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+    let shortcut = combo.parse::<Shortcut>().map_err(|_| {
+        let msg = format!("invalid hotkey \"{combo}\" - use e.g. Ctrl+Alt+D");
+        tracing::warn!("{msg}");
+        msg
+    })?;
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _, event| {
+            if event.state() == ShortcutState::Pressed
+                && app
+                    .get_webview_window("main")
+                    .as_ref()
+                    .is_some_and(is_window_shown)
+            {
                 toggle_touch_mode(app);
             }
-        });
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => {
+        })
+        .map_err(|e| {
             let msg = format!("could not register hotkey \"{combo}\": {e}");
             tracing::warn!("{msg}");
-            Err(msg)
-        }
-    }
+            msg
+        })
 }
 
-/// The default touch-mode hotkey, used when a stored combo is unusable.
-const DEFAULT_HOTKEY: &str = "Ctrl+Alt+D";
-
-/// What a hotkey change (012 A4) has to do with (old, new): re-registering
-/// the combo that is already active would fail with "already registered",
-/// so an identical pair is a no-op; anything else registers the new combo
-/// first so a failure leaves the old one working. A stored combo that no
-/// longer parses must not block a change - there is nothing to lose.
 enum HotkeyPlan {
     Noop,
     Register,
 }
 
 fn hotkey_plan(old: &str, new: &str) -> Result<HotkeyPlan, String> {
-    let new_shortcut: tauri_plugin_global_shortcut::Shortcut = new
+    let new_sc: tauri_plugin_global_shortcut::Shortcut = new
         .parse()
         .map_err(|_| format!("invalid shortcut \"{new}\" - use e.g. Ctrl+Alt+D"))?;
-    match old.parse::<tauri_plugin_global_shortcut::Shortcut>() {
-        Ok(old_shortcut) if old_shortcut == new_shortcut => Ok(HotkeyPlan::Noop),
-        _ => Ok(HotkeyPlan::Register),
-    }
+    Ok(
+        match old.parse::<tauri_plugin_global_shortcut::Shortcut>() {
+            Ok(old_sc) if old_sc == new_sc => HotkeyPlan::Noop,
+            _ => HotkeyPlan::Register,
+        },
+    )
 }
 
-// ---- tauri commands --------------------------------------------------------
+// ---- status, inputs, images, pairing, operator asks ------------------------
 
 #[tauri::command]
-async fn server_status(
-    app: AppHandle,
-    state: State<'_, DesktopState>,
-) -> Result<serde_json::Value, String> {
+async fn server_status(app: AppHandle, state: State<'_, DesktopState>) -> Result<Value, String> {
     let clients = match &state.hub {
         Some(h) => h.len().await,
         None => 0,
     };
-    Ok(serde_json::json!({
-        "dbOk": state.backend.is_some(),
-        "port": state.port,
-        "clients": clients,
-        "version": app.package_info().version.to_string(),
+    Ok(json!({
+        "dbOk": state.backend.is_some(), "port": state.port,
+        "clients": clients, "version": app.package_info().version.to_string(),
     }))
 }
 
@@ -1201,110 +909,53 @@ fn get_autostart(app: AppHandle) -> bool {
     app.autolaunch().is_enabled().unwrap_or(false)
 }
 
-/// Action/style metadata for everything the editor did not statically ship:
-/// extension inputs and device declarations (Voicemeeter, Discord). The
-/// editor merges this into its action dropdown and uses it to style tiles
-/// that carry no icon/color of their own.
 #[tauri::command]
-fn list_known_inputs(state: State<'_, DesktopState>) -> Vec<serde_json::Value> {
+fn set_autostart(app: AppHandle, enable: bool) -> Result<(), String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let al = app.autolaunch();
+    (if enable { al.enable() } else { al.disable() }).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_known_inputs(state: State<'_, DesktopState>) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(ext) = &state.ext {
-        for input in ext.inputs() {
-            out.push(serde_json::json!({
-                "value": input.value,
-                "label": input.label,
-                "icon": input.icon,
-                "color": input.color,
-                "mode": input.mode,
-                "command": input.command,
-                "source": "extension",
-                "extension": input.extension,
-                "fields": input.fields.iter().map(|f| serde_json::json!({
-                    "kind": f.kind,
-                    "label": f.label,
-                    "key": f.key,
-                    "items": f.items.iter().map(|(v, l)| serde_json::json!({
-                        "value": v,
-                        "label": l,
-                    })).collect::<Vec<_>>(),
+        for i in ext.inputs() {
+            out.push(json!({
+                "value": i.value, "label": i.label, "icon": i.icon, "color": i.color,
+                "mode": i.mode, "command": i.command, "source": "extension", "extension": i.extension,
+                "fields": i.fields.iter().map(|f| json!({
+                    "kind": f.kind, "label": f.label, "key": f.key,
+                    "items": f.items.iter().map(|(v, l)| json!({ "value": v, "label": l })).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             }));
         }
     }
-    for (value, icon, _font_icon, color) in pulpit_vm::input_declarations() {
-        out.push(serde_json::json!({
-            "value": value,
-            "icon": icon,
-            "color": color,
-            "mode": serde_json::Value::Null,
-            "command": serde_json::Value::Null,
-            "source": "device",
-        }));
+    let mut push_dev = |value: &str, icon: Option<&str>, color: &str, mode: Option<&str>| {
+        out.push(json!({ "value": value, "icon": icon, "color": color, "mode": mode, "command": Value::Null, "source": "device" }));
+    };
+    for (v, i, _, c) in pulpit_vm::input_declarations() {
+        push_dev(v, i, c, None);
     }
-    for (value, icon, color, mode) in pulpit_discord::input_declarations() {
-        out.push(serde_json::json!({
-            "value": value,
-            "icon": icon,
-            "color": color,
-            "mode": mode,
-            "command": serde_json::Value::Null,
-            "source": "device",
-        }));
-    }
-    for (value, icon, color, mode) in pulpit_spotify::input_declarations() {
-        out.push(serde_json::json!({
-            "value": value,
-            "icon": icon,
-            "color": color,
-            "mode": mode,
-            "command": serde_json::Value::Null,
-            "source": "device",
-        }));
-    }
-    for (value, icon, color, mode) in pulpit_os::media::input_declarations() {
-        out.push(serde_json::json!({
-            "value": value,
-            "icon": icon,
-            "color": color,
-            "mode": mode,
-            "command": serde_json::Value::Null,
-            "source": "device",
-        }));
+    for decls in [
+        pulpit_discord::input_declarations(),
+        pulpit_spotify::input_declarations(),
+        pulpit_os::media::input_declarations(),
+    ] {
+        for (v, i, c, m) in decls {
+            push_dev(v, Some(i), c, m);
+        }
     }
     out
 }
 
 #[tauri::command]
-fn set_autostart(app: AppHandle, enable: bool) -> Result<(), String> {
-    use tauri_plugin_autostart::ManagerExt;
-    let launch = app.autolaunch();
-    if enable {
-        launch.enable().map_err(|e| e.to_string())
-    } else {
-        launch.disable().map_err(|e| e.to_string())
-    }
-}
-
-/// Hard cap on images read into the WebView as data URLs (012 B3): the
-/// path comes from the frontend, so a giant file must not be base64'd
-/// into memory. 10 MiB is far above any sensible tile icon.
-const IMAGE_READ_CAP_BYTES: u64 = 10 * 1024 * 1024;
-
-/// Read an image file and return it as a data URL for tile backgrounds and
-/// icons. Done in Rust so no filesystem plugin/scope is needed.
-#[tauri::command]
 async fn read_image_data(path: String) -> Result<String, String> {
-    // up to a 10 MiB read plus a base64 pass: run it on the blocking
-    // pool, not the main thread (sync commands) or an async worker
-    tauri::async_runtime::spawn_blocking(move || read_image_data_blocking(&path))
-        .await
-        .map_err(|e| e.to_string())?
+    blocking_try(move || read_image_data_blocking(&path)).await
 }
 
-/// The blocking half of [`read_image_data`], split out so the size-cap
-/// behavior stays testable without a runtime.
 fn read_image_data_blocking(path: &str) -> Result<String, String> {
-    use base64::Engine;
+    use std::io::Read as _;
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let mime = match ext.as_str() {
         "png" => "image/png",
@@ -1314,12 +965,10 @@ fn read_image_data_blocking(path: &str) -> Result<String, String> {
         "svg" => "image/svg+xml",
         _ => return Err(format!("unsupported image type \".{ext}\"")),
     };
-    // take() bounds the read itself: a file that grows between the length
-    // check and the read still cannot pull more than cap+1 bytes in
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    use std::io::Read as _;
     let mut bytes = Vec::new();
-    file.take(IMAGE_READ_CAP_BYTES + 1)
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(IMAGE_READ_CAP_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > IMAGE_READ_CAP_BYTES {
@@ -1327,69 +976,45 @@ fn read_image_data_blocking(path: &str) -> Result<String, String> {
             "image \".{ext}\" is larger than 10 MiB - pick a smaller file"
         ));
     }
-    Ok(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
+    Ok(encode_data_url(mime, &bytes))
 }
 
-/// One reachable LAN endpoint shown in the "Connect a tablet" popover.
 #[derive(Serialize)]
 struct LanAddress {
-    /// Interface name ("Ethernet", "Wi-Fi"), like the original's list.
     name: String,
     ipv4: String,
-    /// Data URL with the QR the stock client scans - it encodes the bare
-    /// IPv4 (the client appends port 8500 itself), matching the original.
     qr: String,
 }
 
-/// The QR payload for one address, as an `image/svg+xml` data URL. Pure so
-/// the QR contract is testable without any interface present.
 fn qr_data_url(text: &str) -> Option<String> {
-    use base64::Engine;
-    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
-    let svg = code
-        .render::<qrcode::render::svg::Color>()
-        .dark_color(qrcode::render::svg::Color("#242424"))
-        .light_color(qrcode::render::svg::Color("#ffffff"))
+    use qrcode::render::svg::Color;
+    let svg = qrcode::QrCode::new(text.as_bytes())
+        .ok()?
+        .render::<Color>()
+        .dark_color(Color("#242424"))
+        .light_color(Color("#ffffff"))
         .build();
-    Some(format!(
-        "data:image/svg+xml;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())
-    ))
+    Some(encode_data_url("image/svg+xml", svg.as_bytes()))
 }
 
-/// Reachable LAN endpoints as (interface name, IPv4) pairs: IPv4, up,
-/// non-loopback, deduplicated by address. Empty when the machine is offline.
 fn lan_ipv4s() -> Vec<(String, String)> {
-    let interfaces = match if_addrs::get_if_addrs() {
-        Ok(list) => list,
-        Err(e) => {
-            tracing::warn!("cannot enumerate network interfaces: {e}");
-            return Vec::new();
-        }
+    let Ok(ifaces) = if_addrs::get_if_addrs()
+        .map_err(|e| tracing::warn!("cannot enumerate network interfaces: {e}"))
+    else {
+        return Vec::new();
     };
     let mut out: Vec<(String, String)> = Vec::new();
-    for iface in &interfaces {
-        if iface.is_loopback() || !iface.is_oper_up() {
-            continue;
+    for iface in &ifaces {
+        if let if_addrs::IfAddr::V4(ref v4) = iface.addr {
+            let ipv4 = v4.ip.to_string();
+            if !iface.is_loopback() && iface.is_oper_up() && !out.iter().any(|(_, s)| s == &ipv4) {
+                out.push((iface.name.clone(), ipv4));
+            }
         }
-        let ip = match iface.addr {
-            if_addrs::IfAddr::V4(ref v4) => v4.ip,
-            if_addrs::IfAddr::V6(_) => continue,
-        };
-        let ipv4 = ip.to_string();
-        if out.iter().any(|(_, seen)| seen == &ipv4) {
-            continue;
-        }
-        out.push((iface.name.clone(), ipv4));
     }
     out
 }
 
-/// LAN endpoints a tablet can reach, each with the QR the stock client
-/// scans (it encodes the bare IP; the client appends port 8500 itself).
 #[tauri::command]
 fn list_lan_addresses() -> Vec<LanAddress> {
     lan_ipv4s()
@@ -1397,15 +1022,13 @@ fn list_lan_addresses() -> Vec<LanAddress> {
         .filter_map(|(name, ipv4)| {
             Some(LanAddress {
                 name,
-                ipv4: ipv4.clone(),
                 qr: qr_data_url(&ipv4)?,
+                ipv4,
             })
         })
         .collect()
 }
 
-/// A minted one-time pairing code plus the per-address QR for the v2
-/// client (`pulpit://<ip>:<port>?pair=<code>`, docs/protocol-v2.md).
 #[derive(Serialize)]
 struct PairingOffer {
     code: String,
@@ -1413,24 +1036,21 @@ struct PairingOffer {
     addresses: Vec<LanAddress>,
 }
 
+fn pairing_shape(ip: &str, port: u16, code: &str) -> String {
+    format!("pulpit://{ip}:{port}?pair={code}")
+}
+
 #[tauri::command]
 fn create_pairing_code(state: State<'_, DesktopState>) -> Result<PairingOffer, String> {
-    let v2 = v2_or_err(&state)?;
-    let code = v2.pairing.new_code();
+    let code = state.v2()?.pairing.new_code();
     let addresses = lan_ipv4s()
         .into_iter()
-        .map(|(name, ipv4)| {
-            let url = pairing_shape(&ipv4, state.port, &code);
-            LanAddress {
-                name,
-                ipv4,
-                qr: qr_data_url(&url).unwrap_or_default(),
-            }
+        .map(|(name, ipv4)| LanAddress {
+            qr: qr_data_url(&pairing_shape(&ipv4, state.port, &code)).unwrap_or_default(),
+            name,
+            ipv4,
         })
         .collect();
-    // Code-free mint log line, the exact text the v2 routes use (audit
-    // B2 step 1 / CORE-03: logs outlive the 5-minute TTL, and pairing
-    // auto-accepts, so a logged code is a standing invite).
     tracing::info!("{}", pulpit_v2::pair_minted_message());
     Ok(PairingOffer {
         code,
@@ -1439,77 +1059,42 @@ fn create_pairing_code(state: State<'_, DesktopState>) -> Result<PairingOffer, S
     })
 }
 
-/// The operator gates (B2 trust prompt + M8 pair-request) ask through
-/// the editor's own pairing popup - a styled in-app modal - instead of a
-/// native dialog. `ask_operator` emits `operator-ask` to the webview and
-/// parks the calling worker thread on a channel until
-/// [`resolve_operator_ask`] answers (or the timeout denies). Runs on the
-/// pairing session's blocking thread / the pair-request worker, so the
-/// wait costs no socket-loop time. A missing WebView no longer loses the
-/// ask: it is replayed through [`pending_operator_ask`] when the window
-/// is built, and an unanswered ask still denies at the timeout.
-/// Deny-safe by construction: a closed webview, an emit failure, a
-/// timeout or a dropped channel all deny - nothing here can
-/// accidentally approve.
-fn pending_asks() -> &'static std::sync::Mutex<PendingAsks> {
-    static PENDING: OnceLock<std::sync::Mutex<PendingAsks>> = OnceLock::new();
+fn pending_asks() -> &'static Mutex<PendingAsks> {
+    static PENDING: OnceLock<Mutex<PendingAsks>> = OnceLock::new();
     PENDING.get_or_init(Default::default)
 }
 
-/// Unanswered operator asks: the parked workers' senders plus the payload
-/// of the most recent ask, kept so a WebView that did not exist when the
-/// ask was emitted (start-minimized launch, idle teardown) can still show
-/// it on mount.
 #[derive(Default)]
 struct PendingAsks {
     senders: HashMap<String, std::sync::mpsc::Sender<bool>>,
-    latest: Option<(String, serde_json::Value)>,
+    latest: Option<(String, Value)>,
 }
 
 impl PendingAsks {
-    /// Park a new ask; it becomes the latest.
-    fn park(&mut self, id: &str, tx: std::sync::mpsc::Sender<bool>, payload: serde_json::Value) {
+    fn park(&mut self, id: &str, tx: std::sync::mpsc::Sender<bool>, payload: Value) {
         self.senders.insert(id.to_string(), tx);
         self.latest = Some((id.to_string(), payload));
     }
-
-    /// Remove an ask (answered, timed out, emit failed). Clears `latest`
-    /// when it is this ask.
     fn take(&mut self, id: &str) -> Option<std::sync::mpsc::Sender<bool>> {
-        if self
-            .latest
-            .as_ref()
-            .is_some_and(|(latest_id, _)| latest_id == id)
-        {
+        if self.latest.as_ref().is_some_and(|(lid, _)| lid == id) {
             self.latest = None;
         }
         self.senders.remove(id)
     }
-
-    /// The latest ask's payload, only while that ask is still parked.
-    fn latest(&self) -> Option<serde_json::Value> {
-        self.latest.as_ref().map(|(_, payload)| payload.clone())
+    fn latest(&self) -> Option<Value> {
+        self.latest.as_ref().map(|(_, p)| p.clone())
     }
 }
 
-/// How long the popup may wait for the operator: the pairing-code TTL
-/// (5 min) plus a grace gap, so the popup outlives the code it gates.
-const OPERATOR_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(360);
-
-fn next_ask_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
+fn ask_operator(app: &AppHandle, kind: &str, name: &str, code: Option<String>) -> bool {
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    format!(
+    let id = format!(
         "ask-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-fn ask_operator(app: &AppHandle, kind: &str, name: &str, code: Option<String>) -> bool {
-    let id = next_ask_id();
+    );
     let (tx, rx) = std::sync::mpsc::channel();
-    let payload = serde_json::json!({ "id": id, "kind": kind, "name": name, "code": code });
+    let payload = json!({ "id": id, "kind": kind, "name": name, "code": code });
     pending_asks()
         .lock()
         .expect("asks poisoned")
@@ -1520,786 +1105,41 @@ fn ask_operator(app: &AppHandle, kind: &str, name: &str, code: Option<String>) -
         return false;
     }
     tracing::info!(kind, name, "operator ask shown in the editor");
-    let answer = match rx.recv_timeout(OPERATOR_ASK_TIMEOUT) {
-        Ok(approved) => approved,
-        Err(_) => {
-            tracing::warn!(kind, name, "operator ask unanswered - denying");
-            false
-        }
-    };
+    let answer = rx.recv_timeout(OPERATOR_ASK_TIMEOUT).unwrap_or_else(|_| {
+        tracing::warn!(kind, name, "operator ask unanswered - denying");
+        false
+    });
     pending_asks().lock().expect("asks poisoned").take(&id);
     answer
 }
 
-/// The editor's answer to a shown ask. Unknown ids (already resolved or
-/// expired) are errors so a double-click cannot resurrect a decision.
 #[tauri::command]
 fn resolve_operator_ask(id: String, approved: bool) -> Result<(), String> {
-    let sender = pending_asks().lock().expect("asks poisoned").take(&id);
-    match sender {
-        Some(tx) => tx
-            .send(approved)
-            .map_err(|_| "ask already gone".to_string()),
-        None => Err("no such ask (already resolved or expired)".to_string()),
-    }
+    pending_asks()
+        .lock()
+        .expect("asks poisoned")
+        .take(&id)
+        .ok_or_else(|| "no such ask (already resolved or expired)".to_string())?
+        .send(approved)
+        .map_err(|_| "ask already gone".to_string())
 }
 
-/// A paired device for the settings UI: registry metadata only - no
-/// token material (plaintext or digest) ever leaves the backend.
+#[tauri::command]
+fn take_pending_touch_toggle() -> bool {
+    PENDING_TOUCH_TOGGLE.swap(false, Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn pending_operator_ask() -> Option<Value> {
+    pending_asks().lock().expect("asks poisoned").latest()
+}
+
 #[derive(Serialize)]
 struct DeviceInfo {
     id: String,
     name: String,
     created: u64,
     last_seen: u64,
-}
-
-// ---- M8: APK sideload + update check ----------------------------------
-
-/// The tablet app's package and launcher activity (apps/mobile).
-const TABLET_PACKAGE: &str = "app.pulpit.mobile";
-const TABLET_ACTIVITY: &str = "app.pulpit.mobile/.MainActivity";
-
-/// Runs `cmd` to completion or kills it after `timeout`. `Ok(None)` means
-/// it was killed. Output is read on helper threads so a child that fills
-/// its pipe cannot deadlock, and so a daemon that inherited the pipes
-/// (adb's own server does) cannot keep us waiting after the child exited.
-type ChildOutput = (std::process::ExitStatus, Vec<u8>, Vec<u8>);
-
-fn output_with_timeout(
-    mut cmd: std::process::Command,
-    timeout: std::time::Duration,
-) -> std::io::Result<Option<ChildOutput>> {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::sync::mpsc;
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-
-    fn spawn_reader<R: Read + Send + 'static>(mut pipe: R, tx: mpsc::Sender<Vec<u8>>) {
-        // reader threads are never joined: a daemon holding the pipe
-        // open would outlive the wait below on purpose
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        });
-    }
-
-    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>();
-    let (stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>();
-    if let Some(pipe) = child.stdout.take() {
-        spawn_reader(pipe, stdout_tx);
-    }
-    if let Some(pipe) = child.stderr.take() {
-        spawn_reader(pipe, stderr_tx);
-    }
-
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            // a daemon that inherited the pipes may never close them;
-            // take what arrived within a second and move on
-            let stdout = stdout_rx
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap_or_default();
-            let stderr = stderr_rx
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap_or_default();
-            return Ok(Some((status, stdout, stderr)));
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Runs adb and returns its stdout+stderr, trimmed, plus the exit
-/// success. A missing binary is the one error worth its own message.
-/// On Windows adb runs without a console window, and a call that wedges
-/// (unauthorised device prompt, stuck daemon) is killed after a timeout
-/// instead of blocking the UI forever.
-fn run_adb(args: &[&str]) -> Result<(bool, String), String> {
-    let mut cmd = std::process::Command::new("adb");
-    cmd.args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    // an install pushes megabytes over USB and may restart the app;
-    // anything else answers in seconds, but the first `adb devices`
-    // can pay a one-time daemon start-up
-    let timeout = if args.contains(&"install") {
-        Duration::from_secs(180)
-    } else {
-        Duration::from_secs(20)
-    };
-    let Some((status, stdout, stderr)) = output_with_timeout(cmd, timeout).map_err(|e| {
-        pulpit_i18n::trf!(
-            "adb not found in PATH: {e}",
-            "adb nie znaleziony w PATH: {e}"
-        )
-    })?
-    else {
-        return Err(pulpit_i18n::trf!(
-            "adb did not answer within {} s",
-            "adb nie odpowiedział w ciągu {} s",
-            timeout.as_secs()
-        ));
-    };
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
-    )
-    .trim()
-    .to_string();
-    Ok((status.success(), text))
-}
-
-/// `(serial, state)` pairs from `adb devices` output; the header and the
-/// daemon start-up chatter (`* daemon ...`) are skipped.
-fn parse_adb_devices(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter(|line| !line.starts_with('*'))
-        .filter_map(|line| {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            (parts.len() == 2 && parts[1] != "devices")
-                .then(|| (parts[0].to_string(), parts[1].to_string()))
-        })
-        .collect()
-}
-
-/// One adb device for the sideload UI (`serial (state)`).
-#[tauri::command]
-async fn adb_devices() -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let (_, text) = run_adb(&["devices"])?;
-        Ok(parse_adb_devices(&text)
-            .into_iter()
-            .map(|(serial, state)| format!("{serial} ({state})"))
-            .collect())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// A human explanation for the `adb install` failures a user can act on;
-/// `None` for everything else (the raw adb text is shown then).
-fn explain_adb_install_failure(output: &str) -> Option<&'static str> {
-    if output.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
-        return Some(pulpit_i18n::tr(
-            "The tablet has a Pulpit build signed with a different key (e.g. a developer build). Uninstall the app on the tablet, install again and pair the tablet again.",
-            "Na tablecie jest Pulpit podpisany innym kluczem (np. wersja deweloperska). Odinstaluj aplikację na tablecie, zainstaluj ponownie i sparuj tablet od nowa.",
-        ));
-    }
-    if output.contains("INSTALL_FAILED_VERSION_DOWNGRADE") {
-        return Some(pulpit_i18n::tr(
-            "A newer version than the one being installed is already on the tablet. Uninstall the app on the tablet if you want to go back to an older one.",
-            "Na tablecie jest nowsza wersja niż instalowana. Odinstaluj aplikację na tablecie, jeśli chcesz wrócić do starszej.",
-        ));
-    }
-    if output.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE") {
-        return Some(pulpit_i18n::tr(
-            "There is not enough storage on the tablet to install.",
-            "Na tablecie brakuje miejsca na instalację.",
-        ));
-    }
-    None
-}
-
-/// `adb install -r` on one device (keep-data reinstall); `serial: None`
-/// lets adb pick the only device. Returns adb's own output.
-fn adb_install(serial: Option<&str>, path: &str) -> Result<String, String> {
-    let mut args = Vec::new();
-    if let Some(serial) = serial {
-        args.extend(["-s", serial]);
-    }
-    args.extend(["install", "-r", path]);
-    let (ok, text) = run_adb(&args)?;
-    if ok && text.contains("Success") {
-        Ok(text)
-    } else if text.is_empty() {
-        Err(pulpit_i18n::tr(
-            "adb install failed (no output)",
-            "adb install nie powiodł się (brak wyjścia)",
-        )
-        .to_string())
-    } else if let Some(msg) = explain_adb_install_failure(&text) {
-        Err(format!("{msg}\n\n{text}"))
-    } else {
-        Err(text)
-    }
-}
-
-/// Installs an APK on a connected device (`adb install -r`, keep-data
-/// reinstall). Runs on the blocking pool - an install over USB can take
-/// a while - and returns adb's own output so the UI can show exactly
-/// what happened.
-#[tauri::command]
-async fn adb_install_apk(path: String) -> Result<String, String> {
-    if !path.to_lowercase().ends_with(".apk") {
-        return Err(pulpit_i18n::tr("Choose a .apk file.", "Wybierz plik .apk.").to_string());
-    }
-    if !std::path::Path::new(&path).exists() {
-        return Err(pulpit_i18n::trf!(
-            "The file does not exist: {path}",
-            "Plik nie istnieje: {path}"
-        ));
-    }
-    tauri::async_runtime::spawn_blocking(move || adb_install(None, &path))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-/// `versionName` of the tablet app on `serial` (`None`: not installed).
-fn tablet_version(serial: &str) -> Result<Option<String>, String> {
-    let (_, text) = run_adb(&["-s", serial, "shell", "dumpsys", "package", TABLET_PACKAGE])?;
-    Ok(parse_version_name(&text))
-}
-
-fn parse_version_name(dumpsys: &str) -> Option<String> {
-    dumpsys
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("versionName="))
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
-/// Default update feed: a `latest.json` in the public repo
-/// (`{"version": "...", "url": "...", "sha256": "..."}`). editor.json's
-/// `update_url` overrides it; the literal "off" disables checking.
-const DEFAULT_UPDATE_URL: &str =
-    "https://raw.githubusercontent.com/TymekTM/Pulpit/main/latest.json";
-
-/// The effective update feed: editor.json's `update_url` wins ("off"
-/// disables), the public repo manifest is the default.
-fn resolve_update_url(stored: Option<&str>) -> Option<String> {
-    match stored.map(str::trim) {
-        Some("off") => None,
-        Some(s) if !s.is_empty() => Some(s.to_string()),
-        _ => Some(DEFAULT_UPDATE_URL.to_string()),
-    }
-}
-
-/// A parsed update manifest: where to fetch and how to verify.
-/// `sha256` is REQUIRED (DESK-02): the digest is the only integrity
-/// mechanism in the flow, so a manifest without it is refused instead
-/// of silently installing an unverified binary.
-struct UpdateManifest {
-    version: String,
-    url: String,
-    sha256: String,
-    /// The tablet APK of the same release, when the feed carries one.
-    /// Both fields or neither - a url without a digest is refused like
-    /// the exe is.
-    apk: Option<ApkAsset>,
-}
-
-struct ApkAsset {
-    url: String,
-    sha256: String,
-}
-
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn parse_update_manifest(text: &str) -> Result<UpdateManifest, String> {
-    let manifest: serde_json::Value = serde_json::from_str(text).map_err(|e| {
-        pulpit_i18n::trf!(
-            "The manifest is not valid JSON: {e}",
-            "Manifest nie jest JSON-em: {e}"
-        )
-    })?;
-    let version = manifest
-        .get("version")
-        .and_then(|v| v.as_str())
-        .ok_or(pulpit_i18n::tr(
-            "The manifest has no \"version\" field.",
-            "Manifest nie ma pola \"version\".",
-        ))?
-        .to_string();
-    let url = manifest
-        .get("url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if url.is_empty() {
-        return Err(pulpit_i18n::tr(
-            "The manifest has no \"url\" field.",
-            "Manifest nie ma pola \"url\".",
-        )
-        .to_string());
-    }
-    if !url.starts_with("https://") {
-        return Err(pulpit_i18n::tr(
-            "The update file URL must be HTTPS.",
-            "Adres pliku aktualizacji musi być HTTPS.",
-        )
-        .to_string());
-    }
-    let sha256 = manifest
-        .get("sha256")
-        .and_then(|v| v.as_str())
-        .ok_or(pulpit_i18n::tr(
-            "The manifest has no \"sha256\" field - without a checksum the install is refused.",
-            "Manifest nie ma pola \"sha256\" - bez sumy kontrolnej odmowa instalacji.",
-        ))?
-        .to_string();
-    if !is_sha256_hex(&sha256) {
-        return Err(pulpit_i18n::tr(
-            "The manifest's \"sha256\" field is not a checksum (64 hex characters).",
-            "Pole \"sha256\" manifestu nie jest sumą kontrolną (64 znaki hex).",
-        )
-        .to_string());
-    }
-    let apk = match manifest.get("apk_url").and_then(|v| v.as_str()) {
-        None => None,
-        Some(apk_url) => {
-            if !apk_url.starts_with("https://") {
-                return Err(pulpit_i18n::tr(
-                    "The APK URL must be HTTPS.",
-                    "Adres APK musi być HTTPS.",
-                )
-                .to_string());
-            }
-            let apk_sha =
-                manifest
-                    .get("apk_sha256")
-                    .and_then(|v| v.as_str())
-                    .ok_or(pulpit_i18n::tr(
-                    "The manifest has \"apk_url\" without \"apk_sha256\" - the install is refused.",
-                    "Manifest ma \"apk_url\" bez \"apk_sha256\" - odmowa instalacji.",
-                ))?;
-            if !is_sha256_hex(apk_sha) {
-                return Err(pulpit_i18n::tr(
-                    "The manifest's \"apk_sha256\" field is not a checksum (64 hex characters).",
-                    "Pole \"apk_sha256\" manifestu nie jest sumą kontrolną (64 znaki hex).",
-                )
-                .to_string());
-            }
-            Some(ApkAsset {
-                url: apk_url.to_string(),
-                sha256: apk_sha.to_string(),
-            })
-        }
-    };
-    Ok(UpdateManifest {
-        version,
-        url,
-        sha256,
-        apk,
-    })
-}
-
-fn fetch_manifest(url: &str) -> Result<UpdateManifest, String> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(10)))
-        .build()
-        .new_agent();
-    let mut resp = agent.get(url).call().map_err(|e| {
-        pulpit_i18n::trf!(
-            "Could not download the manifest: {e}",
-            "Nie udało się pobrać manifestu: {e}"
-        )
-    })?;
-    let text = resp.body_mut().read_to_string().map_err(|e| {
-        pulpit_i18n::trf!(
-            "Could not read the manifest: {e}",
-            "Nie udało się odczytać manifestu: {e}"
-        )
-    })?;
-    parse_update_manifest(&text)
-}
-
-/// Numeric dot-version compare ("0.1.2" vs "v0.2.0"): true when `latest`
-/// is strictly newer than `current`. Non-numeric parts read as 0.
-fn version_newer(latest: &str, current: &str) -> bool {
-    let parse = |s: &str| -> Vec<u64> {
-        s.trim()
-            .trim_start_matches('v')
-            .split('.')
-            .map(|p| p.trim().parse().unwrap_or(0))
-            .collect()
-    };
-    let (l, c) = (parse(latest), parse(current));
-    for i in 0..l.len().max(c.len()) {
-        let a = l.get(i).copied().unwrap_or(0);
-        let b = c.get(i).copied().unwrap_or(0);
-        if a != b {
-            return a > b;
-        }
-    }
-    false
-}
-
-/// Checks the update feed for a newer version. No download, no install:
-/// the UI shows the result and the release URL.
-#[tauri::command]
-async fn check_for_updates(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
-    let url = {
-        let path = state.settings_path.as_ref().ok_or(pulpit_i18n::tr(
-            "No settings path (fallback launch).",
-            "Brak ścieżki ustawień (uruchomienie awaryjne).",
-        ))?;
-        let stored: serde_json::Value = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(serde_json::Value::Null);
-        resolve_update_url(stored.get("update_url").and_then(|v| v.as_str())).ok_or(
-            pulpit_i18n::tr(
-                "Update checking is disabled (update_url: \"off\").",
-                "Sprawdzanie aktualizacji jest wyłączone (update_url: \"off\").",
-            ),
-        )?
-    };
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    let manifest = tauri::async_runtime::spawn_blocking(move || fetch_manifest(url.trim()))
-        .await
-        .map_err(|e| e.to_string())??;
-    let update_available = version_newer(&manifest.version, &current);
-    Ok(serde_json::json!({
-        "current": current,
-        "latest": manifest.version,
-        "update_available": update_available,
-        "url": manifest.url,
-        "apk_available": manifest.apk.is_some(),
-    }))
-}
-
-/// Download size cap: the desktop exe is ~21 MiB today; anything past
-/// this is a wrong or hostile asset and the update aborts.
-const UPDATE_MAX_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Download the asset into `dest`, enforcing the size cap.
-fn download_update(url: &str, dest: &std::path::Path) -> Result<(), String> {
-    use std::io::Read;
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(600)))
-        .build()
-        .new_agent();
-    let resp = agent.get(url).call().map_err(|e| {
-        pulpit_i18n::trf!(
-            "Could not download the update: {e}",
-            "Nie udało się pobrać aktualizacji: {e}"
-        )
-    })?;
-    let mut body = resp.into_body().into_reader().take(UPDATE_MAX_BYTES + 1);
-    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
-    let written = std::io::copy(&mut body, &mut file)
-        .map_err(|e| pulpit_i18n::trf!("Download interrupted: {e}", "Pobieranie przerwane: {e}"))?;
-    if written > UPDATE_MAX_BYTES {
-        let _ = std::fs::remove_file(dest);
-        return Err(pulpit_i18n::trf!(
-            "The update file is {written} B - above the limit of {UPDATE_MAX_BYTES} B.",
-            "Plik aktualizacji ma {written} B - powyżej limitu {UPDATE_MAX_BYTES} B."
-        ));
-    }
-    Ok(())
-}
-
-/// Verify a lowercase hex sha256 digest against the file's bytes.
-fn sha256_matches(path: &std::path::Path, expected: &str) -> Result<bool, String> {
-    use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let digest = hex::encode(Sha256::digest(&bytes));
-    Ok(digest.eq_ignore_ascii_case(expected.trim()))
-}
-
-/// Swap the freshly downloaded exe into place: the running exe renames
-/// fine on NTFS, the download then takes its name. On any failure the
-/// rename is rolled back so the current install keeps working.
-fn apply_update(exe: &std::path::Path, downloaded: &std::path::Path) -> Result<(), String> {
-    let old = exe.with_extension("exe.old");
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old).map_err(|e| {
-        pulpit_i18n::trf!(
-            "Could not set the old exe aside: {e}",
-            "Nie udało się odłożyć starego exe: {e}"
-        )
-    })?;
-    if let Err(e) = std::fs::rename(downloaded, exe) {
-        // put the running version back; the app must keep working
-        let _ = std::fs::rename(&old, exe);
-        return Err(pulpit_i18n::trf!(
-            "Could not swap the file: {e}",
-            "Nie udało się podmienić pliku: {e}"
-        ));
-    }
-    Ok(())
-}
-
-/// The cmd.exe script the update guard runs (DESK-02): wait out this
-/// process's exit, then either start the swapped exe (the normal path),
-/// or - when the process died between the swap's two renames, leaving
-/// no exe in place - finish the swap first: the staged download (or, as
-/// the last resort, the rolled-back `.old`) takes the exe's name and
-/// starts, so a crash mid-swap cannot leave the machine with no exe.
-/// Every path rides in quotes: spaces, `&` and parentheses in an
-/// install path must stay literal.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn relaunch_script(
-    exe: &std::path::Path,
-    staged: &std::path::Path,
-    old: &std::path::Path,
-) -> String {
-    let (exe, staged, old) = (
-        exe.to_string_lossy(),
-        staged.to_string_lossy(),
-        old.to_string_lossy(),
-    );
-    format!(
-        "/C timeout /t 2 /nobreak >nul & \
-         if exist \"{exe}\" (start \"\" \"{exe}\") \
-         else if exist \"{staged}\" (move /y \"{staged}\" \"{exe}\" >nul & start \"\" \"{exe}\") \
-         else if exist \"{old}\" (move /y \"{old}\" \"{exe}\" >nul & start \"\" \"{exe}\")"
-    )
-}
-
-/// Spawn the detached recovery guard BEFORE the swap starts, so the
-/// crash window between the two renames is covered. Returned as a
-/// [`std::process::Child`] so a failed swap can kill it before its
-/// timeout fires; on success the caller must [`std::mem::forget`] the
-/// child - the guard has to outlive this process to relaunch it.
-#[cfg(not(windows))]
-fn spawn_update_guard(
-    _exe: &std::path::Path,
-    _staged: &std::path::Path,
-) -> Result<std::process::Child, String> {
-    // the self-update swap is a cmd.exe script; other platforms update
-    // through their package manager
-    Err(pulpit_i18n::tr(
-        "Automatic updates work on Windows only",
-        "Automatyczna aktualizacja działa tylko w systemie Windows",
-    )
-    .into())
-}
-
-#[cfg(windows)]
-fn spawn_update_guard(
-    exe: &std::path::Path,
-    staged: &std::path::Path,
-) -> Result<std::process::Child, String> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED: u32 = 0x0000_0008;
-    const NO_WINDOW: u32 = 0x0800_0000;
-    // raw_arg passes the script verbatim: Rust's default arg escaping
-    // would wrap it in quotes and backslash-escape the inner ones,
-    // which cmd.exe does not understand - the paths would arrive
-    // mangled. Paths cannot contain a literal `"` on Windows; a
-    // %-sequence in a path would still expand, like in every cmd line.
-    let mut cmd = std::process::Command::new("cmd");
-    cmd.raw_arg(relaunch_script(exe, staged, &exe.with_extension("exe.old")))
-        .creation_flags(DETACHED | NO_WINDOW)
-        .spawn()
-        .map_err(|e| {
-            pulpit_i18n::trf!(
-                "Could not schedule the restart: {e}",
-                "Nie udało się zaplanować restartu: {e}"
-            )
-        })
-}
-
-/// Download (manifest URL again, so the check cannot go stale), verify
-/// and stage the new exe, then swap and restart. The `.old` copy is
-/// removed by the next launch's cleanup sweep.
-#[tauri::command]
-async fn install_update(
-    app: tauri::AppHandle,
-    state: State<'_, DesktopState>,
-) -> Result<String, String> {
-    let (url, staging_dir) = {
-        let path = state.settings_path.as_ref().ok_or(pulpit_i18n::tr(
-            "No settings path (fallback launch).",
-            "Brak ścieżki ustawień (uruchomienie awaryjne).",
-        ))?;
-        let stored: serde_json::Value = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(serde_json::Value::Null);
-        let feed = resolve_update_url(stored.get("update_url").and_then(|v| v.as_str())).ok_or(
-            pulpit_i18n::tr(
-                "Update checking is disabled (update_url: \"off\").",
-                "Sprawdzanie aktualizacji jest wyłączone (update_url: \"off\").",
-            ),
-        )?;
-        let dir = path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("updates");
-        (feed, dir)
-    };
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let manifest = fetch_manifest(&url)?;
-        let current = env!("CARGO_PKG_VERSION");
-        if !version_newer(&manifest.version, current) {
-            return Err(pulpit_i18n::trf!(
-                "The installed version {current} is up to date (feed: {}).",
-                "Zainstalowana wersja {current} jest aktualna (feed: {}).",
-                manifest.version
-            ));
-        }
-        std::fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
-        let staged = staging_dir.join("pulpit-desktop.new");
-        let _ = std::fs::remove_file(&staged);
-        download_update(&manifest.url, &staged)?;
-        // unconditional: sha256 is required by the parser, so an
-        // unverified binary can never be swapped in (DESK-02)
-        if !sha256_matches(&staged, &manifest.sha256)? {
-            let _ = std::fs::remove_file(&staged);
-            return Err(pulpit_i18n::tr(
-                "The downloaded file's checksum does not match - the install was aborted.",
-                "Suma kontrolna pobranego pliku się nie zgadza - instalacja przerwana.",
-            )
-            .to_string());
-        }
-        // The guard is alive BEFORE the first rename: a death between
-        // the swap's two renames (no exe in place) gets healed by its
-        // script instead of bricking the install. A failed swap kills
-        // it before its timeout fires; a successful one forgets it so
-        // it survives this process as the relauncher.
-        let mut guard = spawn_update_guard(&exe, &staged)?;
-        match apply_update(&exe, &staged) {
-            Ok(()) => std::mem::forget(guard),
-            Err(e) => {
-                let _ = guard.kill();
-                return Err(e);
-            }
-        }
-        Ok(pulpit_i18n::trf!(
-            "Installed v{}. The app will restart.",
-            "Zainstalowano v{}. Aplikacja uruchomi się ponownie.",
-            manifest.version
-        ))
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    if result.is_ok() {
-        // the intermediary `cmd` starts the new build ~2 s after the
-        // swap; this process must be gone by then for the
-        // single-instance guard to let it through
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-            app.exit(0);
-        });
-    }
-    result
-}
-
-/// Tablet update from the same feed: download the release APK, verify
-/// its sha256, then `adb install -r` it on every attached device (data
-/// stays) and start the app again. Devices already on the feed's version
-/// are skipped. Returns one human line per device.
-#[tauri::command]
-async fn install_tablet_update(state: State<'_, DesktopState>) -> Result<String, String> {
-    let (url, staging_dir) = {
-        let path = state.settings_path.as_ref().ok_or(pulpit_i18n::tr(
-            "No settings path (fallback launch).",
-            "Brak ścieżki ustawień (uruchomienie awaryjne).",
-        ))?;
-        let stored: serde_json::Value = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(serde_json::Value::Null);
-        let feed = resolve_update_url(stored.get("update_url").and_then(|v| v.as_str())).ok_or(
-            pulpit_i18n::tr(
-                "Update checking is disabled (update_url: \"off\").",
-                "Sprawdzanie aktualizacji jest wyłączone (update_url: \"off\").",
-            ),
-        )?;
-        let dir = path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("updates");
-        (feed, dir)
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        let manifest = fetch_manifest(&url)?;
-        let apk = manifest.apk.as_ref().ok_or(pulpit_i18n::tr(
-            "This release has no APK for the tablet.",
-            "Ten release nie zawiera APK dla tabletu.",
-        ))?;
-        let (_, listing) = run_adb(&["devices"])?;
-        let ready: Vec<String> = parse_adb_devices(&listing)
-            .into_iter()
-            .filter(|(_, st)| st == "device")
-            .map(|(serial, _)| serial)
-            .collect();
-        if ready.is_empty() {
-            return Err(pulpit_i18n::tr(
-                "No tablet in adb (connect it over USB and accept debugging).",
-                "Brak tabletu w adb (podłącz po USB i zaakceptuj debugowanie).",
-            )
-            .to_string());
-        }
-        // Decide before downloading: nothing to fetch when every tablet is current.
-        let mut todo = Vec::new();
-        let mut lines = Vec::new();
-        for serial in ready {
-            match tablet_version(&serial)? {
-                Some(v) if !version_newer(&manifest.version, &v) => {
-                    lines.push(pulpit_i18n::trf!(
-                        "{serial}: already v{v}",
-                        "{serial}: już v{v}"
-                    ));
-                }
-                _ => todo.push(serial),
-            }
-        }
-        if !todo.is_empty() {
-            std::fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
-            let staged = staging_dir.join(format!("pulpit-{}.apk", manifest.version));
-            let _ = std::fs::remove_file(&staged);
-            download_update(&apk.url, &staged)?;
-            if !sha256_matches(&staged, &apk.sha256)? {
-                let _ = std::fs::remove_file(&staged);
-                return Err(pulpit_i18n::tr(
-                    "The APK checksum does not match - the install was aborted.",
-                    "Suma kontrolna APK się nie zgadza - instalacja przerwana.",
-                )
-                .to_string());
-            }
-            let staged_path = staged.to_string_lossy().to_string();
-            for serial in todo {
-                match adb_install(Some(&serial), &staged_path) {
-                    Ok(_) => {
-                        // adb install kills the app; bring the deck back up
-                        let _ = run_adb(&[
-                            "-s",
-                            &serial,
-                            "shell",
-                            "am",
-                            "start",
-                            "-n",
-                            TABLET_ACTIVITY,
-                        ]);
-                        lines.push(pulpit_i18n::trf!(
-                            "{serial}: installed v{}",
-                            "{serial}: zainstalowano v{}",
-                            manifest.version
-                        ));
-                    }
-                    Err(e) => lines.push(pulpit_i18n::trf!(
-                        "{serial}: error - {e}",
-                        "{serial}: błąd - {e}"
-                    )),
-                }
-            }
-            let _ = std::fs::remove_file(&staged);
-        }
-        Ok(lines.join("\n"))
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 fn device_infos(devices: &pulpit_v2::DeviceStore) -> Vec<DeviceInfo> {
@@ -2315,9 +1155,6 @@ fn device_infos(devices: &pulpit_v2::DeviceStore) -> Vec<DeviceInfo> {
         .collect()
 }
 
-/// Revokes the device and closes its live sessions (audit B2 step 6):
-/// a revoked tablet is cut off mid-flight, not at its next reconnect.
-/// `false` when there is no such entry (unknown id, already revoked).
 fn revoke_and_teardown(devices: &pulpit_v2::DeviceStore, hub: &pulpit_v2::V2Hub, id: &str) -> bool {
     let removed = devices.revoke(id);
     if removed {
@@ -2327,663 +1164,630 @@ fn revoke_and_teardown(devices: &pulpit_v2::DeviceStore, hub: &pulpit_v2::V2Hub,
     removed
 }
 
-/// The v2 stack for the pairing/device commands; `None` means it failed
-/// to start (bad devices.json or asset store) and the UI hides the
-/// feature - the same message every such command reports.
-fn v2_or_err(state: &DesktopState) -> Result<&Arc<pulpit_v2::V2State>, String> {
-    state.v2.as_ref().ok_or_else(|| {
-        "protocol v2 unavailable (devices.json or asset store failed to load)".to_string()
-    })
-}
-
 #[tauri::command]
 async fn list_devices(state: State<'_, DesktopState>) -> Result<Vec<DeviceInfo>, String> {
-    let v2 = v2_or_err(&state)?.clone();
-    tauri::async_runtime::spawn_blocking(move || device_infos(&v2.devices))
-        .await
-        .map_err(|e| e.to_string())
+    let v2 = state.v2()?.clone();
+    blocking(move || device_infos(&v2.devices)).await
 }
 
 #[tauri::command]
 async fn revoke_device(id: String, state: State<'_, DesktopState>) -> Result<bool, String> {
-    let v2 = v2_or_err(&state)?.clone();
-    // revoke persists devices.json (atomic write): off the worker
-    tauri::async_runtime::spawn_blocking(move || revoke_and_teardown(&v2.devices, &v2.hub, &id))
-        .await
-        .map_err(|e| e.to_string())
+    let v2 = state.v2()?.clone();
+    blocking(move || revoke_and_teardown(&v2.devices, &v2.hub, &id)).await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---- ADB sideload + updates ------------------------------------------------
 
-    #[test]
-    fn qr_encodes_the_bare_address_like_the_original() {
-        let url = qr_data_url("192.168.0.97").expect("qr");
-        assert!(url.starts_with("data:image/svg+xml;base64,"));
-        // decode round trip: the payload must be an intact SVG document
-        use base64::Engine;
-        let svg = base64::engine::general_purpose::STANDARD
-            .decode(&url["data:image/svg+xml;base64,".len()..])
-            .expect("base64");
-        let svg = String::from_utf8(svg).expect("utf8");
-        assert!(svg.contains("<svg") && svg.contains("viewBox"));
+type ChildOutput = (std::process::ExitStatus, Vec<u8>, Vec<u8>);
+
+fn output_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<Option<ChildOutput>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
     }
 
-    #[test]
-    fn qr_rejects_unusable_payload() {
-        // an oversized payload cannot fit a QR code
-        let huge = "x".repeat(4000);
-        assert!(qr_data_url(&huge).is_none());
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (out_rx, err_rx) = (
+        child.stdout.take().map(spawn_reader),
+        child.stderr.take().map(spawn_reader),
+    );
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let take = |rx: Option<mpsc::Receiver<Vec<u8>>>| {
+                rx.and_then(|r| r.recv_timeout(Duration::from_secs(1)).ok())
+                    .unwrap_or_default()
+            };
+            return Ok(Some((status, take(out_rx), take(err_rx))));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+}
 
-    #[test]
-    fn pairing_url_matches_the_protocol_doc() {
-        let url = pairing_shape("192.168.0.97", 8500, "ABCD2345");
-        assert_eq!(url, "pulpit://192.168.0.97:8500?pair=ABCD2345");
-    }
-
-    #[test]
-    fn pairing_mint_log_and_ttl_stay_code_free() {
-        // CORE-03/DESK-05: the mint log line is the shared static string
-        // (no site interpolates the code into it), and the offer's TTL
-        // is the same constant the v2 routes derive it from.
-        let message = pulpit_v2::pair_minted_message();
-        assert!(message.contains("code suppressed in logs"));
-        assert!(!message.contains("{code}"), "got: {message}");
-        assert_eq!(pulpit_v2::PAIR_CODE_TTL.as_secs(), 300);
-    }
-
-    #[test]
-    fn hotkey_plan_rejects_an_unparseable_new_combo() {
-        assert!(hotkey_plan("Ctrl+Alt+D", "Not+A+Combo").is_err());
-    }
-
-    #[test]
-    fn hotkey_plan_treats_re_saving_the_same_combo_as_a_noop() {
-        // re-registering the shortcut that is already registered would
-        // fail with "already registered" - the plan must say Noop
-        assert!(matches!(
-            hotkey_plan("Ctrl+Alt+D", "Ctrl+Alt+D"),
-            Ok(HotkeyPlan::Noop)
-        ));
-    }
-
-    #[test]
-    fn window_shown_state_only_true_when_visible_and_not_minimized() {
-        assert!(is_window_shown_state(true, false));
-        assert!(!is_window_shown_state(true, true));
-        assert!(!is_window_shown_state(false, false));
-        assert!(!is_window_shown_state(false, true));
-    }
-
-    // PendingAsks is tested through a LOCAL instance (never the global
-    // `pending_asks()` - tests run in parallel).
-    #[test]
-    fn latest_ask_is_replayable_until_taken() {
-        let mut asks = PendingAsks::default();
-        let (tx, _rx) = std::sync::mpsc::channel();
-        asks.park("a", tx, serde_json::json!({ "id": "a" }));
-        assert_eq!(asks.latest(), Some(serde_json::json!({ "id": "a" })));
-        assert!(asks.take("a").is_some());
-        assert_eq!(asks.latest(), None);
-    }
-
-    #[test]
-    fn a_newer_ask_replaces_the_latest_and_taking_the_older_keeps_it() {
-        let mut asks = PendingAsks::default();
-        let (tx_a, _rx_a) = std::sync::mpsc::channel();
-        let (tx_b, _rx_b) = std::sync::mpsc::channel();
-        asks.park("a", tx_a, serde_json::json!({ "id": "a" }));
-        asks.park("b", tx_b, serde_json::json!({ "id": "b" }));
-        assert_eq!(asks.latest(), Some(serde_json::json!({ "id": "b" })));
-        assert!(asks.take("a").is_some());
-        assert_eq!(asks.latest(), Some(serde_json::json!({ "id": "b" })));
-        assert!(asks.take("b").is_some());
-        assert_eq!(asks.latest(), None);
-    }
-
-    #[test]
-    fn taking_an_unknown_ask_returns_none() {
-        let mut asks = PendingAsks::default();
-        let (tx, _rx) = std::sync::mpsc::channel();
-        asks.park("a", tx, serde_json::json!({ "id": "a" }));
-        assert!(asks.take("nope").is_none());
-        assert_eq!(asks.latest(), Some(serde_json::json!({ "id": "a" })));
-    }
-
-    #[test]
-    fn hotkey_plan_swaps_to_a_different_combo() {
-        assert!(matches!(
-            hotkey_plan("Ctrl+Alt+D", "Ctrl+Alt+P"),
-            Ok(HotkeyPlan::Register)
-        ));
-        // a stored combo that no longer parses must not block a change
-        assert!(matches!(
-            hotkey_plan("hand-edited junk", "Ctrl+Alt+P"),
-            Ok(HotkeyPlan::Register)
-        ));
-        // startup's both-combos-taken state records "" (nothing
-        // registered); saving any combo - even the same string - must
-        // register rather than no-op
-        assert!(matches!(
-            hotkey_plan("", "Ctrl+Alt+D"),
-            Ok(HotkeyPlan::Register)
-        ));
-    }
-
-    #[test]
-    fn effective_port_prefers_env_then_stored_then_default() {
-        let stored = serde_json::json!(8555);
-        assert_eq!(effective_port(Some("9000"), Some(&stored)), 9000);
-        assert_eq!(effective_port(None, Some(&stored)), 8555);
-        assert_eq!(effective_port(None, None), 8500);
-    }
-
-    #[test]
-    fn effective_port_falls_back_on_unusable_values() {
-        let big = serde_json::json!(70000);
-        let low = serde_json::json!(80);
-        let junk = serde_json::json!("not-a-port");
-        // an unparseable env var must not poison the stored value's chance
-        assert_eq!(effective_port(Some("nope"), Some(&big)), 8500);
-        assert_eq!(effective_port(None, Some(&big)), 8500);
-        assert_eq!(effective_port(None, Some(&low)), 8500);
-        assert_eq!(effective_port(None, Some(&junk)), 8500);
-        // a hand-edited file may keep the port as a string
-        assert_eq!(effective_port(None, Some(&serde_json::json!("8555"))), 8555);
-    }
-
-    #[test]
-    fn stored_flag_reads_bools_and_defaults_to_off() {
-        assert!(stored_flag(
-            &serde_json::json!({"start_minimized": true}),
-            "start_minimized"
-        ));
-        // a non-bool (hand-edited file) must not flip the behavior on
-        assert!(!stored_flag(
-            &serde_json::json!({"start_minimized": "yes"}),
-            "start_minimized"
-        ));
-        // absent key, empty object and a missing file (Null) all stay off
-        assert!(!stored_flag(&serde_json::json!({}), "start_minimized"));
-        assert!(!stored_flag(&serde_json::Value::Null, "start_minimized"));
-    }
-
-    #[test]
-    fn version_compare_for_updates() {
-        assert!(version_newer("0.2.0", "0.1.2"));
-        assert!(version_newer("v0.2.0", "0.1.9"));
-        assert!(version_newer("0.10.0", "0.9.9"));
-        assert!(!version_newer("0.1.2", "0.1.2"));
-        assert!(!version_newer("0.1.1", "0.1.2"));
-        assert!(!version_newer("garbage", "0.1.2"));
-    }
-
-    #[test]
-    fn settings_report_the_next_launch_values() {
-        // a saved port and start-minimized choice survive a Settings
-        // reopen before the restart that applies them
-        let stored = serde_json::json!({"port": 9100, "start_minimized": true});
-        let v = next_launch_settings("Ctrl+Alt+D", 8500, None, Some(&stored), "auto");
-        assert_eq!(v["port"], 9100);
-        assert_eq!(v["start_minimized"], true);
-        assert_eq!(v["port_locked"], false);
-        // the environment variable wins and locks the field
-        let v = next_launch_settings("X", 9000, Some("9000"), Some(&stored), "pl");
-        assert_eq!(v["port"], 9000);
-        assert_eq!(v["port_locked"], true);
-        // no settings path: the running values stand
-        let v = next_launch_settings("X", 8600, None, None, "en");
-        assert_eq!(v["port"], 8600);
-        assert_eq!(v["start_minimized"], false);
-    }
-
-    #[test]
-    fn persist_editor_setting_preserves_other_keys() {
-        let path =
-            std::env::temp_dir().join(format!("pulpit-editor-rmw-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        persist_editor_setting(&path, "port", serde_json::json!(8555)).expect("write port");
-        persist_editor_setting(&path, "hotkey", serde_json::json!("Ctrl+Alt+X"))
-            .expect("write hotkey");
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
-        assert_eq!(saved["port"], 8555);
-        assert_eq!(saved["hotkey"], "Ctrl+Alt+X");
-        // over a non-object file (first run / torn write) it starts fresh
-        std::fs::write(&path, b"null").expect("seed null");
-        persist_editor_setting(&path, "port", serde_json::json!(8600)).expect("rewrite");
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
-        assert_eq!(saved["port"], 8600);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn default_update_feed_points_at_the_pulpit_repo() {
-        assert!(DEFAULT_UPDATE_URL.contains("/TymekTM/Pulpit/"));
-    }
-
-    /// Builds the platform shell command used to exercise
-    /// `output_with_timeout` without depending on adb being installed.
-    #[cfg(unix)]
-    fn shell_command(script: &str) -> std::process::Command {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c").arg(script);
-        cmd
-    }
-
+fn run_adb(args: &[&str]) -> Result<(bool, String), String> {
+    let mut cmd = std::process::Command::new("adb");
+    cmd.args(args);
     #[cfg(windows)]
-    fn shell_command(script: &str) -> std::process::Command {
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.arg("/C").arg(script);
-        cmd
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
     }
-
-    #[test]
-    fn output_with_timeout_collects_output_of_a_fast_command() {
-        let (status, stdout, stderr) =
-            output_with_timeout(shell_command("echo hi"), std::time::Duration::from_secs(10))
-                .expect("spawn")
-                .expect("finished before the deadline");
-        assert!(status.success());
-        let stdout = String::from_utf8_lossy(&stdout);
-        assert!(stdout.contains("hi"), "stdout was {stdout:?}");
-        assert!(stderr.is_empty(), "stderr was {stderr:?}");
-    }
-
-    #[test]
-    fn output_with_timeout_kills_a_command_that_overruns() {
-        #[cfg(unix)]
-        let slow = "sleep 5";
-        #[cfg(windows)]
-        let slow = "ping -n 6 127.0.0.1 >NUL";
-        let started = std::time::Instant::now();
-        let out = output_with_timeout(shell_command(slow), std::time::Duration::from_millis(200))
-            .expect("spawn");
-        assert!(out.is_none(), "the command should have been killed");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(3),
-            "kill took {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn update_manifest_and_feed_resolution() {
-        // default feed when editor.json has nothing; "off" wins when set
-        assert_eq!(
-            resolve_update_url(None).as_deref(),
-            Some(DEFAULT_UPDATE_URL)
-        );
-        assert_eq!(
-            resolve_update_url(Some("  ")).as_deref(),
-            Some(DEFAULT_UPDATE_URL)
-        );
-        assert_eq!(resolve_update_url(Some("off")), None);
-        assert_eq!(
-            resolve_update_url(Some(" https://example.com/feed.json ")).as_deref(),
-            Some("https://example.com/feed.json")
-        );
-        // manifest: version+url required, url must be https, sha256 is
-        // REQUIRED and must be a 64-hex digest (DESK-02) - a feed
-        // without a digest must never yield an installable manifest
-        let digest = "a".repeat(64);
-        let m = parse_update_manifest(&format!(
-            r#"{{"version":"1.3.0","url":"https://x/y.exe","sha256":"{digest}"}}"#
-        ))
-        .expect("parses");
-        assert_eq!(m.version, "1.3.0");
-        assert_eq!(m.url, "https://x/y.exe");
-        assert_eq!(m.sha256, digest);
-        assert!(parse_update_manifest(r#"{"version":"1.3.0"}"#).is_err());
-        assert!(parse_update_manifest(r#"{"version":"1.3.0","url":"http://x/y.exe"}"#).is_err());
-        assert!(parse_update_manifest(r#"{"version":"1.3.0","url":"https://x/y.exe"}"#).is_err());
-        assert!(parse_update_manifest(
-            r#"{"version":"1.3.0","url":"https://x/y.exe","sha256":"abc"}"#
+    let timeout = Duration::from_secs(if args.contains(&"install") { 180 } else { 20 });
+    let Some((status, stdout, stderr)) = output_with_timeout(cmd, timeout).map_err(|e| {
+        trf!(
+            "adb not found in PATH: {e}",
+            "adb nie znaleziony w PATH: {e}"
         )
-        .is_err());
-        assert!(parse_update_manifest(&format!(
-            r#"{{"version":"1.3.0","url":"https://x/y.exe","sha256":"{}"}}"#,
-            "z".repeat(64)
-        ))
-        .is_err());
-        // version compare unchanged
-        assert!(version_newer("1.3.0", "1.2.9"));
-        assert!(!version_newer("1.3.0", "1.3.0"));
-    }
+    })?
+    else {
+        return Err(trf!(
+            "adb did not answer within {} s",
+            "adb nie odpowiedział w ciągu {} s",
+            timeout.as_secs()
+        ));
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    )
+    .trim()
+    .to_string();
+    Ok((status.success(), text))
+}
 
-    #[test]
-    fn manifest_apk_fields_come_as_a_pair_over_https() {
-        let digest = "b".repeat(64);
-        let base = |extra: &str| {
-            parse_update_manifest(&format!(
-                r#"{{"version":"1.3.0","url":"https://x/y.exe","sha256":"{digest}"{extra}}}"#
-            ))
-        };
-        // old feeds carry no APK: still a valid manifest
-        assert!(base("").expect("parses").apk.is_none());
-        let m = base(&format!(
-            r#","apk_url":"https://x/p.apk","apk_sha256":"{digest}""#
-        ))
-        .expect("parses");
-        let apk = m.apk.expect("apk");
-        assert_eq!(apk.url, "https://x/p.apk");
-        assert_eq!(apk.sha256, digest);
-        // a url without a digest, a bad digest or plain http never install
-        assert!(base(r#","apk_url":"https://x/p.apk""#).is_err());
-        assert!(base(r#","apk_url":"https://x/p.apk","apk_sha256":"abc""#).is_err());
-        assert!(base(&format!(
-            r#","apk_url":"http://x/p.apk","apk_sha256":"{digest}""#
-        ))
-        .is_err());
-    }
+fn parse_adb_devices(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter(|l| !l.starts_with('*'))
+        .filter_map(|l| {
+            let p: Vec<&str> = l.split_whitespace().collect();
+            (p.len() == 2 && p[1] != "devices").then(|| (p[0].to_string(), p[1].to_string()))
+        })
+        .collect()
+}
 
-    #[test]
-    fn adb_install_failures_are_explained() {
-        // The explanations are locale-dependent (tr), so assert on the
-        // stable part - which failure marker maps to an explanation -
-        // not on the sentence (locale is process-global).
-        let incompatible = explain_adb_install_failure(
-            "adb: failed to install app.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package app.pulpit.mobile signatures do not match newer version; ignoring!]",
-        );
-        assert!(incompatible.is_some());
-        assert!(!incompatible.unwrap().is_empty());
-
-        let downgrade = explain_adb_install_failure(
-            "adb: failed to install app.apk: Failure [INSTALL_FAILED_VERSION_DOWNGRADE]",
-        );
-        assert!(downgrade.is_some());
-        assert!(!downgrade.unwrap().is_empty());
-
-        let storage = explain_adb_install_failure(
-            "adb: failed to install app.apk: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]",
-        );
-        assert!(storage.is_some());
-        assert!(!storage.unwrap().is_empty());
-
-        // anything else falls through to the raw adb text
-        assert!(explain_adb_install_failure(
-            "adb: failed to install app.apk: Failure [INSTALL_PARSE_FAILED_NO_CERTIFICATES]"
+#[tauri::command]
+async fn adb_devices() -> Result<Vec<String>, String> {
+    blocking_try(|| {
+        let (_, text) = run_adb(&["devices"])?;
+        Ok::<_, String>(
+            parse_adb_devices(&text)
+                .into_iter()
+                .map(|(s, st)| format!("{s} ({st})"))
+                .collect(),
         )
-        .is_none());
-        assert!(explain_adb_install_failure("").is_none());
-    }
+    })
+    .await
+}
 
-    #[test]
-    fn adb_listing_and_dumpsys_parse() {
-        let listing = "* daemon not running; starting now at tcp:5037\n* daemon started successfully\n\
-                       List of devices attached\nR52T1234ABC\tdevice\n192.168.0.5:5555\toffline\n\n";
-        assert_eq!(
-            parse_adb_devices(listing),
-            vec![
-                ("R52T1234ABC".to_string(), "device".to_string()),
-                ("192.168.0.5:5555".to_string(), "offline".to_string()),
-            ]
-        );
-        let dump = "Packages:\n  Package [app.pulpit.mobile] (abc):\n    versionCode=10502\n    versionName=1.5.2\n";
-        assert_eq!(parse_version_name(dump).as_deref(), Some("1.5.2"));
-        assert_eq!(parse_version_name("Unable to find package"), None);
-    }
-
-    #[test]
-    fn relaunch_script_quotes_paths_and_heals_a_lost_exe() {
-        // DESK-02: the guard script waits, then either starts the exe,
-        // or finishes a swap that crashed between its two renames
-        // (staged first, .old as the last resort)
-        let exe = std::path::Path::new(r"C:\Program Files\Pulpit\pulpit-desktop.exe");
-        let staged =
-            std::path::Path::new(r"C:\Users\T\AppData\pulpitApp\updates\pulpit-desktop.new");
-        let old = std::path::Path::new(r"C:\Program Files\Pulpit\pulpit-desktop.exe.old");
-        let script = relaunch_script(exe, staged, old);
-        assert!(
-            script.starts_with("/C timeout /t 2 /nobreak >nul & "),
-            "got: {script}"
-        );
-        // spaces and every path mention ride inside quotes
-        assert!(
-            script.contains(
-                r#"if exist "C:\Program Files\Pulpit\pulpit-desktop.exe" (start "" "C:\Program Files\Pulpit\pulpit-desktop.exe")"#
+fn explain_adb_install_failure(output: &str) -> Option<&'static str> {
+    [
+        (
+            "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+            tr(
+                "The tablet has a Pulpit build signed with a different key (e.g. a developer build). Uninstall the app on the tablet, install again and pair the tablet again.",
+                "Na tablecie jest Pulpit podpisany innym kluczem (np. wersja deweloperska). Odinstaluj aplikację na tablecie, zainstaluj ponownie i sparuj tablet od nowa.",
             ),
-            "got: {script}"
-        );
-        assert!(
-            script.contains(&format!(
-                r#"else if exist "{}" (move /y "{}" "{}" >nul & start "" "{}")"#,
-                staged.display(),
-                staged.display(),
-                exe.display(),
-                exe.display()
-            )),
-            "got: {script}"
-        );
-        assert!(
-            script.contains(&format!(
-                r#"else if exist "{}" (move /y "{}" "{}" >nul"#,
-                old.display(),
-                old.display(),
-                exe.display()
-            )),
-            "got: {script}"
-        );
+        ),
+        (
+            "INSTALL_FAILED_VERSION_DOWNGRADE",
+            tr(
+                "A newer version than the one being installed is already on the tablet. Uninstall the app on the tablet if you want to go back to an older one.",
+                "Na tablecie jest nowsza wersja niż instalowana. Odinstaluj aplikację na tablecie, jeśli chcesz wrócić do starszej.",
+            ),
+        ),
+        (
+            "INSTALL_FAILED_INSUFFICIENT_STORAGE",
+            tr(
+                "There is not enough storage on the tablet to install.",
+                "Na tablecie brakuje miejsca na instalację.",
+            ),
+        ),
+    ]
+    .into_iter()
+    .find(|(code, _)| output.contains(code))
+    .map(|(_, msg)| msg)
+}
+
+fn adb_install(serial: Option<&str>, path: &str) -> Result<String, String> {
+    let mut args = Vec::new();
+    if let Some(s) = serial {
+        args.extend(["-s", s]);
     }
-
-    #[test]
-    fn update_download_verifies_and_swaps() {
-        let dir = std::env::temp_dir().join(format!("pulpit-update-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        let fake_exe = dir.join("pulpit-desktop.exe");
-        let staged = dir.join("updates").join("pulpit-desktop.new");
-        std::fs::write(&fake_exe, b"old-build-bytes").expect("seed exe");
-        std::fs::create_dir_all(staged.parent().unwrap()).expect("staging");
-        std::fs::write(&staged, b"new-build-bytes").expect("seed download");
-
-        // digest check matches the real sha256 of the payload
-        let digest = {
-            use sha2::{Digest, Sha256};
-            hex::encode(Sha256::digest(b"new-build-bytes"))
-        };
-        assert!(sha256_matches(&staged, &digest).expect("hash"));
-        assert!(!sha256_matches(&staged, "deadbeef").expect("hash"));
-
-        // swap: running exe moves to .old, download takes its place
-        apply_update(&fake_exe, &staged).expect("swap");
-        assert_eq!(
-            std::fs::read(dir.join("pulpit-desktop.exe")).expect("new in place"),
-            b"new-build-bytes"
-        );
-        assert_eq!(
-            std::fs::read(dir.join("pulpit-desktop.exe.old")).expect("old aside"),
-            b"old-build-bytes"
-        );
-        // a failed second swap rolls back: no staged file -> rename fails,
-        // and the good exe must survive
-        let _ = std::fs::remove_file(&staged);
-        assert!(apply_update(&fake_exe, &staged).is_err());
-        assert_eq!(
-            std::fs::read(dir.join("pulpit-desktop.exe")).expect("exe intact"),
-            b"new-build-bytes"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn aidev_status_selection_defaults_and_parses() {
-        // absent section: everything detected, summary line on, name rows
-        let sel = aidev_status_selection(&serde_json::Value::Null);
-        assert!(sel.show.is_empty());
-        assert!(sel.summary);
-        assert_eq!(sel.row_style, "name");
-        let raw: serde_json::Value = serde_json::from_str(
-            r#"{"poll_secs":30,"status":{"show":["glm:5h","codex:week"],"summary":false,"row_style":"logo"}}"#,
+    args.extend(["install", "-r", path]);
+    let (ok, text) = run_adb(&args)?;
+    if ok && text.contains("Success") {
+        Ok(text)
+    } else if text.is_empty() {
+        Err(tr(
+            "adb install failed (no output)",
+            "adb install nie powiodł się (brak wyjścia)",
         )
-        .expect("seed json");
-        let sel = aidev_status_selection(&raw);
-        assert_eq!(sel.show, ["glm:5h", "codex:week"]);
-        assert!(!sel.summary);
-        assert_eq!(sel.row_style, "logo");
+        .into())
+    } else if let Some(msg) = explain_adb_install_failure(&text) {
+        Err(format!("{msg}\n\n{text}"))
+    } else {
+        Err(text)
     }
+}
 
-    #[test]
-    fn persist_aidev_status_keeps_provider_keys() {
-        let path =
-            std::env::temp_dir().join(format!("pulpit-aidev-rmw-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        persist_editor_setting(&path, "providers", serde_json::json!({"codex": {}}))
-            .expect("seed providers");
-        persist_editor_setting(
-            &path,
-            "status",
-            serde_json::json!({"show": ["glm:5h"], "summary": false}),
+#[tauri::command]
+async fn adb_install_apk(path: String) -> Result<String, String> {
+    if !path.to_lowercase().ends_with(".apk") {
+        return Err(tr("Choose a .apk file.", "Wybierz plik .apk.").into());
+    }
+    if !Path::new(&path).exists() {
+        return Err(trf!(
+            "The file does not exist: {path}",
+            "Plik nie istnieje: {path}"
+        ));
+    }
+    blocking_try(move || adb_install(None, &path)).await
+}
+
+fn parse_version_name(dumpsys: &str) -> Option<String> {
+    dumpsys
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("versionName="))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_update_url(stored: Option<&str>) -> Option<String> {
+    match stored.map(str::trim) {
+        Some("off") => None,
+        Some(s) if !s.is_empty() => Some(s.to_string()),
+        _ => Some(DEFAULT_UPDATE_URL.to_string()),
+    }
+}
+
+fn update_feed_and_dir(state: &DesktopState) -> Result<(String, PathBuf), String> {
+    let path = state.settings_path()?;
+    let feed = resolve_update_url(
+        read_json_file(path)
+            .get("update_url")
+            .and_then(Value::as_str),
+    )
+    .ok_or_else(|| {
+        tr(
+            "Update checking is disabled (update_url: \"off\").",
+            "Sprawdzanie aktualizacji jest wyłączone (update_url: \"off\").",
         )
-        .expect("write status");
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
-        // the producer's API keys survive the selection write
-        assert_eq!(saved["providers"]["codex"], serde_json::json!({}));
-        assert_eq!(saved["status"]["show"], serde_json::json!(["glm:5h"]));
-        assert_eq!(saved["status"]["summary"], false);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn read_image_data_rejects_files_over_the_cap() {
-        let path =
-            std::env::temp_dir().join(format!("pulpit-image-cap-{}.png", std::process::id()));
-        let file = std::fs::File::create(&path).expect("create temp file");
-        // set_len extends without writing, so the test stays cheap
-        file.set_len(IMAGE_READ_CAP_BYTES + 1).expect("extend");
-        drop(file);
-        let err = read_image_data_blocking(&path.to_string_lossy()).expect_err("must refuse");
-        assert!(err.contains("10 MiB"), "unexpected error: {err}");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn read_image_data_encodes_a_small_image_as_a_data_url() {
-        let path =
-            std::env::temp_dir().join(format!("pulpit-image-small-{}.png", std::process::id()));
-        std::fs::write(&path, b"not-really-png-bytes").expect("write temp file");
-        let url = read_image_data_blocking(&path.to_string_lossy()).expect("must read");
-        assert!(url.starts_with("data:image/png;base64,"), "got: {url}");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn import_rejects_files_over_the_cap_before_reading() {
-        // CORE-09: an oversized pick refuses at the stat - the file is
-        // never read into memory (set_len extends without writing, so
-        // the test stays cheap)
-        let dir = scratch_dir("import-cap");
-        let db = pulpit_db::Db::open_or_create(&dir.join("t.db")).expect("db");
-        let backend = Arc::new(SqlBackend::new(db));
-        let big = dir.join("big.boardjson");
-        let file = std::fs::File::create(&big).expect("create");
-        file.set_len(IMPORT_READ_CAP_BYTES + 1).expect("extend");
-        drop(file);
-        let err = import_boards_blocking(backend, &big.to_string_lossy()).expect_err("must refuse");
-        // locale-independent: both the size and the cap ride in the
-        // message ("... 64 MiB ... 64 MiB" - the file is cap+1 bytes,
-        // which integer-divides back to 64) whichever language is active
-        assert_eq!(err.matches("64 MiB").count(), 2, "unexpected error: {err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// An isolated scratch directory for a test's devices.json.
-    fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("pulpit-desktop-test-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        dir
-    }
-
-    #[test]
-    fn device_listing_omits_token_material() {
-        let dir = scratch_dir("list-devices");
-        let devices = pulpit_v2::DeviceStore::load(dir.join("devices.json")).expect("store");
-        let (device, plaintext) = devices.create("Tablet salon");
-
-        let infos = device_infos(&devices);
-        assert_eq!(infos.len(), 1);
-        assert_eq!(infos[0].id, device.id);
-        assert_eq!(infos[0].name, "Tablet salon");
-        assert!(infos[0].created > 0 && infos[0].last_seen > 0);
-
-        // no token material - neither plaintext nor digest - leaves the
-        // backend for the UI
-        let json = serde_json::to_string(&infos).expect("json");
-        assert!(!json.contains("token"));
-        assert!(!json.contains(&plaintext));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn revoke_teardown_removes_entry_and_closes_its_session() {
-        let dir = scratch_dir("revoke-teardown");
-        let devices = pulpit_v2::DeviceStore::load(dir.join("devices.json")).expect("store");
-        let (device, _token) = devices.create("Tablet salon");
-        let hub = pulpit_v2::V2Hub::new();
-        let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        let session = hub.create(tx);
-        hub.attach(&session);
-        session.set_device(device.clone());
-
-        assert!(revoke_and_teardown(&devices, &hub, &device.id));
-        assert!(devices.list().is_empty(), "the entry is gone");
-        assert!(
-            *session.cancelled().borrow(),
-            "the live session is torn down"
-        );
-        // revoking an unknown id (or the same one twice) is an honest no-op
-        assert!(!revoke_and_teardown(&devices, &hub, &device.id));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        .to_string()
+    })?;
+    Ok((
+        feed,
+        path.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("updates"),
+    ))
 }
 
-/// Take (and clear) a touch-mode toggle that was parked while the
-/// WebView was torn down (DESK-07). Called by the fresh app after its
-/// listeners and boards are up.
+struct UpdateManifest {
+    version: String,
+    url: String,
+    sha256: String,
+    apk: Option<ApkAsset>,
+}
+
+struct ApkAsset {
+    url: String,
+    sha256: String,
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_signed_asset(
+    m: &Value,
+    url: &str,
+    sha_key: &str,
+    https_err: &'static str,
+    missing_sha_err: &'static str,
+    bad_sha_err: &'static str,
+) -> Result<(String, String), String> {
+    if !url.starts_with("https://") {
+        return Err(https_err.into());
+    }
+    let sha = m
+        .get(sha_key)
+        .and_then(Value::as_str)
+        .ok_or(missing_sha_err)?;
+    if !is_sha256_hex(sha) {
+        return Err(bad_sha_err.into());
+    }
+    Ok((url.to_string(), sha.to_string()))
+}
+
+fn parse_update_manifest(text: &str) -> Result<UpdateManifest, String> {
+    let m: Value = serde_json::from_str(text).map_err(|e| {
+        trf!(
+            "The manifest is not valid JSON: {e}",
+            "Manifest nie jest JSON-em: {e}"
+        )
+    })?;
+    let version = m
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or(tr(
+            "The manifest has no \"version\" field.",
+            "Manifest nie ma pola \"version\".",
+        ))?
+        .to_string();
+    let raw_url = m.get("url").and_then(Value::as_str).unwrap_or("");
+    if raw_url.is_empty() {
+        return Err(tr(
+            "The manifest has no \"url\" field.",
+            "Manifest nie ma pola \"url\".",
+        )
+        .into());
+    }
+    let (url, sha256) = parse_signed_asset(
+        &m,
+        raw_url,
+        "sha256",
+        tr(
+            "The update file URL must be HTTPS.",
+            "Adres pliku aktualizacji musi być HTTPS.",
+        ),
+        tr(
+            "The manifest has no \"sha256\" field - without a checksum the install is refused.",
+            "Manifest nie ma pola \"sha256\" - bez sumy kontrolnej odmowa instalacji.",
+        ),
+        tr(
+            "The manifest's \"sha256\" field is not a checksum (64 hex characters).",
+            "Pole \"sha256\" manifestu nie jest sumą kontrolną (64 znaki hex).",
+        ),
+    )?;
+    let apk = match m.get("apk_url").and_then(Value::as_str) {
+        None => None,
+        Some(u) => {
+            let (url, sha256) = parse_signed_asset(
+                &m,
+                u,
+                "apk_sha256",
+                tr("The APK URL must be HTTPS.", "Adres APK musi być HTTPS."),
+                tr(
+                    "The manifest has \"apk_url\" without \"apk_sha256\" - the install is refused.",
+                    "Manifest ma \"apk_url\" bez \"apk_sha256\" - odmowa instalacji.",
+                ),
+                tr(
+                    "The manifest's \"apk_sha256\" field is not a checksum (64 hex characters).",
+                    "Pole \"apk_sha256\" manifestu nie jest sumą kontrolną (64 znaki hex).",
+                ),
+            )?;
+            Some(ApkAsset { url, sha256 })
+        }
+    };
+    Ok(UpdateManifest {
+        version,
+        url,
+        sha256,
+        apk,
+    })
+}
+
+fn fetch_manifest(url: &str) -> Result<UpdateManifest, String> {
+    let mut resp = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .new_agent()
+        .get(url)
+        .call()
+        .map_err(|e| {
+            trf!(
+                "Could not download the manifest: {e}",
+                "Nie udało się pobrać manifestu: {e}"
+            )
+        })?;
+    let text = resp.body_mut().read_to_string().map_err(|e| {
+        trf!(
+            "Could not read the manifest: {e}",
+            "Nie udało się odczytać manifestu: {e}"
+        )
+    })?;
+    parse_update_manifest(&text)
+}
+
+fn version_newer(latest: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> {
+        s.trim()
+            .trim_start_matches('v')
+            .split('.')
+            .map(|p| p.trim().parse().unwrap_or(0))
+            .collect()
+    };
+    let (l, c) = (parse(latest), parse(current));
+    (0..l.len().max(c.len()))
+        .find_map(|i| {
+            let (a, b) = (
+                l.get(i).copied().unwrap_or(0),
+                c.get(i).copied().unwrap_or(0),
+            );
+            (a != b).then_some(a > b)
+        })
+        .unwrap_or(false)
+}
+
 #[tauri::command]
-fn take_pending_touch_toggle() -> bool {
-    PENDING_TOUCH_TOGGLE.swap(false, std::sync::atomic::Ordering::Relaxed)
+async fn check_for_updates(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let (url, _) = update_feed_and_dir(&state)?;
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let m = blocking_try(move || fetch_manifest(url.trim())).await?;
+    Ok(json!({
+        "current": current, "latest": m.version,
+        "update_available": version_newer(&m.version, &current),
+        "url": m.url, "apk_available": m.apk.is_some(),
+    }))
 }
 
-/// The latest operator ask that is still waiting for an answer, for a
-/// WebView that mounted after the ask was emitted. Does not consume it -
-/// the answer still goes through [`resolve_operator_ask`].
+fn download_update(url: &str, dest: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let resp = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(600)))
+        .build()
+        .new_agent()
+        .get(url)
+        .call()
+        .map_err(|e| {
+            trf!(
+                "Could not download the update: {e}",
+                "Nie udało się pobrać aktualizacji: {e}"
+            )
+        })?;
+    let mut body = resp.into_body().into_reader().take(UPDATE_MAX_BYTES + 1);
+    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let written = std::io::copy(&mut body, &mut file)
+        .map_err(|e| trf!("Download interrupted: {e}", "Pobieranie przerwane: {e}"))?;
+    if written > UPDATE_MAX_BYTES {
+        let _ = std::fs::remove_file(dest);
+        return Err(trf!(
+            "The update file is {written} B - above the limit of {UPDATE_MAX_BYTES} B.",
+            "Plik aktualizacji ma {written} B - powyżej limitu {UPDATE_MAX_BYTES} B."
+        ));
+    }
+    Ok(())
+}
+
+fn sha256_matches(path: &Path, expected: &str) -> Result<bool, String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(hex::encode(Sha256::digest(&bytes)).eq_ignore_ascii_case(expected.trim()))
+}
+
+fn download_verified(
+    url: &str,
+    sha256: &str,
+    dest: &Path,
+    bad_sha_msg: &'static str,
+) -> Result<(), String> {
+    let _ = std::fs::remove_file(dest);
+    download_update(url, dest)?;
+    if !sha256_matches(dest, sha256)? {
+        let _ = std::fs::remove_file(dest);
+        return Err(bad_sha_msg.into());
+    }
+    Ok(())
+}
+
+fn apply_update(exe: &Path, downloaded: &Path) -> Result<(), String> {
+    let old = exe.with_extension("exe.old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(exe, &old).map_err(|e| {
+        trf!(
+            "Could not set the old exe aside: {e}",
+            "Nie udało się odłożyć starego exe: {e}"
+        )
+    })?;
+    if let Err(e) = std::fs::rename(downloaded, exe) {
+        let _ = std::fs::rename(&old, exe);
+        return Err(trf!(
+            "Could not swap the file: {e}",
+            "Nie udało się podmienić pliku: {e}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn relaunch_script(exe: &Path, staged: &Path, old: &Path) -> String {
+    let (exe, staged, old) = (
+        exe.to_string_lossy(),
+        staged.to_string_lossy(),
+        old.to_string_lossy(),
+    );
+    format!(
+        "/C timeout /t 2 /nobreak >nul & \
+         if exist \"{exe}\" (start \"\" \"{exe}\") \
+         else if exist \"{staged}\" (move /y \"{staged}\" \"{exe}\" >nul & start \"\" \"{exe}\") \
+         else if exist \"{old}\" (move /y \"{old}\" \"{exe}\" >nul & start \"\" \"{exe}\")"
+    )
+}
+
+#[cfg(not(windows))]
+fn spawn_update_guard(_exe: &Path, _staged: &Path) -> Result<std::process::Child, String> {
+    Err(tr(
+        "Automatic updates work on Windows only",
+        "Automatyczna aktualizacja działa tylko w systemie Windows",
+    )
+    .into())
+}
+
+#[cfg(windows)]
+fn spawn_update_guard(exe: &Path, staged: &Path) -> Result<std::process::Child, String> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("cmd")
+        .raw_arg(relaunch_script(exe, staged, &exe.with_extension("exe.old")))
+        .creation_flags(0x0000_0008 | 0x0800_0000)
+        .spawn()
+        .map_err(|e| {
+            trf!(
+                "Could not schedule the restart: {e}",
+                "Nie udało się zaplanować restartu: {e}"
+            )
+        })
+}
+
 #[tauri::command]
-fn pending_operator_ask() -> Option<serde_json::Value> {
-    pending_asks().lock().expect("asks poisoned").latest()
+async fn install_update(app: AppHandle, state: State<'_, DesktopState>) -> Result<String, String> {
+    let (url, staging_dir) = update_feed_and_dir(&state)?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let msg = blocking_try(move || -> Result<String, String> {
+        let manifest = fetch_manifest(&url)?;
+        let current = env!("CARGO_PKG_VERSION");
+        if !version_newer(&manifest.version, current) {
+            return Err(trf!(
+                "The installed version {current} is up to date (feed: {}).",
+                "Zainstalowana wersja {current} jest aktualna (feed: {}).",
+                manifest.version
+            ));
+        }
+        std::fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
+        let staged = staging_dir.join("pulpit-desktop.new");
+        download_verified(
+            &manifest.url,
+            &manifest.sha256,
+            &staged,
+            tr(
+                "The downloaded file's checksum does not match - the install was aborted.",
+                "Suma kontrolna pobranego pliku się nie zgadza - instalacja przerwana.",
+            ),
+        )?;
+        let mut guard = spawn_update_guard(&exe, &staged)?;
+        match apply_update(&exe, &staged) {
+            Ok(()) => std::mem::forget(guard),
+            Err(e) => {
+                let _ = guard.kill();
+                return Err(e);
+            }
+        }
+        Ok(trf!(
+            "Installed v{}. The app will restart.",
+            "Zainstalowano v{}. Aplikacja uruchomi się ponownie.",
+            manifest.version
+        ))
+    })
+    .await?;
+    spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        app.exit(0);
+    });
+    Ok(msg)
 }
 
-/// The QR payload for pairing, kept separate so the command body stays
-/// thin and the exact `pulpit://` shape is pinned by a test.
-fn pairing_shape(ip: &str, port: u16, code: &str) -> String {
-    format!("pulpit://{ip}:{port}?pair={code}")
+#[tauri::command]
+async fn install_tablet_update(state: State<'_, DesktopState>) -> Result<String, String> {
+    let (url, staging_dir) = update_feed_and_dir(&state)?;
+    blocking_try(move || -> Result<String, String> {
+        let manifest = fetch_manifest(&url)?;
+        let apk = manifest.apk.as_ref().ok_or(tr(
+            "This release has no APK for the tablet.",
+            "Ten release nie zawiera APK dla tabletu.",
+        ))?;
+        let (_, listing) = run_adb(&["devices"])?;
+        let ready: Vec<String> = parse_adb_devices(&listing)
+            .into_iter()
+            .filter(|(_, st)| st == "device")
+            .map(|(s, _)| s)
+            .collect();
+        if ready.is_empty() {
+            return Err(tr(
+                "No tablet in adb (connect it over USB and accept debugging).",
+                "Brak tabletu w adb (podłącz po USB i zaakceptuj debugowanie).",
+            )
+            .into());
+        }
+        let (mut todo, mut lines) = (Vec::new(), Vec::new());
+        for serial in ready {
+            let (_, dump) =
+                run_adb(&["-s", &serial, "shell", "dumpsys", "package", TABLET_PACKAGE])?;
+            match parse_version_name(&dump) {
+                Some(v) if !version_newer(&manifest.version, &v) => {
+                    lines.push(trf!("{serial}: already v{v}", "{serial}: już v{v}"))
+                }
+                _ => todo.push(serial),
+            }
+        }
+        if !todo.is_empty() {
+            std::fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
+            let staged = staging_dir.join(format!("pulpit-{}.apk", manifest.version));
+            download_verified(
+                &apk.url,
+                &apk.sha256,
+                &staged,
+                tr(
+                    "The APK checksum does not match - the install was aborted.",
+                    "Suma kontrolna APK się nie zgadza - instalacja przerwana.",
+                ),
+            )?;
+            let staged_path = staged.to_string_lossy().to_string();
+            for serial in todo {
+                match adb_install(Some(&serial), &staged_path) {
+                    Ok(_) => {
+                        let _ = run_adb(&[
+                            "-s",
+                            &serial,
+                            "shell",
+                            "am",
+                            "start",
+                            "-n",
+                            TABLET_ACTIVITY,
+                        ]);
+                        lines.push(trf!(
+                            "{serial}: installed v{}",
+                            "{serial}: zainstalowano v{}",
+                            manifest.version
+                        ));
+                    }
+                    Err(e) => lines.push(trf!("{serial}: error - {e}", "{serial}: błąd - {e}")),
+                }
+            }
+            let _ = std::fs::remove_file(&staged);
+        }
+        Ok(lines.join("\n"))
+    })
+    .await
 }
+
+// ---- boards, tiles & execution ---------------------------------------------
 
 #[tauri::command]
 async fn list_boards(state: State<'_, DesktopState>) -> Result<Vec<BoardWithButtons>, String> {
     let backend = state.backend()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        // one grouped query for every board's shortcuts (was: one SELECT
-        // per board); boards with no shortcuts get an empty vec
+    blocking(move || {
         let buttons = backend.all_buttons_by_board();
-        Ok(backend
+        backend
             .get_boards()
             .into_iter()
             .map(|board| BoardWithButtons {
                 buttons: buttons.get(&board.id).cloned().unwrap_or_default(),
                 board,
             })
-            .collect())
+            .collect()
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2995,14 +1799,7 @@ async fn create_board(
     height: i64,
 ) -> Result<i64, String> {
     let backend = state.backend()?;
-    // SQLite writes (and the multi-MB image payloads update_button can
-    // carry) run on the blocking pool, not the tauri async workers
-    let id = tauri::async_runtime::spawn_blocking(move || {
-        backend.create_board(&name, &background, width, height)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    let id = blocking_try(move || backend.create_board(&name, &background, width, height)).await?;
     state.broadcaster()?.sync_boards().await;
     state.publish_board_set(id);
     Ok(id)
@@ -3010,12 +1807,8 @@ async fn create_board(
 
 #[tauri::command]
 async fn update_board(state: State<'_, DesktopState>, board: BoardRow) -> Result<(), String> {
-    let backend = state.backend()?;
-    let board_id = board.id;
-    tauri::async_runtime::spawn_blocking(move || backend.update_board(&board))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    let (backend, board_id) = (state.backend()?, board.id);
+    blocking_try(move || backend.update_board(&board)).await?;
     state.broadcaster()?.sync_boards().await;
     state.publish_board_set(board_id);
     Ok(())
@@ -3024,29 +1817,19 @@ async fn update_board(state: State<'_, DesktopState>, board: BoardRow) -> Result
 #[tauri::command]
 async fn delete_board(state: State<'_, DesktopState>, board_id: i64) -> Result<(), String> {
     let backend = state.backend()?;
-    tauri::async_runtime::spawn_blocking(move || backend.delete_board(board_id))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    blocking_try(move || backend.delete_board(board_id)).await?;
     state.broadcaster()?.sync_boards().await;
-    state.publish_v2(vec![pulpit_proto::BoardOp::BoardRemove { board: board_id }]);
+    state.publish_v2(vec![BoardOp::BoardRemove { board: board_id }]);
     Ok(())
 }
 
-/// Sidebar drag & drop: persist a new board order. Legacy clients get the
-/// full `get_shortcuts` broadcast (their only board-list view); v2 tablets
-/// get `board-set` deltas for the boards that actually moved.
 #[tauri::command]
 async fn reorder_boards(
     state: State<'_, DesktopState>,
     ordered_ids: Vec<i64>,
 ) -> Result<(), String> {
     let backend = state.backend()?;
-    let changed =
-        tauri::async_runtime::spawn_blocking(move || backend.reorder_boards(&ordered_ids))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+    let changed = blocking_try(move || backend.reorder_boards(&ordered_ids)).await?;
     state.broadcaster()?.sync_boards().await;
     state.publish_board_set_many(&changed);
     Ok(())
@@ -3062,12 +1845,7 @@ async fn create_button(
     y: i64,
 ) -> Result<i64, String> {
     let backend = state.backend()?;
-    let id = tauri::async_runtime::spawn_blocking(move || {
-        backend.create_button(board_id, &kind, &mode, x, y)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    let id = blocking_try(move || backend.create_button(board_id, &kind, &mode, x, y)).await?;
     state.broadcaster()?.refresh_board(board_id).await;
     state.publish_tile_set(board_id, id);
     Ok(id)
@@ -3075,13 +1853,8 @@ async fn create_button(
 
 #[tauri::command]
 async fn update_button(state: State<'_, DesktopState>, button: ButtonRow) -> Result<(), String> {
-    let backend = state.backend()?;
-    let board_id = button.board_id;
-    let tile_id = button.id;
-    tauri::async_runtime::spawn_blocking(move || backend.update_button(&button))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    let (backend, board_id, tile_id) = (state.backend()?, button.board_id, button.id);
+    blocking_try(move || backend.update_button(&button)).await?;
     state.broadcaster()?.refresh_board(board_id).await;
     state.publish_tile_set(board_id, tile_id);
     Ok(())
@@ -3098,33 +1871,18 @@ async fn move_button(
     h: i64,
 ) -> Result<(), String> {
     let backend = state.backend()?;
-    let prev_board_id = {
-        let backend = backend.clone();
-        tauri::async_runtime::spawn_blocking(move || backend.get_button(id).map(|b| b.board_id))
-            .await
-            .map_err(|e| e.to_string())?
-    };
-
-    let moved_backend = backend.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        moved_backend.move_button_to_board(id, board_id, x, y, w, h)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-
-    if let Some(prev) = prev_board_id {
-        if prev != board_id {
-            if let Ok(broadcaster) = state.broadcaster() {
-                broadcaster.refresh_board(prev).await;
-            }
-            state.publish_v2(vec![pulpit_proto::BoardOp::TileRemove {
-                board: prev,
-                tile: id,
-            }]);
+    let b1 = backend.clone();
+    let prev = blocking(move || b1.get_button(id).map(|b| b.board_id)).await?;
+    blocking_try(move || backend.move_button_to_board(id, board_id, x, y, w, h)).await?;
+    if let Some(prev) = prev.filter(|&p| p != board_id) {
+        if let Ok(br) = state.broadcaster() {
+            br.refresh_board(prev).await;
         }
+        state.publish_v2(vec![BoardOp::TileRemove {
+            board: prev,
+            tile: id,
+        }]);
     }
-
     state.broadcaster()?.refresh_board(board_id).await;
     state.publish_tile_set(board_id, id);
     Ok(())
@@ -3137,12 +1895,9 @@ async fn delete_button(
     board_id: i64,
 ) -> Result<(), String> {
     let backend = state.backend()?;
-    tauri::async_runtime::spawn_blocking(move || backend.delete_button(id))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    blocking_try(move || backend.delete_button(id)).await?;
     state.broadcaster()?.refresh_board(board_id).await;
-    state.publish_v2(vec![pulpit_proto::BoardOp::TileRemove {
+    state.publish_v2(vec![BoardOp::TileRemove {
         board: board_id,
         tile: id,
     }]);
@@ -3152,31 +1907,50 @@ async fn delete_button(
 #[tauri::command]
 async fn clear_board(state: State<'_, DesktopState>, board_id: i64) -> Result<(), String> {
     let backend = state.backend()?;
-    tauri::async_runtime::spawn_blocking(move || backend.clear_board(board_id))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    blocking_try(move || backend.clear_board(board_id)).await?;
     state.broadcaster()?.refresh_board(board_id).await;
-    state.publish_v2(vec![pulpit_proto::BoardOp::TileClear { board: board_id }]);
+    state.publish_v2(vec![BoardOp::TileClear { board: board_id }]);
     Ok(())
 }
 
-/// Touch mode: run the tile locally like the original editor does. A
-/// multiaction `board` step switches the editor's own view via a DOM event.
-#[tauri::command]
-async fn exec_button(
+struct UiSink(
+    AppHandle,
+    tokio::sync::mpsc::UnboundedSender<(pulpit_host::StatusApp, String, String)>,
+);
+
+impl pulpit_actions::EventSink for UiSink {
+    fn change_board(&mut self, board_id: i64) {
+        let _ = self.0.emit("change-board", board_id);
+    }
+    fn app_value(&mut self, key: &str, value: &str) {
+        let _ = self.1.send((
+            pulpit_host::StatusApp::CustomValue,
+            key.into(),
+            value.into(),
+        ));
+    }
+    fn third_party_value(&mut self, key: &str, value: &str) {
+        let _ = self
+            .1
+            .send((pulpit_host::StatusApp::ThirdParty, key.into(), value.into()));
+    }
+}
+
+fn take_exec_error(backend: &SqlBackend) -> Result<(), String> {
+    backend
+        .take_last_spotify_error()
+        .or_else(|| backend.take_last_http_error())
+        .map_or(Ok(()), Err)
+}
+
+async fn run_ui_exec(
     app: AppHandle,
     state: State<'_, DesktopState>,
     id: i64,
+    gesture: Option<String>,
 ) -> Result<(), String> {
-    use pulpit_actions::EventSink;
-
     let backend = state.backend()?;
-    let backend_for_error = backend.clone();
-    // Value pushes from a desktop-originated exec fan out to every
-    // client lane exactly like a tablet-originated exec (CORE-04): the
-    // v2 engine, the legacy APP_CUSTOM_VALUE / THIRD_PARTY_APP
-    // broadcasts and the WebView.
+    let b_err = backend.clone();
     let feed = DesktopFeed {
         app: app.clone(),
         engine: state.v2.as_ref().map(|v2| v2.engine.clone()),
@@ -3185,115 +1959,87 @@ async fn exec_button(
             .clone()
             .ok_or_else(|| "database unavailable".to_string())?,
     };
-    let (tx, mut rx) =
-        tokio::sync::mpsc::unbounded_channel::<(pulpit_host::StatusApp, String, String)>();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        struct UiSink(
-            AppHandle,
-            tokio::sync::mpsc::UnboundedSender<(pulpit_host::StatusApp, String, String)>,
-        );
-        impl EventSink for UiSink {
-            fn change_board(&mut self, board_id: i64) {
-                let _ = self.0.emit("change-board", board_id);
-            }
-            fn app_value(&mut self, key: &str, value: &str) {
-                let _ = self.1.send((
-                    pulpit_host::StatusApp::CustomValue,
-                    key.to_string(),
-                    value.to_string(),
-                ));
-            }
-            fn third_party_value(&mut self, key: &str, value: &str) {
-                let _ = self.1.send((
-                    pulpit_host::StatusApp::ThirdParty,
-                    key.to_string(),
-                    value.to_string(),
-                ));
-            }
-        }
-        // per-tap lookup, inside the blocking closure and image-less
-        // (CORE-02): exec never reads img/img2, and a tap must not
-        // materialize multi-MB base64 columns on an async worker
-        let Some(button) = backend.get_button_meta(id) else {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _ = blocking(move || {
+        let Some(mut button) = backend.get_button_meta(id) else {
             return;
         };
         let mut sink = UiSink(app, tx);
-        // full tap sequence (press-start + release): a lone release-phase
-        // exec never presses `key` tiles (A1)
+        if let Some(g) = gesture {
+            let params: Value = serde_json::from_str(button.options.as_deref().unwrap_or(""))
+                .unwrap_or(Value::Null);
+            if let Some((kind, cmd)) = pulpit_v2::boards::gesture_action_override(&params, &g) {
+                button.kind = kind;
+                if let Some(cmd) = cmd {
+                    button.command = Some(cmd);
+                }
+            }
+            if pulpit_tools::is_tool_action(&button.kind) {
+                backend.exec_gesture(button, &g, &mut sink);
+                return;
+            }
+        }
         backend.exec_tap(button, &mut sink);
     })
     .await;
     while let Ok((app_kind, key, value)) = rx.try_recv() {
-        pulpit_host::push_values(&feed, app_kind, &serde_json::json!({ key: value })).await;
+        pulpit_host::push_values(&feed, app_kind, &json!({ key: value })).await;
     }
-    // Spotify failures (design §3: Premium required / no active device /
-    // needs login) and http-request failures ride the command's own
-    // error -> the editor's existing flash path shows them; other kinds
-    // never record anything.
-    if let Some(message) = backend_for_error.take_last_spotify_error() {
-        return Err(message);
-    }
-    if let Some(message) = backend_for_error.take_last_http_error() {
-        return Err(message);
-    }
-    Ok(())
+    take_exec_error(&b_err)
 }
 
-/// Touch mode slider: forward the 0..1 value to the tile's backend.
+#[tauri::command]
+async fn exec_button(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    id: i64,
+) -> Result<(), String> {
+    run_ui_exec(app, state, id, None).await
+}
+
+#[tauri::command]
+async fn exec_button_gesture(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    id: i64,
+    gesture: String,
+) -> Result<(), String> {
+    run_ui_exec(app, state, id, Some(gesture)).await
+}
+
 #[tauri::command]
 async fn exec_slider(state: State<'_, DesktopState>, id: i64, value: f64) -> Result<(), String> {
     let backend = state.backend()?;
-    let backend_for_error = backend.clone();
-    // same per-event meta read as exec_button (CORE-02); the lookup
-    // rides the blocking closure because slides fire per pointer event
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        let Some(button) = backend.get_button_meta(id) else {
-            return;
-        };
-        backend.slider(button, value);
+    let b_err = backend.clone();
+    let _ = blocking(move || {
+        if let Some(button) = backend.get_button_meta(id) {
+            backend.slider(button, value);
+        }
     })
     .await;
-    // same failure surface as exec_button (spotify slider kinds and the
-    // http-request tile)
-    if let Some(message) = backend_for_error.take_last_spotify_error() {
-        return Err(message);
-    }
-    if let Some(message) = backend_for_error.take_last_http_error() {
-        return Err(message);
-    }
-    Ok(())
+    take_exec_error(&b_err)
 }
 
-/// Active audio output endpoints for the Set Audio Device dialog.
 #[tauri::command]
-async fn list_audio_devices(
-    state: State<'_, DesktopState>,
-) -> Result<Vec<serde_json::Value>, String> {
+async fn list_audio_devices(state: State<'_, DesktopState>) -> Result<Vec<Value>, String> {
     let backend = state.backend()?;
-    let devices = tauri::async_runtime::spawn_blocking(move || backend.speaker_devices())
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(devices
+    Ok(blocking(move || backend.speaker_devices())
+        .await?
         .into_iter()
-        .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+        .map(|(id, name)| json!({ "id": id, "name": name }))
         .collect())
 }
 
-/// Editor-local settings: the touch-mode hotkey, the server port
-/// (`port_locked` when the `PULPIT_PORT` environment variable wins over
-/// the stored value) and the start-minimized choice. Port and
-/// start-minimized apply on the next launch, so both are read back from
-/// editor.json - the launch-time copies in `DesktopState` would make a
-/// saved change look reverted every time Settings reopens.
+// ---- settings, season, pet, aidev, import/export ---------------------------
+
 #[tauri::command]
-async fn get_settings(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+async fn get_settings(state: State<'_, DesktopState>) -> Result<Value, String> {
     let hotkey = state.hotkey.lock().unwrap().clone();
-    let stored: serde_json::Value = state
+    let stored = state
         .settings_path
         .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(serde_json::Value::Null);
+        .map(read_json_file)
+        .unwrap_or(Value::Null);
     Ok(next_launch_settings(
         &hotkey,
         state.port,
@@ -3303,32 +2049,20 @@ async fn get_settings(state: State<'_, DesktopState>) -> Result<serde_json::Valu
     ))
 }
 
-/// The `get_settings` payload. `stored` is editor.json (`None` on a
-/// fallback launch without a settings path - the running values stand).
 fn next_launch_settings(
     hotkey: &str,
     running_port: u16,
     env_port: Option<&str>,
-    stored: Option<&serde_json::Value>,
+    stored: Option<&Value>,
     lang: &str,
-) -> serde_json::Value {
-    let port = match stored {
-        Some(stored) => effective_port(env_port, stored.get("port")),
-        None => running_port,
-    };
-    let start_minimized = stored.is_some_and(|s| stored_flag(s, "start_minimized"));
-    serde_json::json!({
-        "hotkey": hotkey,
-        "port": port,
-        "port_locked": env_port.is_some(),
-        "start_minimized": start_minimized,
-        "lang": lang,
+) -> Value {
+    let port = stored.map_or(running_port, |s| effective_port(env_port, s.get("port")));
+    json!({
+        "hotkey": hotkey, "port": port, "port_locked": env_port.is_some(),
+        "start_minimized": stored.is_some_and(|s| stored_flag(s, "start_minimized")), "lang": lang,
     })
 }
 
-/// Open the data directory (`~/pulpitApp`) or its `logs` folder in the
-/// system file manager (Settings -> About). Only these two targets: the
-/// path never comes from the frontend.
 #[tauri::command]
 fn open_data_dir(logs: bool) -> Result<(), String> {
     let mut dir = pulpit_db::data_dir();
@@ -3339,27 +2073,19 @@ fn open_data_dir(logs: bool) -> Result<(), String> {
     open::that(&dir).map_err(|e| e.to_string())
 }
 
-/// The UI language choice persisted in editor.json: `auto` (follow the
-/// system locale), `pl` or `en`. Anything else - or no file - is `auto`.
-fn stored_lang(path: Option<&std::path::Path>) -> &'static str {
-    let stored: serde_json::Value = path
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(serde_json::Value::Null);
-    match stored.get("lang").and_then(|v| v.as_str()) {
+fn stored_lang(path: Option<&Path>) -> &'static str {
+    match path
+        .map(read_json_file)
+        .unwrap_or(Value::Null)
+        .get("lang")
+        .and_then(Value::as_str)
+    {
         Some("pl") => "pl",
         Some("en") => "en",
         _ => "auto",
     }
 }
 
-/// Persist the UI language choice (Settings -> Language) and mirror the
-/// effective locale to the payload-text layer (`pulpit_i18n`). The
-/// webview switches immediately; this only remembers the choice for the
-/// next launch. `locale` is the RESOLVED locale ("pl" / "en") - the
-/// frontend resolves `auto` because only it knows the system locale -
-/// and the Rust side stores it verbatim (unknown codes fall back to
-/// English inside pulpit-i18n).
 #[tauri::command]
 async fn set_lang(
     state: State<'_, DesktopState>,
@@ -3372,23 +2098,12 @@ async fn set_lang(
     if let Some(locale) = locale.as_deref() {
         pulpit_i18n::set_locale(locale);
     }
-    // The startup report below re-sends the just-read choice on every
-    // launch; skip the rewrite when it matches storage so only a real
-    // change (Settings -> Language) touches editor.json.
     if stored_lang(state.settings_path.as_deref()) == lang.as_str() {
         return Ok(());
     }
-    let path = state
-        .settings_path
-        .as_ref()
-        .ok_or_else(|| "No settings path (fallback launch).".to_string())?;
-    persist_editor_setting(path, "lang", serde_json::json!(lang))
+    persist_editor_setting(state.settings_path()?, "lang", json!(lang))
 }
 
-/// Validate, register and persist a new touch-mode hotkey combo. The new
-/// combo is registered BEFORE the old one is unregistered (012 A4): a
-/// registration failure returns `Err` and leaves the previous hotkey
-/// working, persisted and shown, instead of leaving no hotkey at all.
 #[tauri::command]
 async fn set_touch_mode_hotkey(
     app: AppHandle,
@@ -3396,205 +2111,131 @@ async fn set_touch_mode_hotkey(
     combo: String,
 ) -> Result<(), String> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
-
     let old = state.hotkey.lock().unwrap().clone();
-    match hotkey_plan(&old, &combo)? {
-        HotkeyPlan::Noop => return Ok(()),
-        HotkeyPlan::Register => {}
+    if matches!(hotkey_plan(&old, &combo)?, HotkeyPlan::Noop) {
+        return Ok(());
     }
-
     register_touch_mode_hotkey(&app, &combo)?;
-    if let Ok(old_shortcut) = old.parse::<tauri_plugin_global_shortcut::Shortcut>() {
-        let _ = app.global_shortcut().unregister(old_shortcut);
+    if let Ok(old_sc) = old.parse::<tauri_plugin_global_shortcut::Shortcut>() {
+        let _ = app.global_shortcut().unregister(old_sc);
     }
     *state.hotkey.lock().unwrap() = combo.clone();
-
     if let Some(path) = &state.settings_path {
-        if let Err(e) = persist_editor_setting(path, "hotkey", serde_json::json!(combo)) {
+        if let Err(e) = persist_editor_setting(path, "hotkey", json!(combo)) {
             tracing::warn!(error = %e, "could not persist hotkey");
         }
     }
     Ok(())
 }
 
-/// Read-modify-write a single key of editor.json, preserving every other
-/// key (the file carries both the touch-mode hotkey and the server
-/// port). Atomic like every other JSON config rewrite (012 A5): a crash
-/// mid-write must not tear the file.
-fn persist_editor_setting(
-    path: &std::path::Path,
-    key: &str,
-    value: serde_json::Value,
-) -> Result<(), String> {
-    let mut editor: serde_json::Value = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(serde_json::Value::Null);
+fn persist_editor_setting(path: &Path, key: &str, value: Value) -> Result<(), String> {
+    let mut editor = read_json_file(path);
     if !editor.is_object() {
-        // missing file or a torn/hand-mangled write: start a fresh object
-        editor = serde_json::json!({});
+        editor = json!({});
     }
     editor[key] = value;
     pulpit_db::write_atomic(path, editor.to_string().as_bytes()).map_err(|e| e.to_string())
 }
 
-/// The effective server port: the `PULPIT_PORT` environment variable
-/// wins (side-by-side profiling runs), then the value persisted in
-/// editor.json (Ustawienia -> Serwer), then the stock-client default
-/// 8500. An unparseable or out-of-range value falls through to the next
-/// source instead of failing the launch.
-fn effective_port(env: Option<&str>, stored: Option<&serde_json::Value>) -> u16 {
-    if let Some(p) = env.and_then(|p| p.trim().parse::<u16>().ok()) {
-        if (1024..=65535).contains(&p) {
-            return p;
-        }
+fn effective_port(env: Option<&str>, stored: Option<&Value>) -> u16 {
+    if let Some(p) = env
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| (1024..=65535).contains(p))
+    {
+        return p;
     }
-    let stored = stored
+    stored
         .and_then(|v| {
             v.as_u64()
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
         })
-        .filter(|p| (1024..=65535).contains(p));
-    stored.map_or(8500, |p| p as u16)
+        .filter(|p| (1024..=65535).contains(p))
+        .map_or(8500, |p| p as u16)
 }
 
-/// A tolerant boolean read from editor.json: an absent key, a non-bool
-/// value or a hand-mangled file all mean "off", never a failed launch.
-fn stored_flag(stored: &serde_json::Value, key: &str) -> bool {
-    stored.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+fn stored_flag(stored: &Value, key: &str) -> bool {
+    stored.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// Persist a new server port (Ustawienia -> Serwer). The sockets bind
-/// once at startup and tablets aim at `host:port` explicitly, so a live
-/// rebind would strand them: the value applies on the next launch.
 #[tauri::command]
 async fn set_server_port(state: State<'_, DesktopState>, port: u16) -> Result<(), String> {
     if !(1024..=65535).contains(&port) {
-        return Err(pulpit_i18n::trf!(
+        return Err(trf!(
             "Port {port} is outside the allowed range 1024-65535.",
             "Port {port} jest poza dozwolonym zakresem 1024-65535."
         ));
     }
     if std::env::var_os("PULPIT_PORT").is_some() {
-        return Err(pulpit_i18n::tr(
+        return Err(tr(
             "The PULPIT_PORT environment variable overrides the port and takes precedence.",
             "Port nadpisuje zmienna środowiskowa PULPIT_PORT — ma ona pierwszeństwo.",
         )
-        .to_string());
+        .into());
     }
-    let path = state.settings_path.as_ref().ok_or_else(|| {
-        pulpit_i18n::tr(
-            "No settings path (fallback launch).",
-            "Brak ścieżki ustawień (uruchomienie awaryjne).",
-        )
-        .to_string()
-    })?;
-    persist_editor_setting(path, "port", serde_json::json!(port))
+    persist_editor_setting(state.settings_path()?, "port", json!(port))
 }
 
-/// Persist the start-minimized choice (Ustawienia -> Uruchamianie). Like
-/// the port it applies on the next launch: the window is either created
-/// hidden or not, once, in `setup`.
 #[tauri::command]
 async fn set_start_minimized(state: State<'_, DesktopState>, enable: bool) -> Result<(), String> {
-    let path = state.settings_path.as_ref().ok_or_else(|| {
-        pulpit_i18n::tr(
-            "No settings path (fallback launch).",
-            "Brak ścieżki ustawień (uruchomienie awaryjne).",
-        )
-        .to_string()
-    })?;
-    persist_editor_setting(path, "start_minimized", serde_json::json!(enable))
+    persist_editor_setting(state.settings_path()?, "start_minimized", json!(enable))
 }
 
-/// The desk pet: the current snapshot, for the editor's first paint
-/// (later changes arrive as `pet` custom values like on every client).
 #[tauri::command]
-fn get_pet(state: State<'_, DesktopState>) -> Option<serde_json::Value> {
+fn get_pet(state: State<'_, DesktopState>) -> Option<Value> {
     state.pet.as_ref().and_then(|pet| pet.get())
 }
 
-/// One-time move of a pre-1.11.1 desktop pet (simulated in the webview
-/// and saved to its localStorage) into the backend. Taken only while the
-/// backend pet is a fresh, uncared-for egg; returns whether it was.
 #[tauri::command]
-fn adopt_pet(state: State<'_, DesktopState>, saved: serde_json::Value) -> bool {
+fn adopt_pet(state: State<'_, DesktopState>, saved: Value) -> bool {
     state.pet.as_ref().is_some_and(|pet| pet.adopt(&saved))
 }
 
-/// Christmas mode for the editor chrome: the stored choice and the
-/// season it resolves to today. Live changes (midnight rollover, a mode
-/// switch) also arrive as the `season` custom value; this covers the
-/// first paint, before any push reached the WebView.
 #[tauri::command]
-fn get_season(state: State<'_, DesktopState>) -> serde_json::Value {
+fn get_season(state: State<'_, DesktopState>) -> Value {
     let mode = *state.season.borrow();
-    serde_json::json!({
-        "mode": mode.as_str(),
-        "season": pulpit_season::resolve(mode, pulpit_season::today()).wire_name(),
-    })
+    json!({ "mode": mode.as_str(), "season": pulpit_season::resolve(mode, pulpit_season::today()).wire_name() })
 }
 
-/// Persist the seasonal-theme choice (Settings -> General): `auto`,
-/// `off` or a season's wire name. Applies at once: the season producer
-/// re-pushes to the WebView and to every tablet. Returns the same payload
-/// as `get_season`.
 #[tauri::command]
-async fn set_season(
-    state: State<'_, DesktopState>,
-    mode: String,
-) -> Result<serde_json::Value, String> {
+async fn set_season(state: State<'_, DesktopState>, mode: String) -> Result<Value, String> {
     let parsed = pulpit_season::Mode::from_name(&mode)
         .ok_or_else(|| format!("Unknown season mode: {mode}"))?;
-    if let Some(path) = state.settings_path.as_ref() {
-        persist_editor_setting(
-            path,
-            pulpit_season::SETTING_KEY,
-            serde_json::json!(parsed.as_str()),
-        )?;
+    if let Some(path) = &state.settings_path {
+        persist_editor_setting(path, pulpit_season::SETTING_KEY, json!(parsed.as_str()))?;
     }
     state.season.send_replace(parsed);
     Ok(get_season(state))
 }
 
-/// The `status` section of aidev.json, with the defaults an absent
-/// section implies: no selection (everything detected is shown), the
-/// summary line on, rows identified by name.
 struct AidevSelection {
     show: Vec<String>,
     summary: bool,
     row_style: String,
 }
 
-fn aidev_status_selection(raw: &serde_json::Value) -> AidevSelection {
-    let show = raw
-        .pointer("/status/show")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let summary = raw
-        .pointer("/status/summary")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(true);
-    let row_style = match raw.pointer("/status/row_style").and_then(|s| s.as_str()) {
-        Some("logo") => "logo".to_string(),
-        _ => "name".to_string(),
-    };
+fn aidev_status_selection(raw: &Value) -> AidevSelection {
     AidevSelection {
-        show,
-        summary,
-        row_style,
+        show: raw
+            .pointer("/status/show")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        summary: raw
+            .pointer("/status/summary")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        row_style: match raw.pointer("/status/row_style").and_then(Value::as_str) {
+            Some("logo") => "logo".into(),
+            _ => "name".into(),
+        },
     }
 }
 
-/// Detected plan-limits rows plus the current AI-usage selection
-/// (Ustawienia -> AI usage). `detected` fills up as the producer cycles,
-/// so the checkbox list auto-follows whatever the machine reports.
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct AidevStatusConfig {
     detected: Vec<pulpit_aidev::DetectedRow>,
     show: Vec<String>,
@@ -3604,31 +2245,19 @@ struct AidevStatusConfig {
 
 #[tauri::command]
 async fn aidev_status_config(state: State<'_, DesktopState>) -> Result<AidevStatusConfig, String> {
-    let path = state.aidev_config.clone().ok_or_else(|| {
-        pulpit_i18n::tr("No aidev config path.", "Brak ścieżki konfiguracji aidev.").to_string()
-    })?;
-    // the config read (and any provider detection) is file IO: run it
-    // off the main thread
-    tauri::async_runtime::spawn_blocking(move || {
-        let raw: serde_json::Value = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(serde_json::Value::Null);
-        let selection = aidev_status_selection(&raw);
-        Ok::<AidevStatusConfig, String>(AidevStatusConfig {
+    let path = state.aidev_path()?;
+    blocking(move || {
+        let sel = aidev_status_selection(&read_json_file(&path));
+        AidevStatusConfig {
             detected: pulpit_aidev::detected_rows(),
-            show: selection.show,
-            summary: selection.summary,
-            row_style: selection.row_style,
-        })
+            show: sel.show,
+            summary: sel.summary,
+            row_style: sel.row_style,
+        }
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
-/// Persist the AI-usage tile settings to aidev.json (read-modify-write,
-/// atomic). The producer re-reads the file every cycle, so a change
-/// lands within one poll interval without an app restart.
 #[tauri::command]
 async fn set_aidev_status_config(
     state: State<'_, DesktopState>,
@@ -3636,13 +2265,10 @@ async fn set_aidev_status_config(
     summary: bool,
     row_style: String,
 ) -> Result<(), String> {
-    let path = state.aidev_config.clone().ok_or_else(|| {
-        pulpit_i18n::tr("No aidev config path.", "Brak ścieżki konfiguracji aidev.").to_string()
-    })?;
     persist_editor_setting(
-        &path,
+        &state.aidev_path()?,
         "status",
-        serde_json::json!({ "show": show, "summary": summary, "row_style": row_style }),
+        json!({ "show": show, "summary": summary, "row_style": row_style }),
     )
 }
 
@@ -3653,41 +2279,25 @@ async fn export_boards(
     path: String,
 ) -> Result<(), String> {
     let backend = state.backend()?;
-    // serialize + write can each walk multi-MB image payloads: keep
-    // both off the async workers
-    tauri::async_runtime::spawn_blocking(move || {
+    blocking_try(move || {
         let data = backend.export_boards(&ids).map_err(|e| e.to_string())?;
         let json = serde_json::to_string(&data).map_err(|e| e.to_string())?;
         std::fs::write(&path, json).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
-/// Hard cap on a `.boardjson` import (CORE-09): the path comes from the
-/// frontend, so a giant file must be rejected before it is read and
-/// parsed into memory - the board/tile count bounds only fire after the
-/// parse. 64 MiB is far above what the 100-board/1024-tile caps allow
-/// an honest export to weigh.
-const IMPORT_READ_CAP_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Read, parse and import a `.boardjson` file written by this editor or
-/// the original app. Split out of the command so the size-cap behavior
-/// is testable without a Tauri app; runs on the blocking pool.
 fn import_boards_blocking(backend: Arc<SqlBackend>, path: &str) -> Result<Vec<i64>, String> {
-    // stat first: an oversized file rejects before a single byte is read
+    use std::io::Read as _;
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > IMPORT_READ_CAP_BYTES {
-        return Err(pulpit_i18n::trf!(
+        return Err(trf!(
             "The import file is {} MiB - the limit is {} MiB.",
             "Plik importu ma {} MiB - limit to {} MiB.",
             meta.len() / (1024 * 1024),
             IMPORT_READ_CAP_BYTES / (1024 * 1024)
         ));
     }
-    // take() bounds the read itself: a file that grows between the stat
-    // and the read still cannot pull more than cap+1 bytes in
-    use std::io::Read as _;
     let mut content = String::new();
     std::fs::File::open(path)
         .map_err(|e| e.to_string())?
@@ -3695,173 +2305,118 @@ fn import_boards_blocking(backend: Arc<SqlBackend>, path: &str) -> Result<Vec<i6
         .read_to_string(&mut content)
         .map_err(|e| e.to_string())?;
     if content.len() as u64 > IMPORT_READ_CAP_BYTES {
-        return Err(pulpit_i18n::tr(
+        return Err(tr(
             "The import file exceeds the 64 MiB limit.",
             "Plik importu przekracza limit 64 MiB.",
         )
-        .to_string());
+        .into());
     }
-    let boards: Vec<serde_json::Value> =
-        serde_json::from_str(&content).map_err(|e| e.to_string())?;
+    let boards: Vec<Value> = serde_json::from_str(&content).map_err(|e| e.to_string())?;
     backend.import_boards(&boards).map_err(|e| e.to_string())
 }
 
-/// Read and import a `.boardjson` file written by this editor or the
-/// original app.
 #[tauri::command]
 async fn import_boards(state: State<'_, DesktopState>, path: String) -> Result<Vec<i64>, String> {
     let backend = state.backend()?;
-    let ids = tauri::async_runtime::spawn_blocking(move || import_boards_blocking(backend, &path))
-        .await
-        .map_err(|e| e.to_string())??;
+    let ids = blocking_try(move || import_boards_blocking(backend, &path)).await?;
     state.broadcaster()?.sync_boards().await;
-    for id in ids.iter().copied() {
+    for &id in &ids {
         state.publish_board_set(id);
     }
     Ok(ids)
 }
 
-// ---- Spotify (Ustawienia; design round 4 §2 + §5) ---------------------------
+// ---- Spotify, Media, OBS, Assets, Discord, Voicemeeter ---------------------
 
-/// How long the editor's playlist picker list may be reused.
-const SPOTIFY_PLAYLISTS_CACHE: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Spotify state for the settings panel: what is configured, who is
-/// logged in and the redirect URI the user's own Spotify app must
-/// register (fixed port, design §2).
 #[tauri::command]
-fn spotify_status(state: State<'_, DesktopState>) -> serde_json::Value {
+fn spotify_status(state: State<'_, DesktopState>) -> Value {
     let Some(spotify) = &state.spotify else {
-        return serde_json::json!({
-            "configured": false,
-            "redirectUri": pulpit_spotify::REDIRECT_URI,
-        });
+        return json!({ "configured": false, "redirectUri": pulpit_spotify::REDIRECT_URI });
     };
-    let config = spotify.config();
-    serde_json::json!({
-        "configured": true,
-        "clientId": config.client_id,
-        "loggedIn": config.has_login() && !spotify.needs_login(),
-        "user": config.user,
-        "product": config.product,
-        "redirectUri": pulpit_spotify::REDIRECT_URI,
+    let c = spotify.config();
+    json!({
+        "configured": true, "clientId": c.client_id, "loggedIn": c.has_login() && !spotify.needs_login(),
+        "user": c.user, "product": c.product, "redirectUri": pulpit_spotify::REDIRECT_URI,
     })
 }
 
-/// Store the user's own Spotify app client id (BYO, design §2). The live
-/// handle re-reads it, so a login right after pasting uses the new id.
 #[tauri::command]
 async fn spotify_set_client_id(
     state: State<'_, DesktopState>,
     client_id: String,
 ) -> Result<(), String> {
-    let path = state.spotify_path.clone().ok_or_else(|| {
-        pulpit_i18n::tr("No spotify.json path.", "Brak ścieżki spotify.json.").to_string()
-    })?;
-    let client_id = client_id.trim().to_string();
-    // file IO off the main thread
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut config = pulpit_spotify::SpotifyConfig::load(&path).map_err(|e| e.to_string())?;
-        config.client_id = client_id;
-        config.save(&path).map_err(|e| e.to_string())
+    let (path, client_id) = (state.spotify_path()?, client_id.trim().to_string());
+    blocking_try(move || {
+        let mut cfg = pulpit_spotify::SpotifyConfig::load(&path).map_err(|e| e.to_string())?;
+        cfg.client_id = client_id;
+        cfg.save(&path).map_err(|e| e.to_string())
     })
-    .await
-    .map_err(|e| e.to_string())??;
-    if let Some(spotify) = &state.spotify {
-        spotify.reload().map_err(|e| e.to_string())?;
+    .await?;
+    if let Some(sp) = &state.spotify {
+        sp.reload().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-/// Full PKCE login (design §2). Blocking (browser + loopback callback
-/// wait, up to 5 min) on the blocking pool; resolves when the callback
-/// lands or the crate gives up. A busy 127.0.0.1:8502 fails here with
-/// the crate's clear error - the redirect URI is registered exactly, so
-/// there is no port fallback.
 #[tauri::command]
-async fn spotify_login(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+async fn spotify_login(state: State<'_, DesktopState>) -> Result<Value, String> {
     let spotify = state.spotify.clone().ok_or_else(|| {
-        pulpit_i18n::tr(
+        tr(
             "Spotify is disabled - spotify.json is corrupted.",
             "Spotify wyłączony - spotify.json jest uszkodzony.",
         )
         .to_string()
     })?;
-    let path = state.spotify_path.clone().ok_or_else(|| {
-        pulpit_i18n::tr("No spotify.json path.", "Brak ścieżki spotify.json.").to_string()
-    })?;
+    let path = state.spotify_path()?;
     let client_id = spotify.config().client_id;
     if client_id.trim().is_empty() {
-        return Err(pulpit_i18n::tr(
+        return Err(tr(
             "Paste your Spotify app's Client ID first.",
             "Wklej najpierw Client ID swojej aplikacji Spotify.",
         )
         .into());
     }
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let config = blocking_try(move || {
         pulpit_spotify::login(&client_id, |url| {
             if let Err(e) = open::that(url) {
                 tracing::warn!(error = %e, "could not open the browser for the Spotify login");
             }
         })
     })
-    .await
-    .map_err(|e| e.to_string())?;
-    let config = result.map_err(|e| e.to_string())?;
+    .await?;
     config.save(&path).map_err(|e| e.to_string())?;
     spotify.reload().map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "loggedIn": true,
-        "user": config.user,
-        "product": config.product,
-    }))
+    Ok(json!({ "loggedIn": true, "user": config.user, "product": config.product }))
 }
 
-/// Logout: delete the tokens, keep the client id (design §2).
 #[tauri::command]
 async fn spotify_logout(state: State<'_, DesktopState>) -> Result<(), String> {
-    let path = state.spotify_path.clone().ok_or_else(|| {
-        pulpit_i18n::tr("No spotify.json path.", "Brak ścieżki spotify.json.").to_string()
-    })?;
-    tauri::async_runtime::spawn_blocking(move || {
-        pulpit_spotify::logout(&path).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    if let Some(spotify) = &state.spotify {
-        spotify.reload().map_err(|e| e.to_string())?;
+    let path = state.spotify_path()?;
+    blocking_try(move || pulpit_spotify::logout(&path)).await?;
+    if let Some(sp) = &state.spotify {
+        sp.reload().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-/// The user's playlists for the editor picker, paged by the crate and
-/// cached here for 60 s (design §5). Errors are NOT cached - a transient
-/// API failure retries on the next dialog open.
 #[tauri::command]
 async fn spotify_playlists(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<pulpit_spotify::Playlist>, String> {
-    let Some(spotify) = state.spotify.clone() else {
-        return Err(pulpit_i18n::tr("Spotify is disabled.", "Spotify wyłączony.").into());
-    };
-    {
-        let cache = state.spotify_playlists.lock().unwrap();
-        if let Some((at, list)) = cache.as_ref() {
-            if at.elapsed() < SPOTIFY_PLAYLISTS_CACHE {
-                return Ok(list.clone());
-            }
+    let spotify = state
+        .spotify
+        .clone()
+        .ok_or_else(|| tr("Spotify is disabled.", "Spotify wyłączony.").to_string())?;
+    if let Some((at, list)) = state.spotify_playlists.lock().unwrap().as_ref() {
+        if at.elapsed() < SPOTIFY_PLAYLISTS_CACHE {
+            return Ok(list.clone());
         }
     }
-    let list = tauri::async_runtime::spawn_blocking(move || {
-        spotify.playlists().map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    *state.spotify_playlists.lock().unwrap() = Some((std::time::Instant::now(), list.clone()));
+    let list = blocking_try(move || spotify.playlists()).await?;
+    *state.spotify_playlists.lock().unwrap() = Some((Instant::now(), list.clone()));
     Ok(list)
 }
 
-/// Active Spotify Connect devices for the editor picker.
 #[tauri::command]
 async fn spotify_devices(
     state: State<'_, DesktopState>,
@@ -3869,143 +2424,33 @@ async fn spotify_devices(
     let spotify = state
         .spotify
         .clone()
-        .ok_or_else(|| pulpit_i18n::tr("Spotify is disabled.", "Spotify wyłączony.").to_string())?;
-    tauri::async_runtime::spawn_blocking(move || spotify.devices().map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string())?
+        .ok_or_else(|| tr("Spotify is disabled.", "Spotify wyłączony.").to_string())?;
+    blocking_try(move || spotify.devices()).await
 }
 
-/// Touch mode gesture execution: run a tile's action for a detected
-/// gesture ("long-press" / "double-tap" / "swipe-left" / "swipe-right").
-/// An editor-configured `gesture_actions` override in the options JSON
-/// replaces the tile's kind/command for that gesture; without one the
-/// gesture fires the tile's own action, like the v2 interaction path.
-#[tauri::command]
-async fn exec_button_gesture(
-    app: AppHandle,
-    state: State<'_, DesktopState>,
-    id: i64,
-    gesture: String,
-) -> Result<(), String> {
-    use pulpit_actions::EventSink;
-
-    let backend = state.backend()?;
-    let backend_for_error = backend.clone();
-    let feed = DesktopFeed {
-        app: app.clone(),
-        engine: state.v2.as_ref().map(|v2| v2.engine.clone()),
-        hub: state
-            .hub
-            .clone()
-            .ok_or_else(|| "database unavailable".to_string())?,
-    };
-    let (tx, mut rx) =
-        tokio::sync::mpsc::unbounded_channel::<(pulpit_host::StatusApp, String, String)>();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        struct UiSink(
-            AppHandle,
-            tokio::sync::mpsc::UnboundedSender<(pulpit_host::StatusApp, String, String)>,
-        );
-        impl EventSink for UiSink {
-            fn change_board(&mut self, board_id: i64) {
-                let _ = self.0.emit("change-board", board_id);
-            }
-            fn app_value(&mut self, key: &str, value: &str) {
-                let _ = self.1.send((
-                    pulpit_host::StatusApp::CustomValue,
-                    key.to_string(),
-                    value.to_string(),
-                ));
-            }
-            fn third_party_value(&mut self, key: &str, value: &str) {
-                let _ = self.1.send((
-                    pulpit_host::StatusApp::ThirdParty,
-                    key.to_string(),
-                    value.to_string(),
-                ));
-            }
-        }
-        // per-tap lookup, inside the blocking closure and image-less
-        // (CORE-02), like exec_button: a gesture exec never reads img/img2
-        let Some(mut button) = backend.get_button_meta(id) else {
-            return;
-        };
-        // an editor-configured `gesture_actions` override replaces the
-        // kind/command per field (same helper the v2 interaction handler
-        // uses, so a gesture cannot diverge between tablet and desktop
-        // touch mode); without one the tile's own action fires
-        let params: serde_json::Value =
-            serde_json::from_str(button.options.as_deref().unwrap_or(""))
-                .unwrap_or(serde_json::Value::Null);
-        if let Some((kind, command)) = pulpit_v2::boards::gesture_action_override(&params, &gesture)
-        {
-            button.kind = kind;
-            if let Some(command) = command {
-                button.command = Some(command);
-            }
-        }
-        let mut sink = UiSink(app, tx);
-        // tool tiles carry per-gesture semantics (start/pause, reset) in
-        // the backend; every other kind executes like a desktop tap, so
-        // held keys press and release instead of sticking down
-        if pulpit_tools::is_tool_action(&button.kind) {
-            backend.exec_gesture(button, &gesture, &mut sink);
-        } else {
-            backend.exec_tap(button, &mut sink);
-        }
-    })
-    .await;
-    while let Ok((app_kind, key, value)) = rx.try_recv() {
-        pulpit_host::push_values(&feed, app_kind, &serde_json::json!({ key: value })).await;
-    }
-    if let Some(message) = backend_for_error.take_last_spotify_error() {
-        return Err(message);
-    }
-    if let Some(message) = backend_for_error.take_last_http_error() {
-        return Err(message);
-    }
-    Ok(())
-}
-
-/// Friendly names of the live system-media (SMTC) sessions for the
-/// editor's "Aplikacja" picker on the media tiles. WinRT calls block:
-/// like the Spotify pickers, this runs on the blocking pool.
 #[tauri::command]
 async fn media_sessions() -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        pulpit_os::media::list_sessions().map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    blocking_try(pulpit_os::media::list_sessions).await
 }
 
-// ---- OBS Studio (Ustawienia; round 5) ---------------------------------------
-
-/// OBS connection state for the settings panel: enabled, live connection
-/// outcome (connected / auth failed / unreachable), the OBS version once
-/// identified, and whether a password is stored (never the value).
 #[tauri::command]
-async fn obs_status(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
-    let obs = state
-        .obs
-        .as_ref()
-        .ok_or_else(|| pulpit_i18n::tr("OBS is disabled.", "OBS wyłączony.").to_string())?;
-    let status = obs.status().await;
-    Ok(serde_json::json!({
-        "enabled": status.enabled,
-        "connected": status.connected,
-        "authFailed": status.auth_failed,
-        "version": status.version,
-        "host": status.host,
-        "port": status.port,
-        "hasPassword": status.has_password,
+async fn obs_status(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let s = state.obs()?.status().await;
+    Ok(json!({
+        "enabled": s.enabled, "connected": s.connected, "authFailed": s.auth_failed,
+        "version": s.version, "host": s.host, "port": s.port, "hasPassword": s.has_password,
     }))
 }
 
-/// Persist and apply the OBS settings (obs.json, written atomically);
-/// the connection worker reconnects - or parks - without an app
-/// restart. Password handling: `None` keeps the stored one (the editor
-/// never receives it back), an empty string clears it, text replaces it.
+fn obs_host_or_default(host: &str) -> String {
+    let h = host.trim();
+    if h.is_empty() {
+        "127.0.0.1".into()
+    } else {
+        h.into()
+    }
+}
+
 #[tauri::command]
 async fn obs_apply_config(
     state: State<'_, DesktopState>,
@@ -4014,65 +2459,37 @@ async fn obs_apply_config(
     port: u16,
     password: Option<String>,
 ) -> Result<(), String> {
-    let obs = state
-        .obs
-        .as_ref()
-        .ok_or_else(|| pulpit_i18n::tr("OBS is disabled.", "OBS wyłączony.").to_string())?;
-    let mut config = obs.config_async().await;
-    config.enabled = enabled;
-    let host = host.trim().to_string();
-    config.host = if host.is_empty() {
-        "127.0.0.1".to_string()
-    } else {
-        host
-    };
-    config.port = port;
-    match password {
-        None => {}
-        Some(p) if p.is_empty() => config.password = None,
-        Some(p) => config.password = Some(p),
+    let obs = state.obs()?;
+    let mut cfg = obs.config_async().await;
+    cfg.enabled = enabled;
+    cfg.host = obs_host_or_default(&host);
+    cfg.port = port;
+    if let Some(p) = password {
+        cfg.password = (!p.is_empty()).then_some(p);
     }
-    obs.apply_config(config).await
+    obs.apply_config(cfg).await
 }
 
-/// One-shot connect + auth probe for "Testuj połączenie": reads what the
-/// form holds right now, independent of the stored config. Returns the
-/// OBS websocket version on success.
 #[tauri::command]
 async fn obs_test_connection(
     host: String,
     port: u16,
     password: Option<String>,
 ) -> Result<String, String> {
-    let config = pulpit_obs::ObsConfig {
+    pulpit_obs::Obs::test_connection(&pulpit_obs::ObsConfig {
         enabled: false,
-        host: if host.trim().is_empty() {
-            "127.0.0.1".to_string()
-        } else {
-            host.trim().to_string()
-        },
+        host: obs_host_or_default(&host),
         port,
         password: password.filter(|p| !p.is_empty()),
-    };
-    pulpit_obs::Obs::test_connection(&config).await
+    })
+    .await
 }
 
-/// Scene / source / input / filter names for the tile dialog's OBS
-/// pickers; empty lists while OBS is offline, so the fields fall back
-/// to free text.
 #[tauri::command]
 async fn obs_choices(state: State<'_, DesktopState>) -> Result<pulpit_obs::ObsChoices, String> {
-    let obs = state
-        .obs
-        .as_ref()
-        .ok_or_else(|| pulpit_i18n::tr("OBS is disabled.", "OBS wyłączony.").to_string())?;
-    Ok(obs.choices().await)
+    Ok(state.obs()?.choices().await)
 }
 
-/// One stored asset as a data URL for the WebView (the desktop TileCell
-/// resolves `spotify-now-playing` art this way; the spotify-art lane
-/// memoizes the result per hash). Reads like [`read_image_data`]: file
-/// IO + base64 on the blocking pool.
 #[tauri::command]
 async fn asset_data_url(state: State<'_, DesktopState>, hash: String) -> Result<String, String> {
     if !pulpit_v2::is_valid_hash(&hash) {
@@ -4083,71 +2500,54 @@ async fn asset_data_url(state: State<'_, DesktopState>, hash: String) -> Result<
         .as_ref()
         .map(|v2| v2.assets.clone())
         .ok_or_else(|| "protocol v2 unavailable".to_string())?;
-    use base64::Engine as _;
-    tauri::async_runtime::spawn_blocking(move || {
+    blocking_try(move || {
         let bytes = assets
             .get(&hash)
             .ok_or_else(|| "unknown asset".to_string())?;
-        let mime = assets
-            .content_type(&hash)
-            .unwrap_or("application/octet-stream");
-        Ok(format!(
-            "data:{mime};base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(bytes)
+        Ok::<_, String>(encode_data_url(
+            assets
+                .content_type(&hash)
+                .unwrap_or("application/octet-stream"),
+            &bytes,
         ))
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
-// ---- Discord & Voicemeeter (integ) -----------------------------------------
-//
-// Settings UI for the two native integrations. Saving hot-swaps the
-// backend config in place (SqlBackend::swap_discord_config / vm_set_override)
-// so no app restart is needed; the headless server picks the same file up
-// through the mtime re-read on its next action. Commands return redacted
-// values only - the client secret never travels back to the UI.
-
-/// The shared settings.json path a backend was built with (the UI writes
-/// the same file both surfaces read).
-fn integ_settings_path(backend: &SqlBackend) -> std::path::PathBuf {
+fn integ_settings_path(backend: &SqlBackend) -> PathBuf {
     backend
         .discord_settings_path()
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .unwrap_or_else(|| pulpit_db::data_dir().join("settings.json"))
 }
 
-/// Redacted Discord status for the settings panel: the secret is reported
-/// as a boolean, never echoed. The probe opens a throwaway RPC connection
-/// (up to ~1.5 s), so it runs on the blocking pool.
+fn reload_discord_config(backend: &SqlBackend, path: &Path) {
+    let val = read_json_file(path);
+    if !val.is_null() {
+        backend.swap_discord_config(pulpit_discord::DiscordConfig::from_settings(&val));
+    }
+}
+
 #[tauri::command]
-async fn discord_status(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
-    let backend = state.backend()?;
-    let config = backend.get_discord_config().unwrap_or_default();
-    let has_secret = !config.client_secret.trim().is_empty();
-    let client_id = config.client_id.clone();
-    let status =
-        tauri::async_runtime::spawn_blocking(move || pulpit_discord::probe_status(&config))
-            .await
-            .map_err(|e| e.to_string())?;
-    // the panel words the state itself (in the UI language); only the
-    // raw error message travels as text
-    let (status_type, username, error): (&str, Option<String>, Option<String>) = match status {
-        pulpit_discord::DiscordStatus::NotConfigured => ("not_configured", None, None),
-        pulpit_discord::DiscordStatus::NotRunning => ("not_running", None, None),
-        pulpit_discord::DiscordStatus::NeedsAuth => ("needs_auth", None, None),
-        pulpit_discord::DiscordStatus::Connected { username } => {
-            ("connected", Some(username), None)
-        }
-        pulpit_discord::DiscordStatus::Error { message } => ("error", None, Some(message)),
-    };
-    Ok(serde_json::json!({
-        "configured": !client_id.is_empty(),
-        "clientId": client_id,
-        "hasSecret": has_secret,
-        "statusType": status_type,
-        "username": username,
-        "error": error,
+async fn discord_status(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let config = state.backend()?.get_discord_config().unwrap_or_default();
+    let (has_secret, client_id) = (
+        !config.client_secret.trim().is_empty(),
+        config.client_id.clone(),
+    );
+    let (status_type, username, error) =
+        match blocking(move || pulpit_discord::probe_status(&config)).await? {
+            pulpit_discord::DiscordStatus::NotConfigured => ("not_configured", None, None),
+            pulpit_discord::DiscordStatus::NotRunning => ("not_running", None, None),
+            pulpit_discord::DiscordStatus::NeedsAuth => ("needs_auth", None, None),
+            pulpit_discord::DiscordStatus::Connected { username } => {
+                ("connected", Some(username), None)
+            }
+            pulpit_discord::DiscordStatus::Error { message } => ("error", None, Some(message)),
+        };
+    Ok(json!({
+        "configured": !client_id.is_empty(), "clientId": client_id, "hasSecret": has_secret,
+        "statusType": status_type, "username": username, "error": error,
     }))
 }
 
@@ -4159,165 +2559,113 @@ async fn discord_save_config(
 ) -> Result<(), String> {
     let backend = state.backend()?;
     let path = integ_settings_path(&backend);
-
-    let client_id_trimmed = client_id.trim().to_string();
-    let client_secret_trimmed = client_secret.trim().to_string();
-
-    // the UI never echoes the stored secret: an empty input with a secret
-    // already saved means "keep it", not "erase it"
+    let (cid, sec) = (
+        client_id.trim().to_string(),
+        client_secret.trim().to_string(),
+    );
     let has_secret = backend
         .get_discord_config()
-        .map(|c| !c.client_secret.trim().is_empty())
-        .unwrap_or(false);
-    let secret_arg = if client_secret_trimmed.is_empty() && has_secret {
-        None
-    } else {
-        Some(client_secret_trimmed)
-    };
-
-    let path_clone = path.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        pulpit_discord::save_config(&path_clone, &client_id_trimmed, secret_arg.as_deref()).map_err(
-            |e| {
-                pulpit_i18n::trf!(
-                    "Could not save the Discord config: {e}",
-                    "Nie udało się zapisać konfiguracji Discorda: {e}"
-                )
-            },
-        )
+        .is_some_and(|c| !c.client_secret.trim().is_empty());
+    let secret_arg = (!(sec.is_empty() && has_secret)).then_some(sec);
+    let path_c = path.clone();
+    blocking_try(move || {
+        pulpit_discord::save_config(&path_c, &cid, secret_arg.as_deref()).map_err(|e| {
+            trf!(
+                "Could not save the Discord config: {e}",
+                "Nie udało się zapisać konfiguracji Discorda: {e}"
+            )
+        })
     })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    // hot reload: swap the backend's config so the next discord action
-    // (or status probe) uses the fresh credentials without a restart
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(val) = serde_json::from_str(&raw) {
-            let fresh = pulpit_discord::DiscordConfig::from_settings(&val);
-            backend.swap_discord_config(fresh);
-        }
-    }
+    .await?;
+    reload_discord_config(&backend, &path);
     Ok(())
 }
 
 #[tauri::command]
-async fn discord_authorize(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+async fn discord_authorize(state: State<'_, DesktopState>) -> Result<Value, String> {
     let backend = state.backend()?;
     let config = backend.get_discord_config().ok_or_else(|| {
-        pulpit_i18n::tr(
+        tr(
             "Configure the Client ID and Client Secret first.",
             "Najpierw skonfiguruj Client ID i Client Secret.",
         )
         .to_string()
     })?;
     if config.client_id.trim().is_empty() || config.client_secret.trim().is_empty() {
-        return Err(pulpit_i18n::tr(
+        return Err(tr(
             "Enter and save the Client ID and Client Secret.",
             "Wprowadź i zapisz Client ID oraz Client Secret.",
         )
         .into());
     }
     let path = integ_settings_path(&backend);
-
-    // the user approves inside the Discord client; the RPC popup gets a
-    // minute before the flow gives up
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let tokens = tauri::async_runtime::spawn_blocking(move || {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let tokens = blocking_try(move || {
         pulpit_discord::authorize(&config, deadline).map_err(|e| match e {
             pulpit_discord::DiscordError::NotRunning => {
-                pulpit_i18n::tr("Discord is not running.", "Discord nie działa.").to_string()
+                tr("Discord is not running.", "Discord nie działa.").into()
             }
-            pulpit_discord::DiscordError::AuthCancelled => pulpit_i18n::tr(
+            pulpit_discord::DiscordError::AuthCancelled => tr(
                 "Authorization was cancelled in the Discord app.",
                 "Anulowano autoryzację w aplikacji Discord.",
             )
-            .to_string(),
+            .into(),
             pulpit_discord::DiscordError::AuthRejected => {
-                pulpit_i18n::tr("Authorization was rejected.", "Odrzucono autoryzację.").to_string()
+                tr("Authorization was rejected.", "Odrzucono autoryzację.").into()
             }
-            other => pulpit_i18n::trf!("Authorization error: {other}", "Błąd autoryzacji: {other}"),
+            other => trf!("Authorization error: {other}", "Błąd autoryzacji: {other}"),
         })
     })
-    .await
-    .map_err(|e| e.to_string())??;
-
+    .await?;
     pulpit_discord::save_tokens(&path, &tokens).map_err(|e| {
-        pulpit_i18n::trf!(
+        trf!(
             "Could not save the tokens: {e}",
             "Nie udało się zapisać tokenów: {e}"
         )
     })?;
-
-    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    let fresh = pulpit_discord::DiscordConfig::from_settings(&val);
+    let fresh = pulpit_discord::DiscordConfig::from_settings(
+        &serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?,
+    );
     backend.swap_discord_config(fresh.clone());
-
-    // confirm the fresh tokens actually connect and grab the display name
-    // (probe opens its own short-lived session; the keep-alive client is
-    // rebuilt lazily on the next action)
-    let username = tauri::async_runtime::spawn_blocking(move || {
-        // from_settings just wrote these fields, so the Option is Some in
-        // practice; a default degrades to username = None, not a panic
-        match pulpit_discord::probe_status(&fresh.unwrap_or_default()) {
-            pulpit_discord::DiscordStatus::Connected { username } => Some(username),
-            _ => None,
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    Ok(serde_json::json!({
-        "statusType": "connected",
-        "username": username,
-    }))
+    let username =
+        blocking(
+            move || match pulpit_discord::probe_status(&fresh.unwrap_or_default()) {
+                pulpit_discord::DiscordStatus::Connected { username } => Some(username),
+                _ => None,
+            },
+        )
+        .await?;
+    Ok(json!({ "statusType": "connected", "username": username }))
 }
 
 #[tauri::command]
 async fn discord_disconnect(state: State<'_, DesktopState>) -> Result<(), String> {
     let backend = state.backend()?;
     let path = integ_settings_path(&backend);
-
-    let path_clone = path.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        pulpit_discord::clear_tokens(&path_clone).map_err(|e| {
-            pulpit_i18n::trf!(
+    let path_c = path.clone();
+    blocking_try(move || {
+        pulpit_discord::clear_tokens(&path_c).map_err(|e| {
+            trf!(
                 "Could not clear the tokens: {e}",
                 "Nie udało się wyczyścić tokenów: {e}"
             )
         })
     })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    // keep id + secret, drop only the tokens; swap so the backend stops
-    // using the revoked access token immediately
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(val) = serde_json::from_str(&raw) {
-            let fresh = pulpit_discord::DiscordConfig::from_settings(&val);
-            backend.swap_discord_config(fresh);
-        }
-    }
+    .await?;
+    reload_discord_config(&backend, &path);
     Ok(())
 }
 
-/// Whether Voicemeeter can exist on this platform. Unlike
-/// [`vm_status`] this touches nothing (no DLL, no login), so the UI
-/// may ask at startup.
 #[tauri::command]
 fn vm_supported() -> bool {
     pulpit_vm::SUPPORTED
 }
 
-/// Voicemeeter status for the settings panel. The first query opens and
-/// logs into the remote DLL (its login starts Voicemeeter when the app is
-/// closed), so this runs on the blocking pool like every other FFI call.
 #[tauri::command]
 async fn vm_status(state: State<'_, DesktopState>) -> Result<pulpit_vm::VoicemeeterStatus, String> {
     let backend = state.backend()?;
-    tauri::async_runtime::spawn_blocking(move || backend.vm_status())
-        .await
-        .map_err(|e| e.to_string())
+    blocking(move || backend.vm_status()).await
 }
 
 #[tauri::command]
@@ -4327,64 +2675,403 @@ async fn vm_set_dll_override(
 ) -> Result<(), String> {
     let backend = state.backend()?;
     let settings_path = integ_settings_path(&backend);
-
-    // an empty string clears the override again
     let clean = path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-
-    let clean_clone = clean.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        pulpit_vm::save_dll_override(&settings_path, clean_clone.as_deref()).map_err(|e| {
-            pulpit_i18n::trf!(
+    let clean_c = clean.clone();
+    blocking_try(move || {
+        pulpit_vm::save_dll_override(&settings_path, clean_c.as_deref()).map_err(|e| {
+            trf!(
                 "Could not save the Voicemeeter override: {e}",
                 "Nie udało się zapisać override Voicemeeter: {e}"
             )
         })
     })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    // hot reload: swap the DLL the backend will open next; only an actual
-    // change drops the live session (VoicemeeterState::set_override_path)
-    backend.vm_set_override(clean.map(std::path::PathBuf::from));
-    tauri::async_runtime::spawn_blocking(move || backend.vm_reconnect())
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    .await?;
+    backend.vm_set_override(clean.map(PathBuf::from));
+    blocking_try(move || backend.vm_reconnect()).await
 }
 
 #[tauri::command]
 async fn vm_reconnect(state: State<'_, DesktopState>) -> Result<(), String> {
     let backend = state.backend()?;
-    tauri::async_runtime::spawn_blocking(move || backend.vm_reconnect())
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    blocking_try(move || backend.vm_reconnect()).await
 }
 
 #[tauri::command]
 async fn vm_run(state: State<'_, DesktopState>, vm_type: Option<i32>) -> Result<(), String> {
     let backend = state.backend()?;
-    tauri::async_runtime::spawn_blocking(move || backend.vm_run(vm_type))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    blocking_try(move || backend.vm_run(vm_type)).await
 }
 
-/// Strip/bus labels for the tile-editor dropdowns. Never connects on its
-/// own: without a live session it returns empty lists and the editor falls
-/// back to the static catalog indices.
 #[tauri::command]
-async fn vm_devices(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+async fn vm_devices(state: State<'_, DesktopState>) -> Result<Value, String> {
     let backend = state.backend()?;
-    let (strips, buses) = tauri::async_runtime::spawn_blocking(move || backend.vm_devices())
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "strips": strips,
-        "buses": buses,
-    }))
+    let (strips, buses) = blocking(move || backend.vm_devices()).await?;
+    Ok(json!({ "strips": strips, "buses": buses }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("pulpit-desktop-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn shell_command(script: &str) -> std::process::Command {
+        #[cfg(unix)]
+        let (bin, flag) = ("sh", "-c");
+        #[cfg(windows)]
+        let (bin, flag) = ("cmd", "/C");
+        let mut c = std::process::Command::new(bin);
+        c.arg(flag).arg(script);
+        c
+    }
+
+    #[test]
+    fn qr_pairing_hotkey_window_and_asks() {
+        let url = qr_data_url("192.168.0.97").expect("qr");
+        let b64 = url
+            .strip_prefix("data:image/svg+xml;base64,")
+            .expect("prefix");
+        let svg = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(svg.contains("<svg") && svg.contains("viewBox"));
+        assert!(qr_data_url(&"x".repeat(4000)).is_none());
+
+        assert_eq!(
+            pairing_shape("192.168.0.97", 8500, "ABCD2345"),
+            "pulpit://192.168.0.97:8500?pair=ABCD2345"
+        );
+        let msg = pulpit_v2::pair_minted_message();
+        assert!(msg.contains("code suppressed in logs") && !msg.contains("{code}"));
+        assert_eq!(pulpit_v2::PAIR_CODE_TTL.as_secs(), 300);
+
+        assert!(hotkey_plan("Ctrl+Alt+D", "Not+A+Combo").is_err());
+        assert!(matches!(
+            hotkey_plan("Ctrl+Alt+D", "Ctrl+Alt+D"),
+            Ok(HotkeyPlan::Noop)
+        ));
+        for old in ["Ctrl+Alt+D", "hand-edited junk", ""] {
+            assert!(matches!(
+                hotkey_plan(old, "Ctrl+Alt+P"),
+                Ok(HotkeyPlan::Register)
+            ));
+        }
+        assert!(is_window_shown_state(true, false));
+        assert!(
+            !is_window_shown_state(true, true)
+                && !is_window_shown_state(false, false)
+                && !is_window_shown_state(false, true)
+        );
+
+        let mut asks = PendingAsks::default();
+        let (tx_a, _ra) = std::sync::mpsc::channel();
+        let (tx_b, _rb) = std::sync::mpsc::channel();
+        asks.park("a", tx_a, json!({ "id": "a" }));
+        assert!(asks.take("nope").is_none());
+        assert_eq!(asks.latest(), Some(json!({ "id": "a" })));
+        asks.park("b", tx_b, json!({ "id": "b" }));
+        assert_eq!(asks.latest(), Some(json!({ "id": "b" })));
+        assert!(asks.take("a").is_some());
+        assert_eq!(asks.latest(), Some(json!({ "id": "b" })));
+        assert!(asks.take("b").is_some() && asks.latest().is_none());
+    }
+
+    #[test]
+    fn settings_port_flags_and_aidev_persistence() {
+        let stored = json!(8555);
+        assert_eq!(effective_port(Some("9000"), Some(&stored)), 9000);
+        assert_eq!(effective_port(None, Some(&stored)), 8555);
+        assert_eq!(effective_port(None, None), 8500);
+        assert_eq!(effective_port(None, Some(&json!("8555"))), 8555);
+        for bad in [json!(70000), json!(80), json!("not-a-port")] {
+            assert_eq!(effective_port(None, Some(&bad)), 8500);
+        }
+        assert_eq!(effective_port(Some("nope"), Some(&json!(70000))), 8500);
+
+        assert!(stored_flag(
+            &json!({"start_minimized": true}),
+            "start_minimized"
+        ));
+        for v in [json!({"start_minimized": "yes"}), json!({}), Value::Null] {
+            assert!(!stored_flag(&v, "start_minimized"));
+        }
+
+        let cfg = json!({"port": 9100, "start_minimized": true});
+        let v = next_launch_settings("Ctrl+Alt+D", 8500, None, Some(&cfg), "auto");
+        assert_eq!(
+            (&v["port"], &v["start_minimized"], &v["port_locked"]),
+            (&json!(9100), &json!(true), &json!(false))
+        );
+        let v = next_launch_settings("X", 9000, Some("9000"), Some(&cfg), "pl");
+        assert_eq!(
+            (&v["port"], &v["port_locked"]),
+            (&json!(9000), &json!(true))
+        );
+        let v = next_launch_settings("X", 8600, None, None, "en");
+        assert_eq!(
+            (&v["port"], &v["start_minimized"]),
+            (&json!(8600), &json!(false))
+        );
+
+        let dir = scratch_dir("settings");
+        let p = dir.join("editor.json");
+        persist_editor_setting(&p, "port", json!(8555)).unwrap();
+        persist_editor_setting(&p, "hotkey", json!("Ctrl+Alt+X")).unwrap();
+        let saved = read_json_file(&p);
+        assert_eq!(
+            (&saved["port"], &saved["hotkey"]),
+            (&json!(8555), &json!("Ctrl+Alt+X"))
+        );
+        std::fs::write(&p, b"null").unwrap();
+        persist_editor_setting(&p, "port", json!(8600)).unwrap();
+        assert_eq!(read_json_file(&p)["port"], 8600);
+
+        let sel = aidev_status_selection(&Value::Null);
+        assert!(sel.show.is_empty() && sel.summary && sel.row_style == "name");
+        let sel = aidev_status_selection(
+            &json!({"status":{"show":["glm:5h","codex:week"],"summary":false,"row_style":"logo"}}),
+        );
+        assert_eq!(
+            (sel.show, sel.summary, sel.row_style),
+            (
+                vec!["glm:5h".into(), "codex:week".into()],
+                false,
+                "logo".into()
+            )
+        );
+        let ap = dir.join("aidev.json");
+        persist_editor_setting(&ap, "providers", json!({"codex": {}})).unwrap();
+        persist_editor_setting(&ap, "status", json!({"show": ["glm:5h"], "summary": false}))
+            .unwrap();
+        let saved = read_json_file(&ap);
+        assert_eq!(
+            (&saved["providers"]["codex"], &saved["status"]["show"]),
+            (&json!({}), &json!(["glm:5h"]))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_manifests_adb_and_relaunch_script() {
+        assert!(DEFAULT_UPDATE_URL.contains("/TymekTM/Pulpit/"));
+        assert_eq!(
+            resolve_update_url(None).as_deref(),
+            Some(DEFAULT_UPDATE_URL)
+        );
+        assert_eq!(
+            resolve_update_url(Some("  ")).as_deref(),
+            Some(DEFAULT_UPDATE_URL)
+        );
+        assert_eq!(resolve_update_url(Some("off")), None);
+        assert_eq!(
+            resolve_update_url(Some(" https://example.com/feed.json ")).as_deref(),
+            Some("https://example.com/feed.json")
+        );
+
+        for (a, b, want) in [
+            ("0.2.0", "0.1.2", true),
+            ("v0.2.0", "0.1.9", true),
+            ("0.10.0", "0.9.9", true),
+            ("0.1.2", "0.1.2", false),
+            ("0.1.1", "0.1.2", false),
+            ("garbage", "0.1.2", false),
+        ] {
+            assert_eq!(version_newer(a, b), want);
+        }
+
+        let d = "a".repeat(64);
+        let m = parse_update_manifest(&format!(
+            r#"{{"version":"1.3.0","url":"https://x/y.exe","sha256":"{d}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                m.version.as_str(),
+                m.url.as_str(),
+                m.sha256.as_str(),
+                m.apk.is_none()
+            ),
+            ("1.3.0", "https://x/y.exe", d.as_str(), true)
+        );
+        for bad in [
+            r#"{"version":"1.3.0"}"#.into(),
+            r#"{"version":"1.3.0","url":"http://x/y.exe"}"#.into(),
+            r#"{"version":"1.3.0","url":"https://x/y.exe"}"#.into(),
+            r#"{"version":"1.3.0","url":"https://x/y.exe","sha256":"abc"}"#.into(),
+            format!(
+                r#"{{"version":"1.3.0","url":"https://x/y.exe","sha256":"{}"}}"#,
+                "z".repeat(64)
+            ),
+            format!(
+                r#"{{"version":"1.3.0","url":"https://x/y.exe","sha256":"{d}","apk_url":"https://x/p.apk"}}"#
+            ),
+            format!(
+                r#"{{"version":"1.3.0","url":"https://x/y.exe","sha256":"{d}","apk_url":"https://x/p.apk","apk_sha256":"abc"}}"#
+            ),
+            format!(
+                r#"{{"version":"1.3.0","url":"https://x/y.exe","sha256":"{d}","apk_url":"http://x/p.apk","apk_sha256":"{d}"}}"#
+            ),
+        ] {
+            assert!(parse_update_manifest(&bad).is_err(), "should fail: {bad}");
+        }
+        let apk = parse_update_manifest(&format!(
+            r#"{{"version":"1.3.0","url":"https://x/y.exe","sha256":"{d}","apk_url":"https://x/p.apk","apk_sha256":"{d}"}}"#
+        ))
+        .unwrap()
+        .apk
+        .unwrap();
+        assert_eq!(
+            (apk.url.as_str(), apk.sha256.as_str()),
+            ("https://x/p.apk", d.as_str())
+        );
+
+        for code in [
+            "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+            "INSTALL_FAILED_VERSION_DOWNGRADE",
+            "INSTALL_FAILED_INSUFFICIENT_STORAGE",
+        ] {
+            assert!(explain_adb_install_failure(&format!("Failure [{code}]"))
+                .is_some_and(|s| !s.is_empty()));
+        }
+        assert!(
+            explain_adb_install_failure("Failure [INSTALL_PARSE_FAILED_NO_CERTIFICATES]").is_none()
+        );
+        assert!(explain_adb_install_failure("").is_none());
+        assert_eq!(
+            parse_adb_devices("* daemon started\nList of devices attached\nR52T1234ABC\tdevice\n192.168.0.5:5555\toffline\n"),
+            vec![("R52T1234ABC".into(), "device".into()), ("192.168.0.5:5555".into(), "offline".into())]
+        );
+        assert_eq!(
+            parse_version_name("  versionName=1.5.2\n").as_deref(),
+            Some("1.5.2")
+        );
+        assert_eq!(parse_version_name("Unable to find package"), None);
+
+        let (exe, staged, old) = (
+            Path::new(r"C:\Program Files\Pulpit\pulpit-desktop.exe"),
+            Path::new(r"C:\Users\T\AppData\pulpitApp\updates\pulpit-desktop.new"),
+            Path::new(r"C:\Program Files\Pulpit\pulpit-desktop.exe.old"),
+        );
+        let script = relaunch_script(exe, staged, old);
+        assert!(script.starts_with("/C timeout /t 2 /nobreak >nul & "));
+        assert!(script.contains(r#"if exist "C:\Program Files\Pulpit\pulpit-desktop.exe" (start "" "C:\Program Files\Pulpit\pulpit-desktop.exe")"#));
+        assert!(script.contains(&format!(
+            r#"else if exist "{}" (move /y "{}" "{}" >nul & start "" "{}")"#,
+            staged.display(),
+            staged.display(),
+            exe.display(),
+            exe.display()
+        )));
+        assert!(script.contains(&format!(
+            r#"else if exist "{}" (move /y "{}" "{}" >nul"#,
+            old.display(),
+            old.display(),
+            exe.display()
+        )));
+    }
+
+    #[test]
+    fn output_timeout_update_swap_caps_and_devices() {
+        let (st, out, err) = output_with_timeout(shell_command("echo hi"), Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert!(st.success() && String::from_utf8_lossy(&out).contains("hi") && err.is_empty());
+
+        #[cfg(unix)]
+        let slow = "sleep 5";
+        #[cfg(windows)]
+        let slow = "ping -n 6 127.0.0.1 >NUL";
+        let t0 = Instant::now();
+        assert!(
+            output_with_timeout(shell_command(slow), Duration::from_millis(200))
+                .unwrap()
+                .is_none()
+        );
+        assert!(t0.elapsed() < Duration::from_secs(3));
+
+        let dir = scratch_dir("swap-and-caps");
+        let (exe, staged) = (
+            dir.join("pulpit-desktop.exe"),
+            dir.join("updates/pulpit-desktop.new"),
+        );
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"old-build-bytes").unwrap();
+        std::fs::write(&staged, b"new-build-bytes").unwrap();
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(b"new-build-bytes"));
+        assert!(
+            sha256_matches(&staged, &digest).unwrap()
+                && !sha256_matches(&staged, "deadbeef").unwrap()
+        );
+        apply_update(&exe, &staged).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new-build-bytes");
+        assert_eq!(
+            std::fs::read(dir.join("pulpit-desktop.exe.old")).unwrap(),
+            b"old-build-bytes"
+        );
+        assert!(apply_update(&exe, &staged).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new-build-bytes");
+
+        let big_img = dir.join("big.png");
+        std::fs::File::create(&big_img)
+            .unwrap()
+            .set_len(IMAGE_READ_CAP_BYTES + 1)
+            .unwrap();
+        assert!(read_image_data_blocking(&big_img.to_string_lossy())
+            .unwrap_err()
+            .contains("10 MiB"));
+        let small_img = dir.join("small.png");
+        std::fs::write(&small_img, b"not-really-png").unwrap();
+        assert!(read_image_data_blocking(&small_img.to_string_lossy())
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        let db = pulpit_db::Db::open_or_create(&dir.join("t.db")).unwrap();
+        let big_imp = dir.join("big.boardjson");
+        std::fs::File::create(&big_imp)
+            .unwrap()
+            .set_len(IMPORT_READ_CAP_BYTES + 1)
+            .unwrap();
+        let err = import_boards_blocking(Arc::new(SqlBackend::new(db)), &big_imp.to_string_lossy())
+            .unwrap_err();
+        assert_eq!(err.matches("64 MiB").count(), 2);
+
+        let devices = pulpit_v2::DeviceStore::load(dir.join("devices.json")).unwrap();
+        let (device, plaintext) = devices.create("Tablet salon");
+        let infos = device_infos(&devices);
+        let json = serde_json::to_string(&infos).unwrap();
+        assert_eq!(
+            (infos.len(), &infos[0].id, infos[0].name.as_str()),
+            (1, &device.id, "Tablet salon")
+        );
+        assert!(
+            infos[0].created > 0
+                && infos[0].last_seen > 0
+                && !json.contains("token")
+                && !json.contains(&plaintext)
+        );
+
+        let hub = pulpit_v2::V2Hub::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let session = hub.create(tx);
+        hub.attach(&session);
+        session.set_device(device.clone());
+        assert!(revoke_and_teardown(&devices, &hub, &device.id));
+        assert!(devices.list().is_empty() && *session.cancelled().borrow());
+        assert!(!revoke_and_teardown(&devices, &hub, &device.id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

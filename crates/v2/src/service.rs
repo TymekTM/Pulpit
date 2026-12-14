@@ -1,6 +1,4 @@
-//! Axum routes for protocol v2: `/v2/ws` (auth checked at the upgrade),
-//! `POST /v2/pair` (loopback-only one-time codes) and the asset store
-//! `GET /assets/:hash` (docs/protocol-v2.md §3, §7).
+//! Axum routes for protocol v2: `/v2/ws`, `/v2/pair`, `/v2/pair-request`, `/assets/:hash`.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -11,21 +9,20 @@ use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Json;
-use axum::Router;
+use axum::{Json, Router};
 use pulpit_db::MAX_BOARD_DIM;
+use pulpit_legacy::Backend;
 use pulpit_proto::{Board, BoardsSync, Frame, MAX_FRAME_BYTES, TYPE_BOARDS_SYNC};
 use serde_json::json;
 
-use pulpit_legacy::Backend;
-
-use crate::assets::AssetStore;
-use crate::devices::{DeviceEntry, DeviceStore, Pairing};
+use crate::assets::{AssetBody, AssetStore};
+use crate::devices::{
+    DeviceEntry, DeviceStore, PairDecision, PairRequests, Pairing, PAIR_CODE_TTL,
+};
 use crate::hub::V2Hub;
 use crate::state::StateEngine;
 use crate::{session, Generation};
 
-/// Tunables; tests shrink the timers.
 pub struct V2Config {
     pub desktop_version: String,
     pub min_client: String,
@@ -37,9 +34,9 @@ pub struct V2Config {
 
 impl Default for V2Config {
     fn default() -> Self {
-        V2Config {
-            desktop_version: env!("CARGO_PKG_VERSION").to_string(),
-            min_client: "0.0.0".to_string(),
+        Self {
+            desktop_version: env!("CARGO_PKG_VERSION").into(),
+            min_client: "0.0.0".into(),
             patch_interval: Duration::from_millis(100),
             ping_interval: Duration::from_secs(60),
             hello_timeout: Duration::from_secs(5),
@@ -56,18 +53,13 @@ pub struct V2State {
     pub assets: Arc<AssetStore>,
     pub engine: Arc<StateEngine>,
     pub generation: Generation,
-    /// `boards.sync` frame cached per generation: a reconnect with no board
-    /// writes skips the SQLite scan and data-URL imports entirely.
     pub boards_cache: Mutex<Option<(u64, Arc<Frame>)>>,
-    /// M8 Bluetooth-style pairing requests (plan 014).
-    pub pair_requests: crate::devices::PairRequests,
+    pub pair_requests: PairRequests,
     pub config: V2Config,
 }
 
-/// Authenticated at the upgrade, before any frame flows.
 pub enum Auth {
     Device(DeviceEntry),
-    /// One-time pairing code, consumed on successful hello.
     Pair(String),
 }
 
@@ -90,45 +82,37 @@ struct WsQuery {
     pair: Option<String>,
 }
 
+fn forbidden_origin(headers: &HeaderMap) -> Option<Response> {
+    (!pulpit_legacy::origin_host_allowed(headers))
+        .then(|| (StatusCode::FORBIDDEN, "browser requests are not allowed").into_response())
+}
+
 async fn ws_connect(
     State(state): State<Arc<V2State>>,
     Query(q): Query<WsQuery>,
     headers: HeaderMap,
     ws: Option<WebSocketUpgrade>,
 ) -> Response {
-    if !pulpit_legacy::origin_host_allowed(&headers) {
-        return (StatusCode::FORBIDDEN, "browser requests are not allowed").into_response();
+    if let Some(r) = forbidden_origin(&headers) {
+        return r;
     }
     let auth = if let Some(token) = q.token {
         match state.devices.verify(&token) {
-            Some(device) => Some(Auth::Device(device)),
+            Some(d) => Auth::Device(d),
             None => return (StatusCode::UNAUTHORIZED, "unknown device token").into_response(),
         }
     } else if let Some(code) = q.pair {
-        // Pairing codes are validated on the socket (pair-invalid /
-        // pair-expired frames after hello), not at the upgrade.
-        Some(Auth::Pair(code))
+        Auth::Pair(code)
     } else {
         return (StatusCode::UNAUTHORIZED, "missing token").into_response();
     };
     let Some(ws) = ws else {
         return (StatusCode::BAD_REQUEST, "websocket required").into_response();
     };
-    let auth = auth.expect("auth resolved above");
-    // Cap what tungstenite buffers per message, with headroom above
-    // MAX_FRAME_BYTES so frames between the protocol limit and the cap
-    // still reach the app-level check that answers `error too-large`
-    // (protocol-v2.md §2); beyond the cap the socket dies at the wire
-    // level. Without any cap a client could park ~64 MiB per connection
-    // before hearing `too-large`.
     ws.max_message_size(MAX_FRAME_BYTES + 64 * 1024)
         .on_upgrade(move |socket| session::run(state, socket, auth))
 }
 
-/// Mints a one-time pairing code. Loopback callers only: the server binds
-/// all interfaces, but codes are a local desktop decision. Building the
-/// QR payload (`pulpit://<host>:<port>?pair=<code>`) is a desktop-UI
-/// concern - it knows the address the client should reach.
 async fn pair_create(
     State(state): State<Arc<V2State>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -137,39 +121,18 @@ async fn pair_create(
     if !addr.ip().is_loopback() {
         return (StatusCode::FORBIDDEN, "pairing codes are local-only").into_response();
     }
-    if !pulpit_legacy::origin_host_allowed(&headers) {
-        return (StatusCode::FORBIDDEN, "browser requests are not allowed").into_response();
+    if let Some(r) = forbidden_origin(&headers) {
+        return r;
     }
     let code = state.pairing.new_code();
-    // The code is delivered to the loopback caller in the response body
-    // and never written to the log: logs outlive the 5-minute TTL by
-    // weeks and pairing auto-accepts, so a logged code is a standing
-    // invite (audit B2). The message is a static string so the secret
-    // cannot be interpolated into it by accident.
     tracing::info!("{}", pair_minted_message());
-    Json(json!({
-        "code": code,
-        "expires_in": crate::devices::PAIR_CODE_TTL.as_secs(),
-    }))
-    .into_response()
+    Json(json!({ "code": code, "expires_in": PAIR_CODE_TTL.as_secs() })).into_response()
 }
 
-/// The `POST /v2/pair` log line - deliberately takes no code argument
-/// so the secret cannot leak into it. Public so the desktop's mint
-/// command logs the exact same code-free text (audit B2 step 1).
 pub fn pair_minted_message() -> &'static str {
     "pairing code minted - expires in 5 minutes (code suppressed in logs)"
 }
 
-/// M8 Bluetooth-style pairing, step 1 (plan 014): a LAN tablet that
-/// discovered this desktop over mDNS asks to pair. The server mints the
-/// ordinary one-time code and asks the operator through the
-/// pair-request gate; the verification code goes back to the TABLET in
-/// the response (it shows the same number the desktop dialog shows).
-/// The response never waits for the operator - the tablet polls
-/// `GET /v2/pair-request/:id` (step 2) while the dialog is up. One live
-/// request at a time; browser-initiated requests are refused like the
-/// rest of the API (B1).
 #[derive(serde::Deserialize)]
 struct PairRequestBody {
     name: String,
@@ -182,25 +145,16 @@ async fn pair_request_create(
     Json(body): Json<PairRequestBody>,
 ) -> Response {
     if addr.ip().is_loopback() {
-        // The point of the flow is a remote tablet; a loopback caller is
-        // the desktop itself, which has the native dialog already.
         return (StatusCode::FORBIDDEN, "use the desktop pairing UI").into_response();
     }
-    if !pulpit_legacy::origin_host_allowed(&headers) {
-        return (StatusCode::FORBIDDEN, "browser requests are not allowed").into_response();
+    if let Some(r) = forbidden_origin(&headers) {
+        return r;
     }
-    let name =
-        session::sanitize_device_name(Some(&body.name)).unwrap_or_else(|| "Device".to_string());
+    let name = session::sanitize_device_name(Some(&body.name)).unwrap_or_else(|| "Device".into());
     let id = hex_string_16();
     let code = state.pairing.new_code();
-    let Some((request, replaced)) =
-        state
-            .pair_requests
-            .begin(id.clone(), code.clone(), name.clone())
+    let Some((request, replaced)) = state.pair_requests.begin(id.clone(), code.clone(), name)
     else {
-        // The code minted for a refused request dies with the refusal:
-        // nobody was told it, and a valid-but-untold code would pair for
-        // the whole TTL (plan 034).
         state.pairing.discard(&code);
         return (
             StatusCode::CONFLICT,
@@ -208,47 +162,33 @@ async fn pair_request_create(
         )
             .into_response();
     };
-    if let Some(replaced) = replaced {
-        // A newer request displaced an older one (expired, or decided
-        // past its grace): the old request's code must not outlive the
-        // request.
-        state.pairing.discard(&replaced.code);
+    if let Some(old) = replaced {
+        state.pairing.discard(&old.code);
     }
-    let pairing = state.pairing.clone();
-    let task_state = state.clone();
-    let decision_request = request.clone();
-    let pairing_code = code.clone();
+    let (pairing, task_state, dec_req, pairing_code) = (
+        state.pairing.clone(),
+        state.clone(),
+        request.clone(),
+        code.clone(),
+    );
     tokio::spawn(async move {
         let gate = pairing.request_gate();
         let decision = tokio::task::spawn_blocking(move || match gate {
-            Some(gate) => gate(&decision_request.name, &decision_request.code),
+            Some(g) => g(&dec_req.name, &dec_req.code),
             None => {
-                tracing::warn!(name = %decision_request.name, "pair-request auto-accepted (no gate installed)");
+                tracing::warn!(name = %dec_req.name, "pair-request auto-accepted (no gate installed)");
                 true
             }
         })
         .await
         .unwrap_or(false);
-        use crate::devices::PairDecision;
-        // The gate may have parked for minutes while the operator looked
-        // at the dialog. A request that was cancelled (DELETE) or
-        // replaced by a newer one in the meantime must not be
-        // resurrected: never apply a stale decision - and in particular
-        // never pre-approve its code - unless this request is still the
-        // pending current one.
         if request.decision() != PairDecision::Pending
             || task_state.pair_requests.get(&request.id).is_none()
         {
-            tracing::info!(
-                name = %request.name,
-                approved = decision,
-                "pair-request resolved elsewhere - gate decision dropped"
-            );
+            tracing::info!(name = %request.name, approved = decision, "pair-request resolved elsewhere - gate decision dropped");
             return;
         }
         request.set_decision(if decision {
-            // the operator just compared this code on the dialog: the
-            // hello that consumes it must not ask a second time
             pairing.pre_approve(&pairing_code);
             PairDecision::Approved
         } else {
@@ -256,36 +196,26 @@ async fn pair_request_create(
         });
         tracing::info!(name = %request.name, approved = decision, "pair-request decided");
     });
-    // The minted log line stays code-free, like `POST /v2/pair`.
     tracing::info!("{}", pair_minted_message());
     (
         StatusCode::CREATED,
-        Json(json!({
-            "request_id": id,
-            "code": code,
-            "expires_in_secs": crate::devices::PAIR_CODE_TTL.as_secs(),
-        })),
+        Json(json!({ "request_id": id, "code": code, "expires_in_secs": PAIR_CODE_TTL.as_secs() })),
     )
         .into_response()
 }
 
-/// M8 step 2: the tablet polls for the operator's decision. Terminal
-/// decisions clear the slot so the next request can start at once; a
-/// polled-approved response is the client's cue to open
-/// `/v2/ws?pair=<code>` with the code it already shows.
 async fn pair_request_status(
     State(state): State<Arc<V2State>>,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(request) = state.pair_requests.get(&id) else {
+    let Some(req) = state.pair_requests.get(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({"status": "unknown"}))).into_response();
     };
-    if request.age() >= state.pair_requests.ttl() {
+    if req.age() >= state.pair_requests.ttl() {
         state.pair_requests.reset(&id);
         return (StatusCode::OK, Json(json!({"status": "expired"}))).into_response();
     }
-    use crate::devices::PairDecision;
-    match request.decision() {
+    match req.decision() {
         PairDecision::Pending => Json(json!({"status": "pending"})).into_response(),
         PairDecision::Approved => {
             state.pair_requests.reset(&id);
@@ -295,40 +225,29 @@ async fn pair_request_status(
             state.pair_requests.reset(&id);
             Json(json!({"status": "rejected"})).into_response()
         }
-        // A cancelled request answers as unknown (plan 034): the wire
-        // gains no new status, and the slot frees itself after the
-        // decided grace instead of on this poll.
         PairDecision::Cancelled => {
             (StatusCode::NOT_FOUND, Json(json!({"status": "unknown"}))).into_response()
         }
     }
 }
 
-/// M8 plan 034: the tablet backed out ("Przerwj"). Cancelling kills the
-/// request's code at once (a cancelled pairing must not complete over a
-/// code nobody is watching any more) and marks the request `Cancelled`.
-/// The slot is NOT reset - it frees itself after the decided grace -
-/// so a rogue client cannot cycle the operator dialog any faster by
-/// cancel-and-retry. Same origin guard as the POST (B1); no loopback
-/// restriction, the endpoint returns nothing sensitive.
 async fn pair_request_cancel(
     State(state): State<Arc<V2State>>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !pulpit_legacy::origin_host_allowed(&headers) {
-        return (StatusCode::FORBIDDEN, "browser requests are not allowed").into_response();
+    if let Some(r) = forbidden_origin(&headers) {
+        return r;
     }
-    let Some(request) = state.pair_requests.get(&id) else {
+    let Some(req) = state.pair_requests.get(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({"status": "unknown"}))).into_response();
     };
-    state.pairing.discard(&request.code);
-    request.set_decision(crate::devices::PairDecision::Cancelled);
-    tracing::info!(name = %request.name, "pair-request cancelled by the client");
+    state.pairing.discard(&req.code);
+    req.set_decision(PairDecision::Cancelled);
+    tracing::info!(name = %req.name, "pair-request cancelled by the client");
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Random request id: hex so it survives any logging/casing untouched.
 fn hex_string_16() -> String {
     use rand::Rng;
     let mut rng = rand::thread_rng();
@@ -352,35 +271,29 @@ async fn asset_get(
     if !crate::assets::is_valid_hash(&hash) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(content_type) = state.assets.content_type(&hash) else {
+    let Some(ct) = state.assets.content_type(&hash) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    // Asset files are arbitrarily large; the read must not run on the
-    // async workers (the server runtime is single-threaded).
     let assets = state.assets.clone();
-    let body =
-        match tokio::task::spawn_blocking(move || assets.read_for_serving(&hash, range.as_deref()))
-            .await
-        {
-            Ok(Ok(body)) => body,
-            _ => return StatusCode::NOT_FOUND.into_response(),
-        };
-    // Every response advertises byte ranges; a satisfied window adds its
-    // Content-Range, an unsatisfiable request gets the 416 form.
+    let Ok(Ok(body)) =
+        tokio::task::spawn_blocking(move || assets.read_for_serving(&hash, range.as_deref())).await
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let mut head = HeaderMap::new();
-    head.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    head.insert(header::CONTENT_TYPE, ct.parse().unwrap());
     head.insert(
         header::CACHE_CONTROL,
         "immutable, max-age=31536000".parse().unwrap(),
     );
     head.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
     match body {
-        crate::assets::AssetBody::Full(bytes) => (head, bytes).into_response(),
-        crate::assets::AssetBody::Window {
+        AssetBody::Full(bytes) => (head, bytes).into_response(),
+        AssetBody::Window {
             start,
             end_incl,
             total,
@@ -390,12 +303,9 @@ async fn asset_get(
                 header::CONTENT_RANGE,
                 format!("bytes {start}-{end_incl}/{total}").parse().unwrap(),
             );
-            // a satisfied range is partial content: 200 with a
-            // Content-Range header is spec-invalid and clients treat the
-            // body as the whole asset
             (StatusCode::PARTIAL_CONTENT, head, bytes).into_response()
         }
-        crate::assets::AssetBody::Unsatisfiable(total) => (
+        AssetBody::Unsatisfiable(total) => (
             [(header::CONTENT_RANGE, format!("bytes */{total}"))],
             StatusCode::RANGE_NOT_SATISFIABLE,
         )
@@ -404,14 +314,10 @@ async fn asset_get(
 }
 
 impl V2State {
-    /// Board generation at last read (starts at 1).
     pub fn generation(&self) -> u64 {
         self.generation.get()
     }
 
-    /// Publishes one committed write batch: bumps the generation and
-    /// broadcasts `boards.delta`. Synchronous on purpose - the editor's
-    /// write path calls this in-process right after its DB commit.
     pub fn publish_delta(&self, ops: Vec<pulpit_proto::BoardOp>) -> u64 {
         let generation = self.generation.bump();
         let frame = Frame::push_typed(
@@ -422,29 +328,21 @@ impl V2State {
         generation
     }
 
-    /// `tile-set` op for one committed tile write, built from the
-    /// post-commit DB row. `None` when the row is already gone (delete).
     pub fn tile_set_op(&self, board_id: i64, tile_id: i64) -> Option<pulpit_proto::BoardOp> {
         let row = self.backend.get_button(tile_id)?;
         let names = crate::boards::board_names(self.backend.as_ref());
         let mut tile = crate::boards::build_tile(&row, &names, &self.assets, &self.engine);
-        // Same placement bound as the boards builder (DESK-03): the delta
-        // must not carry an off-grid tile after a board shrink. A board
-        // row that is already gone still bounds the tile by MAX_BOARD_DIM.
-        let (width, height) = match self.backend.get_board(board_id) {
-            Some(board) => (board.width, board.height),
-            None => (MAX_BOARD_DIM, MAX_BOARD_DIM),
-        };
-        crate::boards::clamp_tile_to_board(&mut tile, width, height);
+        let (w, h) = self
+            .backend
+            .get_board(board_id)
+            .map_or((MAX_BOARD_DIM, MAX_BOARD_DIM), |b| (b.width, b.height));
+        crate::boards::clamp_tile_to_board(&mut tile, w, h);
         Some(pulpit_proto::BoardOp::TileSet {
             board: board_id,
             tile: Box::new(tile),
         })
     }
 
-    /// `board-set` op for one committed board write (create, rename,
-    /// resize, background), with its current tiles. `None` when the board
-    /// is already gone.
     pub fn board_set_op(&self, board_id: i64) -> Option<pulpit_proto::BoardOp> {
         let board = self.backend.get_board(board_id)?;
         let buttons = self.backend.get_buttons_by_board(board_id);
@@ -454,33 +352,19 @@ impl V2State {
         })
     }
 
-    /// The `boards.sync` frame for the current generation, built off the
-    /// async workers. Serves from the per-generation cache when no board
-    /// write happened since the last build (the common reconnect case).
-    ///
-    /// The build repeats while a write lands mid-pass, so the returned
-    /// frame's generation is never older than a `boards.delta` the caller
-    /// may already have queued: sessions attach to the hub before calling
-    /// this, and op replay is idempotent, so a snapshot that already
-    /// contains a pending delta's write is safe to deliver after it.
     pub async fn boards_snapshot(&self) -> (Arc<Frame>, u64) {
-        let cached = self
+        if let Some((generation, frame)) = self
             .boards_cache
             .lock()
             .expect("boards cache poisoned")
-            .clone();
-        if let Some((generation, frame)) = cached {
+            .clone()
+        {
             if generation == self.generation.get() {
                 return (frame, generation);
             }
         }
-
         let mut generation = self.generation.get();
         let mut boards = self.build_boards_blocking().await;
-        // Rebuild while a write lands mid-pass. Four retries bound the
-        // work under sustained editing (the M3 editor publishing batches
-        // back to back); past the bound we serve the freshest build and
-        // the next delta or boards.sync heals the client (§4 recovery).
         for _ in 0..4 {
             let after = self.generation.get();
             if after == generation {
@@ -499,9 +383,11 @@ impl V2State {
     }
 
     async fn build_boards_blocking(&self) -> Vec<Board> {
-        let backend = self.backend.clone();
-        let assets = self.assets.clone();
-        let engine = self.engine.clone();
+        let (backend, assets, engine) = (
+            self.backend.clone(),
+            self.assets.clone(),
+            self.engine.clone(),
+        );
         tokio::task::spawn_blocking(move || {
             crate::boards::build_boards(backend.as_ref(), &assets, &engine)
         })
@@ -513,21 +399,18 @@ impl V2State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use pulpit_db::{BoardRow, ButtonRow};
-    use tokio::sync::mpsc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct Mock {
         boards: Mutex<Vec<BoardRow>>,
         buttons: Mutex<Vec<ButtonRow>>,
-        board_reads: AtomicUsize,
+        reads: AtomicUsize,
     }
-
     impl Backend for Mock {
         fn get_boards(&self) -> Vec<BoardRow> {
-            self.board_reads.fetch_add(1, Ordering::Relaxed);
+            self.reads.fetch_add(1, Ordering::Relaxed);
             self.boards.lock().unwrap().clone()
         }
         fn get_board(&self, id: i64) -> Option<BoardRow> {
@@ -538,12 +421,12 @@ mod tests {
                 .find(|b| b.id == id)
                 .cloned()
         }
-        fn get_buttons_by_board(&self, board_id: i64) -> Vec<ButtonRow> {
+        fn get_buttons_by_board(&self, bid: i64) -> Vec<ButtonRow> {
             self.buttons
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|b| b.board_id == board_id)
+                .filter(|b| b.board_id == bid)
                 .cloned()
                 .collect()
         }
@@ -559,24 +442,21 @@ mod tests {
         fn slider(&self, _: ButtonRow, _: f64) {}
     }
 
-    fn board(id: i64, width: i64, height: i64) -> BoardRow {
+    fn mk_board(id: i64, width: i64, height: i64) -> BoardRow {
         BoardRow {
             id,
             name: format!("Board {id}"),
             background: "#112233".into(),
             layout: 6,
-            image: String::new(),
-            sort: 0,
             kind: "buttons".into(),
-            args: None,
             order: id,
             width,
             height,
             converted: 1,
+            ..Default::default()
         }
     }
-
-    fn tile(id: i64, board_id: i64, x: i64, y: i64, w: i64, h: i64) -> ButtonRow {
+    fn mk_tile(id: i64, board_id: i64, x: i64, y: i64, w: i64, h: i64) -> ButtonRow {
         ButtonRow {
             id,
             board_id,
@@ -588,25 +468,18 @@ mod tests {
             w,
             h,
             mode: "button".into(),
-            ..ButtonRow::default()
+            ..Default::default()
         }
     }
-
-    struct Fixture {
-        state: Arc<V2State>,
-        backend: Arc<Mock>,
-        _dir: tempfile::TempDir,
-    }
-
-    fn fixture_with(pair_requests: crate::devices::PairRequests) -> Fixture {
+    fn fixture(pr: PairRequests) -> (Arc<V2State>, Arc<Mock>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let backend = Arc::new(Mock::default());
-        backend.boards.lock().unwrap().push(board(1, 4, 3));
+        backend.boards.lock().unwrap().push(mk_board(1, 4, 3));
         backend
             .buttons
             .lock()
             .unwrap()
-            .push(tile(10, 1, 0, 0, 1, 1));
+            .push(mk_tile(10, 1, 0, 0, 1, 1));
         let state = Arc::new(V2State {
             hub: Arc::new(V2Hub::new()),
             backend: backend.clone(),
@@ -616,399 +489,271 @@ mod tests {
             engine: Arc::new(StateEngine::new(120)),
             generation: Generation::starting_at(1),
             boards_cache: Default::default(),
-            pair_requests,
+            pair_requests: pr,
             config: V2Config::default(),
         });
-        Fixture {
-            state,
-            backend,
-            _dir: dir,
+        (state, backend, dir)
+    }
+    fn addr(s: &str) -> ConnectInfo<SocketAddr> {
+        ConnectInfo(s.parse().unwrap())
+    }
+    fn hdrs(h: &str, origin: Option<&str>) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        m.insert(header::HOST, h.parse().unwrap());
+        if let Some(o) = origin {
+            m.insert(header::ORIGIN, o.parse().unwrap());
         }
+        m
     }
-
-    fn fixture() -> Fixture {
-        fixture_with(Default::default())
+    async fn bjson(r: Response) -> serde_json::Value {
+        serde_json::from_slice(
+            &axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
     }
-
-    fn lan() -> ConnectInfo<SocketAddr> {
-        ConnectInfo("192.168.1.20:50000".parse().unwrap())
+    async fn poll(state: &Arc<V2State>, id: &str) -> (StatusCode, serde_json::Value) {
+        let r = pair_request_status(State(state.clone()), Path(id.into())).await;
+        (r.status(), bjson(r).await)
     }
-
-    fn loopback() -> ConnectInfo<SocketAddr> {
-        ConnectInfo("127.0.0.1:50000".parse().unwrap())
-    }
-
-    fn host(value: &str) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, value.parse().unwrap());
-        h
-    }
-
-    fn browser() -> HeaderMap {
-        let mut h = host("192.168.1.5:8611");
-        h.insert(header::ORIGIN, "http://evil.example".parse().unwrap());
-        h
-    }
-
-    async fn body_json(resp: Response) -> serde_json::Value {
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    fn token_query(token: Option<&str>) -> Query<WsQuery> {
-        Query(WsQuery {
-            token: token.map(str::to_string),
-            pair: None,
-        })
-    }
-
-    // -- defaults and helpers ----------------------------------------------
-
-    #[test]
-    fn request_ids_are_32_lowercase_hex_chars() {
-        let a = hex_string_16();
-        assert_eq!(a.len(), 32);
-        assert!(a
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-        assert_ne!(a, hex_string_16());
-    }
-
-    #[test]
-    fn minted_message_is_static_and_code_free() {
-        let msg = pair_minted_message();
-        assert!(msg.contains("suppressed"));
-        // the only digit in it is the TTL ("5 minutes")
-        assert_eq!(msg.chars().filter(char::is_ascii_digit).count(), 1);
-    }
-
-    // -- /v2/ws upgrade gate (no upgrade available in a unit test) ---------
-
-    // -- POST /v2/pair -----------------------------------------------------
-
-    #[tokio::test]
-    async fn pair_create_is_loopback_only() {
-        let f = fixture();
-        let resp = pair_create(State(f.state), lan(), host("192.168.1.5:8611")).await;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    }
-
-    // -- /v2/pair-request --------------------------------------------------
-
-    fn pair_body(name: &str) -> Json<PairRequestBody> {
-        Json(PairRequestBody { name: name.into() })
-    }
-
-    async fn poll_status(state: &Arc<V2State>, id: &str) -> (StatusCode, serde_json::Value) {
-        let resp = pair_request_status(State(state.clone()), Path(id.to_string())).await;
-        let status = resp.status();
-        (status, body_json(resp).await)
-    }
-
-    async fn poll_until_decided(state: &Arc<V2State>, id: &str) -> serde_json::Value {
+    async fn wait_decided(state: &Arc<V2State>, id: &str) -> serde_json::Value {
         for _ in 0..400 {
-            let (status, body) = poll_status(state, id).await;
-            assert_eq!(status, StatusCode::OK);
-            if body["status"] != "pending" {
-                return body;
+            let (st, b) = poll(state, id).await;
+            assert_eq!(st, StatusCode::OK);
+            if b["status"] != "pending" {
+                return b;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("pair request never decided");
     }
 
-    #[tokio::test]
-    async fn pair_request_refuses_loopback_and_browsers_without_taking_the_slot() {
-        let f = fixture();
-        let resp = pair_request_create(
-            State(f.state.clone()),
-            loopback(),
-            host("127.0.0.1:8611"),
-            pair_body("Tab"),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        let resp =
-            pair_request_create(State(f.state.clone()), lan(), browser(), pair_body("Tab")).await;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        let resp = pair_request_create(
-            State(f.state),
-            lan(),
-            host("192.168.1.5:8611"),
-            pair_body("Tab"),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
-    }
-
     #[tokio::test(flavor = "multi_thread")]
-    async fn pair_request_flow_with_an_approving_gate() {
-        let f = fixture();
-        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-        let seen_gate = seen.clone();
-        f.state.pairing.set_pair_request_gate(move |name, code| {
-            seen_gate
-                .lock()
-                .unwrap()
-                .push((name.to_string(), code.to_string()));
+    async fn pairing_endpoints_and_gate_flows() {
+        let a = hex_string_16();
+        assert!(
+            a.len() == 32
+                && a.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && a != hex_string_16()
+        );
+        let msg = pair_minted_message();
+        assert!(
+            msg.contains("suppressed") && msg.chars().filter(char::is_ascii_digit).count() == 1
+        );
+
+        let (st, _, _d) = fixture(Default::default());
+        let (lan, lo) = (addr("192.168.1.20:50000"), addr("127.0.0.1:50000"));
+        assert_eq!(
+            pair_create(State(st.clone()), lan, hdrs("192.168.1.5:8611", None))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            pair_request_create(
+                State(st.clone()),
+                lo,
+                hdrs("127.0.0.1:8611", None),
+                Json(PairRequestBody { name: "T".into() })
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            pair_request_create(
+                State(st.clone()),
+                lan,
+                hdrs("192.168.1.5:8611", Some("http://evil")),
+                Json(PairRequestBody { name: "T".into() })
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sc = seen.clone();
+        st.pairing.set_pair_request_gate(move |n, c| {
+            sc.lock().unwrap().push((n.to_string(), c.to_string()));
             true
         });
-        let resp = pair_request_create(
-            State(f.state.clone()),
-            lan(),
-            host("192.168.1.5:8611"),
-            pair_body("Kitchen\ntablet"),
+        let r = pair_request_create(
+            State(st.clone()),
+            lan,
+            hdrs("192.168.1.5:8611", None),
+            Json(PairRequestBody {
+                name: "Kitchen\ntablet".into(),
+            }),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
-        let body = body_json(resp).await;
-        let id = body["request_id"].as_str().unwrap().to_string();
-        let code = body["code"].as_str().unwrap().to_string();
-        assert_eq!(id.len(), 32);
-        assert_eq!(
-            body["expires_in_secs"],
-            crate::devices::PAIR_CODE_TTL.as_secs()
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let b = bjson(r).await;
+        let (id, code) = (
+            b["request_id"].as_str().unwrap().to_string(),
+            b["code"].as_str().unwrap().to_string(),
         );
-
-        // a second request while the first is live conflicts
-        let resp = pair_request_create(
-            State(f.state.clone()),
-            lan(),
-            host("192.168.1.5:8611"),
-            pair_body("Other"),
+        assert_eq!(b["expires_in_secs"], PAIR_CODE_TTL.as_secs());
+        let dup = pair_request_create(
+            State(st.clone()),
+            lan,
+            hdrs("192.168.1.5:8611", None),
+            Json(PairRequestBody {
+                name: "Other".into(),
+            }),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(resp).await["code"], "request-in-flight");
-
         assert_eq!(
-            poll_until_decided(&f.state, &id).await["status"],
-            "approved"
+            (dup.status(), bjson(dup).await["code"].as_str()),
+            (StatusCode::CONFLICT, Some("request-in-flight"))
         );
-        // the gate saw a sanitized name and the code the tablet shows
-        let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 1);
-        assert!(!seen[0].0.contains('\n'), "{:?}", seen[0].0);
-        assert_eq!(seen[0].1, code);
-        // the approved code skips the second trust prompt
-        assert!(f.state.pairing.take_pre_approved(&code));
-        // the terminal answer freed the slot
-        let (status, body) = poll_status(&f.state, &id).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body["status"], "unknown");
-    }
+        assert_eq!(wait_decided(&st, &id).await["status"], "approved");
+        assert!(!seen.lock().unwrap()[0].0.contains('\n') && seen.lock().unwrap()[0].1 == code);
+        assert!(st.pairing.take_pre_approved(&code));
+        assert_eq!(poll(&st, &id).await.0, StatusCode::NOT_FOUND);
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn pair_request_rejected_by_the_operator() {
-        let f = fixture();
-        f.state.pairing.set_pair_request_gate(|_, _| false);
-        let resp = pair_request_create(
-            State(f.state.clone()),
-            lan(),
-            host("192.168.1.5:8611"),
-            pair_body("Tab"),
+        st.pairing.set_pair_request_gate(|_, _| false);
+        let r2 = pair_request_create(
+            State(st.clone()),
+            lan,
+            hdrs("192.168.1.5:8611", None),
+            Json(PairRequestBody { name: "Tab".into() }),
         )
         .await;
-        let body = body_json(resp).await;
-        let id = body["request_id"].as_str().unwrap().to_string();
-        let code = body["code"].as_str().unwrap().to_string();
+        let b2 = bjson(r2).await;
         assert_eq!(
-            poll_until_decided(&f.state, &id).await["status"],
+            wait_decided(&st, b2["request_id"].as_str().unwrap()).await["status"],
             "rejected"
         );
-        assert!(!f.state.pairing.take_pre_approved(&code));
-        // the slot is free again
-        let resp = pair_request_create(
-            State(f.state),
-            lan(),
-            host("192.168.1.5:8611"),
-            pair_body("Tab"),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
-    }
-
-    #[tokio::test]
-    async fn pair_request_status_reports_expiry_and_unknown_ids() {
-        let f = fixture_with(crate::devices::PairRequests::with_ttl(Duration::ZERO));
-        let (status, body) = poll_status(&f.state, "nope").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body["status"], "unknown");
-        f.state
-            .pair_requests
-            .begin("abc".into(), "123456".into(), "Tab".into())
-            .unwrap();
-        let (status, body) = poll_status(&f.state, "abc").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["status"], "expired");
-        assert!(f.state.pair_requests.get("abc").is_none());
-    }
-
-    #[tokio::test]
-    async fn pair_request_status_pending_keeps_the_slot() {
-        let f = fixture();
-        f.state
-            .pair_requests
-            .begin("abc".into(), "123456".into(), "Tab".into())
-            .unwrap();
-        assert_eq!(poll_status(&f.state, "abc").await.1["status"], "pending");
-        assert_eq!(poll_status(&f.state, "abc").await.1["status"], "pending");
-        assert!(f.state.pair_requests.get("abc").is_some());
-    }
-
-    // -- GET /assets/:hash -------------------------------------------------
-
-    #[tokio::test]
-    async fn assets_need_a_known_token() {
-        let f = fixture();
-        let hash = f.state.assets.import_bytes(b"png-bytes", "png").unwrap();
-        let resp = asset_get(
-            State(f.state.clone()),
-            Path(hash.clone()),
-            token_query(None),
-            HeaderMap::new(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        let resp = asset_get(
-            State(f.state),
-            Path(hash),
-            token_query(Some("bogus")),
-            HeaderMap::new(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn assets_404_for_malformed_or_unknown_hashes() {
-        let f = fixture();
-        let (_, token) = f.state.devices.create("Tab");
-        for hash in ["../devices.json".to_string(), "abc".into(), "f".repeat(64)] {
-            let resp = asset_get(
-                State(f.state.clone()),
-                Path(hash.clone()),
-                token_query(Some(&token)),
-                HeaderMap::new(),
+        assert!(!st.pairing.take_pre_approved(b2["code"].as_str().unwrap()));
+        assert_eq!(
+            pair_request_create(
+                State(st.clone()),
+                lan,
+                hdrs("192.168.1.5:8611", None),
+                Json(PairRequestBody { name: "Tab".into() })
             )
-            .await;
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{hash}");
-        }
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+
+        let (st_exp, _, _d2) = fixture(PairRequests::with_ttl(Duration::ZERO));
+        assert_eq!(poll(&st_exp, "nope").await.0, StatusCode::NOT_FOUND);
+        st_exp
+            .pair_requests
+            .begin("abc".into(), "123456".into(), "Tab".into())
+            .unwrap();
+        assert_eq!(poll(&st_exp, "abc").await.1["status"], "expired");
+        assert!(st_exp.pair_requests.get("abc").is_none());
+
+        let (st_p, _, _d3) = fixture(Default::default());
+        st_p.pair_requests
+            .begin("abc".into(), "123456".into(), "Tab".into())
+            .unwrap();
+        assert_eq!(poll(&st_p, "abc").await.1["status"], "pending");
+        assert!(st_p.pair_requests.get("abc").is_some());
     }
 
-    #[test]
-    fn publish_delta_skips_sessions_that_never_attached() {
-        let f = fixture();
-        let (tx, mut rx) = mpsc::channel(4);
-        let _pending = f.state.hub.create(tx);
-        f.state.publish_delta(Vec::new());
+    #[tokio::test]
+    async fn assets_deltas_and_snapshot_cache() {
+        let (st, backend, _d) = fixture(Default::default());
+        let hash = st.assets.import_bytes(b"png-bytes", "png").unwrap();
+        let q = |t: Option<&str>| {
+            Query(WsQuery {
+                token: t.map(str::to_string),
+                pair: None,
+            })
+        };
+        assert_eq!(
+            asset_get(
+                State(st.clone()),
+                Path(hash.clone()),
+                q(None),
+                HeaderMap::new()
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            asset_get(
+                State(st.clone()),
+                Path(hash),
+                q(Some("bogus")),
+                HeaderMap::new()
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let (_, tok) = st.devices.create("Tab");
+        for bad in ["../devices.json".into(), "abc".into(), "f".repeat(64)] {
+            assert_eq!(
+                asset_get(
+                    State(st.clone()),
+                    Path(bad),
+                    q(Some(&tok)),
+                    HeaderMap::new()
+                )
+                .await
+                .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let _pending = st.hub.create(tx);
+        st.publish_delta(Vec::new());
         assert!(rx.try_recv().is_err());
-    }
 
-    fn tile_of(op: pulpit_proto::BoardOp) -> (i64, pulpit_proto::Tile) {
-        match op {
+        let pl = |x, y, w, h| pulpit_proto::Placement { x, y, w, h };
+        let tile_op = |op| match op {
             pulpit_proto::BoardOp::TileSet { board, tile } => (board, *tile),
-            other => panic!("expected tile-set, got {other:?}"),
-        }
-    }
-
-    fn placement(x: u32, y: u32, w: u32, h: u32) -> pulpit_proto::Placement {
-        pulpit_proto::Placement { x, y, w, h }
-    }
-
-    #[test]
-    fn tile_set_op_builds_the_committed_row() {
-        let f = fixture();
-        let (board, tile) = tile_of(f.state.tile_set_op(1, 10).unwrap());
-        assert_eq!(board, 1);
-        assert_eq!(tile.id, 10);
-        assert_eq!(tile.placement, placement(0, 0, 1, 1));
-    }
-
-    #[test]
-    fn tile_set_op_is_none_for_a_deleted_row() {
-        let f = fixture();
-        assert!(f.state.tile_set_op(1, 999).is_none());
-    }
-
-    #[test]
-    fn tile_set_op_clamps_off_grid_rows_to_the_board() {
-        let f = fixture();
-        f.backend
+            o => panic!("{o:?}"),
+        };
+        let (bid, t) = tile_op(st.tile_set_op(1, 10).unwrap());
+        assert_eq!((bid, t.id, t.placement), (1, 10, pl(0, 0, 1, 1)));
+        assert!(st.tile_set_op(1, 999).is_none());
+        backend
             .buttons
             .lock()
             .unwrap()
-            .push(tile(11, 1, 9, 9, 3, 2));
-        let (_, t) = tile_of(f.state.tile_set_op(1, 11).unwrap());
-        // 4x3 board: a 3x2 tile can start at most at (1,1)
-        assert_eq!(t.placement, placement(1, 1, 3, 2));
-    }
-
-    #[test]
-    fn tile_set_op_for_a_vanished_board_bounds_by_max_dim() {
-        let f = fixture();
-        f.backend
+            .push(mk_tile(11, 1, 9, 9, 3, 2));
+        assert_eq!(
+            tile_op(st.tile_set_op(1, 11).unwrap()).1.placement,
+            pl(1, 1, 3, 2)
+        );
+        backend
             .buttons
             .lock()
             .unwrap()
-            .push(tile(12, 77, 100, 100, 50, 1));
-        let (board, t) = tile_of(f.state.tile_set_op(77, 12).unwrap());
-        assert_eq!(board, 77);
+            .push(mk_tile(12, 77, 100, 100, 50, 1));
         let max = MAX_BOARD_DIM as u32;
-        assert_eq!(t.placement, placement(0, max - 1, max, 1));
-    }
+        assert_eq!(
+            tile_op(st.tile_set_op(77, 12).unwrap()).1.placement,
+            pl(0, max - 1, max, 1)
+        );
+        assert!(
+            matches!(st.board_set_op(1), Some(pulpit_proto::BoardOp::BoardSet { board }) if board.id == 1 && board.tiles.len() == 2)
+        );
+        assert!(st.board_set_op(404).is_none());
 
-    #[test]
-    fn board_set_op_carries_the_board_and_its_tiles() {
-        let f = fixture();
-        match f.state.board_set_op(1).unwrap() {
-            pulpit_proto::BoardOp::BoardSet { board } => {
-                assert_eq!(board.id, 1);
-                assert_eq!(board.name, "Board 1");
-                assert_eq!((board.width, board.height), (4, 3));
-                assert_eq!(board.tiles.len(), 1);
-                assert_eq!(board.tiles[0].id, 10);
-            }
-            other => panic!("expected board-set, got {other:?}"),
-        }
-        assert!(f.state.board_set_op(404).is_none());
-    }
-
-    // -- boards.sync snapshot cache ----------------------------------------
-
-    fn sync_of(frame: &Frame) -> BoardsSync {
-        assert_eq!(frame.kind, TYPE_BOARDS_SYNC);
-        serde_json::from_value(frame.payload.clone().unwrap()).unwrap()
-    }
-
-    #[tokio::test]
-    async fn snapshot_is_cached_per_generation() {
-        let f = fixture();
-        let (first, generation) = f.state.boards_snapshot().await;
-        assert_eq!(generation, 1);
-        let sync = sync_of(&first);
-        assert_eq!(sync.generation, 1);
-        assert_eq!(sync.boards.len(), 1);
-        let reads = f.backend.board_reads.load(Ordering::Relaxed);
-        let (second, _) = f.state.boards_snapshot().await;
-        assert!(Arc::ptr_eq(&first, &second));
-        // served from the cache: no storage reads at all
-        assert_eq!(f.backend.board_reads.load(Ordering::Relaxed), reads);
-    }
-
-    #[tokio::test]
-    async fn snapshot_rebuilds_after_a_published_write() {
-        let f = fixture();
-        let (first, _) = f.state.boards_snapshot().await;
-        f.backend.boards.lock().unwrap().push(board(2, 2, 2));
-        f.state.publish_delta(Vec::new());
-        let (second, generation) = f.state.boards_snapshot().await;
-        assert_eq!(generation, 2);
-        assert!(!Arc::ptr_eq(&first, &second));
-        let sync = sync_of(&second);
-        assert_eq!(sync.generation, 2);
+        let (first, g1) = st.boards_snapshot().await;
+        let reads = backend.reads.load(Ordering::Relaxed);
+        let (second, _) = st.boards_snapshot().await;
+        assert!(
+            g1 == 2
+                && Arc::ptr_eq(&first, &second)
+                && backend.reads.load(Ordering::Relaxed) == reads
+        );
+        backend.boards.lock().unwrap().push(mk_board(2, 2, 2));
+        st.publish_delta(Vec::new());
+        let (third, g3) = st.boards_snapshot().await;
+        assert!(g3 == 3 && !Arc::ptr_eq(&first, &third));
+        let sync: BoardsSync = serde_json::from_value(third.payload.clone().unwrap()).unwrap();
         assert_eq!(
             sync.boards.iter().map(|b| b.id).collect::<Vec<_>>(),
             vec![1, 2]

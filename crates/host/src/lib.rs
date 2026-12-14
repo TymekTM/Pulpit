@@ -1,707 +1,590 @@
-//! Host runtime shared by every Pulpit binary (CORE-06/NET-08b): the
-//! button-style input registration sweep, the live-value producer pumps
-//! and the speaker watcher. The desktop editor (Tauri) and the headless
-//! server both wire a [`ClientFeed`] for their sinks and call the
-//! helpers here, so the two hosts cannot drift again - four drifts
-//! (CORE-01's bare `speaker-volume` channels, CORE-05's ungated server
-//! broadcasts, two cadence nits) came from the duplicated copies.
-//!
-//! # The producer seam
-//!
-//! [`forward_producer`] is THE place a new producer plugs into: any
-//! source that hands over a `tokio` unbounded receiver of snapshot
-//! objects (`{"watch-key": value, ...}`) reaches every client lane with
-//! one spawned call. The native system-info and AI dev-work sources, the
-//! extension fleet's `SetValue` events and the upcoming Spotify producer
-//! all ride it; nothing host-side changes per producer.
+//! Shared host runtime: input registration, producer pumps, activity tracking, speaker watch.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
-use serde_json::Value;
+use pulpit_legacy::{props, Backend, Hub};
+use pulpit_v2::V2Hub;
+use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedReceiver as Rx;
+use tokio::time::{interval, Interval, MissedTickBehavior};
 
 pub mod art;
 pub mod media;
 pub mod spotify;
 
-/// The client lanes a live-value producer fans out to. Implemented once
-/// per host: the desktop adds its WebView as an extra sink, the headless
-/// server has none beyond the two protocols.
+/// Client lanes a live-value producer fans out to (v2, legacy hub, host UI).
 pub trait ClientFeed: Send + Sync + 'static {
-    /// v2 lane: one pushed key -> one `ext.<key>` channel
-    /// ([`pulpit_v2::ext_channel`]).
     fn engine_set(&self, key: &str, value: Value);
-    /// Legacy lane: one `app_status_update` hub broadcast carrying the
-    /// pre-serialized payload.
     fn broadcast_status<'a>(
         &'a self,
         payload: &'a str,
     ) -> impl std::future::Future<Output = ()> + Send + 'a;
-    /// The host's own status sink. Returns whether the payload was
-    /// delivered: the desktop only emits while its window is visible,
-    /// and a `false` must stop the caller's change gate from advancing
-    /// (a shown window would otherwise keep a stale value - the pump
-    /// contract from plan 004).
     fn emit_status(&self, payload: &Value) -> bool;
 }
 
-/// The legacy `app_status_update` app names producers push under.
+/// Legacy `app_status_update` app names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusApp {
-    /// Per-key custom values (the `si-*`, `ai-*`, `speaker-*` lanes).
     CustomValue,
-    /// Third-party device facts (the `speaker-device` lane).
     ThirdParty,
 }
 
 impl StatusApp {
-    /// The exact string the stock client switches on.
     pub fn wire_name(self) -> &'static str {
         match self {
-            StatusApp::CustomValue => "APP_CUSTOM_VALUE",
-            StatusApp::ThirdParty => "THIRD_PARTY_APP",
+            Self::CustomValue => "APP_CUSTOM_VALUE",
+            Self::ThirdParty => "THIRD_PARTY_APP",
         }
     }
 }
 
-/// The legacy `app_status_update` payload, always built through `json!`
-/// so producer values are serialized rather than spliced into JSON text
-/// by hand.
-fn status_packet(app: StatusApp, data: &Value) -> Value {
-    serde_json::json!({ "app": app.wire_name(), "data": data })
+fn packet(app: StatusApp, data: &Value) -> Value {
+    json!({ "app": app.wire_name(), "data": data })
 }
 
-/// A graph-style value object (`{"title": .., "value": .., "suffix": ..}`):
-/// every push appends a sparkline sample client-side, identical reading
-/// or not, so these are never change-gated on the broadcast/emit lanes.
-/// The v2 engine treats them the same way - series channels keep every
-/// point (`StateEngine::set`).
-fn is_sample(value: &Value) -> bool {
-    value.as_object().is_some_and(|o| o.contains_key("value"))
+fn push_engine(feed: &impl ClientFeed, data: &Value) {
+    for (k, v) in data.as_object().into_iter().flatten() {
+        feed.engine_set(k, v.clone());
+    }
 }
 
-/// Per-lane change gate for one producer: the legacy hub lane advances
-/// after every broadcast, the host sink lane only after the host reports
-/// delivery. A hidden desktop window therefore retries its emit on the
-/// next tick without tablets hearing the same value twice.
+/// Per-lane change gate: hub advances on broadcast, host only on delivery.
 #[derive(Default)]
 pub struct ProducerGate {
-    hub: std::collections::BTreeMap<String, Value>,
-    host: std::collections::BTreeMap<String, Value>,
+    hub: BTreeMap<String, Value>,
+    host: BTreeMap<String, Value>,
 }
 
-impl ProducerGate {
-    /// The keys of `snapshot` the lane has not delivered yet (`None`
-    /// when there is nothing to send).
-    fn pending(
-        lane: &mut std::collections::BTreeMap<String, Value>,
-        snapshot: &Value,
-    ) -> Option<Value> {
-        let mut out = serde_json::Map::new();
-        if let Some(map) = snapshot.as_object() {
-            for (key, value) in map {
-                if is_sample(value) || lane.get(key) != Some(value) {
-                    out.insert(key.clone(), value.clone());
-                }
-            }
-        }
-        (!out.is_empty()).then_some(Value::Object(out))
-    }
+fn pending(lane: &BTreeMap<String, Value>, snap: &Value) -> Option<Value> {
+    let sample = |v: &Value| v.as_object().is_some_and(|o| o.contains_key("value"));
+    let out: serde_json::Map<_, _> = snap
+        .as_object()?
+        .iter()
+        .filter(|(k, v)| sample(v) || lane.get(*k) != Some(*v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!out.is_empty()).then_some(Value::Object(out))
+}
 
-    /// Mark the keys of a delivered delta as seen by the lane.
-    fn delivered(lane: &mut std::collections::BTreeMap<String, Value>, delta: &Value) {
-        if let Some(map) = delta.as_object() {
-            for (key, value) in map {
-                lane.insert(key.clone(), value.clone());
-            }
-        }
+fn record(lane: &mut BTreeMap<String, Value>, delta: &Value) {
+    for (k, v) in delta.as_object().into_iter().flatten() {
+        lane.insert(k.clone(), v.clone());
     }
 }
 
-/// Forward one producer snapshot to every client lane:
-///
-/// - v2: every key is pushed onto its `ext.<key>` channel. Deliberately
-///   not change-gated - the engine dedupes identical scalars itself and
-///   series channels must keep appending points.
-/// - legacy hub: one `app_status_update` broadcast carrying only the
-///   keys that changed since the last broadcast (graph samples always
-///   included). This gate is what stops the idle 5 s re-broadcasts
-///   (CORE-05).
-/// - host sink: the same change gate, but it advances only when the
-///   host reports delivery, so a hidden desktop window retries on the
-///   next tick (plan 004).
-///
-/// Both broadcast/emit gates are per-key, so a snapshot with one changed
-/// key sends just that key.
+/// Forward one producer snapshot to v2 (ungated), legacy hub, and host sink.
 pub async fn forward_snapshot(
     feed: &impl ClientFeed,
     app: StatusApp,
     gate: &mut ProducerGate,
     snapshot: &Value,
 ) {
-    if let Some(map) = snapshot.as_object() {
-        for (key, value) in map {
-            feed.engine_set(key, value.clone());
-        }
+    push_engine(feed, snapshot);
+    if let Some(d) = pending(&gate.hub, snapshot) {
+        feed.broadcast_status(&packet(app, &d).to_string()).await;
+        record(&mut gate.hub, &d);
     }
-    if let Some(delta) = ProducerGate::pending(&mut gate.hub, snapshot) {
-        let payload = status_packet(app, &delta);
-        feed.broadcast_status(&payload.to_string()).await;
-        ProducerGate::delivered(&mut gate.hub, &delta);
-    }
-    if let Some(delta) = ProducerGate::pending(&mut gate.host, snapshot) {
-        let payload = status_packet(app, &delta);
-        if feed.emit_status(&payload) {
-            ProducerGate::delivered(&mut gate.host, &delta);
+    if let Some(d) = pending(&gate.host, snapshot) {
+        if feed.emit_status(&packet(app, &d)) {
+            record(&mut gate.host, &d);
         }
     }
 }
 
-/// One-shot value fan-out for exec-driven pushes (desktop touch mode,
-/// editor "Run now" - CORE-04): each push is a fresh user action, not a
-/// periodic snapshot, so there is no change gate; the value reaches
-/// every lane. Same packet shape and `ext.`-prefixed channels as the
-/// periodic producers.
+/// Ungated one-shot value fan-out for user-driven exec pushes.
 pub async fn push_values(feed: &impl ClientFeed, app: StatusApp, data: &Value) {
-    if let Some(map) = data.as_object() {
-        for (key, value) in map {
-            feed.engine_set(key, value.clone());
-        }
-    }
-    let payload = status_packet(app, data);
-    feed.broadcast_status(&payload.to_string()).await;
-    feed.emit_status(&payload);
+    push_engine(feed, data);
+    let p = packet(app, data);
+    feed.broadcast_status(&p.to_string()).await;
+    feed.emit_status(&p);
 }
 
-/// THE seam for new producers (CORE-06): forward one producer's snapshot
-/// stream to every client lane. Any source with an unbounded receiver of
-/// snapshot objects plugs in with one call - the native system-info and
-/// AI dev-work sources do, and the upcoming Spotify producer is expected
-/// to do exactly the same:
-///
-/// ```ignore
-/// tokio::spawn(pulpit_host::forward_producer(feed.clone(), rx));
-/// ```
-///
-/// The `feed` is shared per host; every producer task owns its own
-/// [`ProducerGate`], so lanes gate independently per source. See
-/// [`forward_snapshot`] for the per-lane delivery rules.
-pub async fn forward_producer<F: ClientFeed>(
-    feed: Arc<F>,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
-) {
+/// Forward a snapshot stream from any producer onto every client lane.
+pub async fn forward_producer<F: ClientFeed>(feed: Arc<F>, mut rx: Rx<Value>) {
     let mut gate = ProducerGate::default();
-    while let Some(snapshot) = rx.recv().await {
-        forward_snapshot(&*feed, StatusApp::CustomValue, &mut gate, &snapshot).await;
+    while let Some(snap) = rx.recv().await {
+        forward_snapshot(&*feed, StatusApp::CustomValue, &mut gate, &snap).await;
     }
 }
 
-/// The extension fleet's event stream: `SetValue(data)` snapshots ride
-/// the same lanes as the native producers (plus the debug log the
-/// original hosts emitted).
-pub async fn forward_ext_events<F: ClientFeed>(
-    feed: Arc<F>,
-    mut events: tokio::sync::mpsc::UnboundedReceiver<pulpit_ext::ExtEvent>,
-) {
+/// Forward extension `SetValue` events onto every client lane.
+pub async fn forward_ext_events<F: ClientFeed>(feed: Arc<F>, mut events: Rx<pulpit_ext::ExtEvent>) {
     let mut gate = ProducerGate::default();
     while let Some(pulpit_ext::ExtEvent::SetValue(data)) = events.recv().await {
-        tracing::debug!(
-            keys = ?data.as_object().map(|o| o.keys().collect::<Vec<_>>()),
-            "extension value push"
-        );
+        tracing::debug!(keys = ?data.as_object().map(|o| o.keys().collect::<Vec<_>>()), "extension value push");
         forward_snapshot(&*feed, StatusApp::CustomValue, &mut gate, &data).await;
     }
 }
 
-/// One speaker-watcher tick, split out of [`speaker_watch`] so tests can
-/// drive single ticks without the 5 s cadence. Speaker COM calls block,
-/// so the snapshot read runs on the blocking pool.
+fn delay_tick(secs: u64) -> Interval {
+    let mut t = interval(Duration::from_secs(secs));
+    t.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    t
+}
+
 async fn speaker_tick<F: ClientFeed>(
     feed: &F,
-    backend: &Arc<dyn pulpit_legacy::Backend>,
+    backend: &Arc<dyn Backend>,
     gate: &mut ProducerGate,
-    want_device: bool,
+    want: bool,
 ) {
-    let backend = backend.clone();
-    let Ok((volume, muted, device)) =
-        tokio::task::spawn_blocking(move || backend.speaker_snapshot(want_device)).await
+    let b = backend.clone();
+    let Ok((vol, muted, dev)) = tokio::task::spawn_blocking(move || b.speaker_snapshot(want)).await
     else {
         return;
     };
-    if let (Some(volume), Some(muted)) = (volume, muted) {
-        // percent 0..=100 -> one decimal-free fraction like the
-        // original's n/100
-        let level = (volume / 100.0 * 1000.0).round() / 1000.0;
-        forward_snapshot(
-            feed,
-            StatusApp::CustomValue,
-            gate,
-            &serde_json::json!({ "speaker-volume": level, "speaker-muted": muted }),
-        )
-        .await;
+    if let (Some(v), Some(m)) = (vol, muted) {
+        let lvl = (v / 100.0 * 1000.0).round() / 1000.0;
+        let s = json!({ "speaker-volume": lvl, "speaker-muted": m });
+        forward_snapshot(feed, StatusApp::CustomValue, gate, &s).await;
     }
-    if let Some(device) = device {
-        forward_snapshot(
-            feed,
-            StatusApp::ThirdParty,
-            gate,
-            &serde_json::json!({ "speaker-device": device }),
-        )
-        .await;
+    if let Some(d) = dev {
+        let s = json!({ "speaker-device": d });
+        forward_snapshot(feed, StatusApp::ThirdParty, gate, &s).await;
     }
 }
 
-/// M2 speaker watcher, the one shared implementation (fixes CORE-01's
-/// bare `speaker-volume` channel names and CORE-05's ungated 5 s
-/// broadcasts): master volume + mute every 5 s under
-/// [`StatusApp::CustomValue`], the default output device on the first
-/// cycle and every 6th after that (~30 s, the original speaker service
-/// cadence) under [`StatusApp::ThirdParty`]. Both lanes change-gated;
-/// v2 tiles watch the prefixed `ext.speaker-*` channels.
-pub async fn speaker_watch<F: ClientFeed>(feed: Arc<F>, backend: Arc<dyn pulpit_legacy::Backend>) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut gate = ProducerGate::default();
-    let mut cycle = 0u32;
+/// Speaker watcher: volume/mute every 5 s, default output device every ~30 s.
+pub async fn speaker_watch<F: ClientFeed>(feed: Arc<F>, backend: Arc<dyn Backend>) {
+    let (mut tick, mut gate, mut cycle) = (delay_tick(5), ProducerGate::default(), 0u32);
     loop {
-        interval.tick().await;
+        tick.tick().await;
         cycle = (cycle + 1) % 6;
-        // the original fetched the device id on the first fetch and
-        // every 6th cycle after that
         speaker_tick(&*feed, &backend, &mut gate, cycle == 1).await;
     }
 }
 
-/// Extension timers stretch to IDLE_TICK_FLOOR while no client is
-/// watching (see `ExtManager::set_activity`); keep the count current.
-/// `v2_hub` is `None` when the v2 stack failed to start (desktop only).
+/// Keep extension timer throttling synced with the active client count.
 pub async fn activity_loop(
     ext: Arc<pulpit_ext::ExtManager>,
-    legacy: Arc<pulpit_legacy::Hub>,
-    v2_hub: Option<Arc<pulpit_v2::V2Hub>>,
+    legacy: Arc<Hub>,
+    v2: Option<Arc<V2Hub>>,
 ) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = delay_tick(10);
     loop {
-        interval.tick().await;
-        let clients = legacy.len().await + v2_hub.as_ref().map_or(0, |hub| hub.count());
-        ext.set_activity(clients);
+        tick.tick().await;
+        ext.set_activity(legacy.len().await + v2.as_ref().map_or(0, |h| h.count()));
     }
 }
 
-/// The "consumers" signal `pulpit_spotify::spawn_push` reads: how many
-/// live state consumers exist right now - connected legacy + v2 clients
-/// plus whatever host-local consumer `extra` counts (the desktop adds
-/// its visible editor window). Computed on demand from the poller's own
-/// thread, which asks at most every few seconds; no sampler task, so an
-/// idle host gains no periodic wakeup. A contended legacy hub counts as
-/// one consumer (poll rather than go stale). `v2_hub` is `None` when the
-/// v2 stack failed to start.
+/// On-demand consumer count reader (legacy + v2 + optional host-local consumer).
 pub fn consumer_reader(
-    legacy: Arc<pulpit_legacy::Hub>,
-    v2_hub: Option<Arc<pulpit_v2::V2Hub>>,
+    legacy: Arc<Hub>,
+    v2_hub: Option<Arc<V2Hub>>,
     extra: Option<Arc<dyn Fn() -> usize + Send + Sync + 'static>>,
 ) -> Arc<dyn Fn() -> usize + Send + Sync + 'static> {
     Arc::new(move || {
-        let legacy = legacy.try_len().unwrap_or(1);
-        let v2 = v2_hub.as_ref().map_or(0, |hub| hub.count());
-        // the host-local check is the expensive one (the desktop asks
-        // the UI thread); skip it when a client already counts
-        if legacy + v2 > 0 {
-            return legacy + v2;
+        let n = legacy.try_len().unwrap_or(1) + v2_hub.as_ref().map_or(0, |h| h.count());
+        if n > 0 {
+            n
+        } else {
+            extra.as_deref().map_or(0, |f| f())
         }
-        extra.as_deref().map_or(0, |f| f())
     })
 }
 
-/// The extension packages native code replaces (their JS runtimes were
-/// the heaviest part of the fleet); `ExtManager::load` must skip them.
-/// One list, both hosts.
+/// Extension packages replaced by native Rust implementations.
 pub fn native_replaced() -> Vec<String> {
-    ["deckboard-system-info", "deckboard-callurl"]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+    vec!["deckboard-system-info".into(), "deckboard-callurl".into()]
 }
 
-/// Register one button-style source so the legacy mapper can style its
-/// tiles (see [`register_inputs`]). `font_icon` defaults to the "fas"
-/// family like the original's inputs.
-fn register_input(
-    value: &str,
-    icon: Option<&str>,
-    color: Option<&str>,
-    font_icon: &str,
-    mode: Option<&str>,
-    command: Option<&str>,
-) {
-    pulpit_legacy::props::register_extension_input(pulpit_legacy::props::ExtInput {
-        value: value.to_string(),
-        icon: icon.map(str::to_string),
-        color: color.map(str::to_string),
-        font_icon: Some(font_icon.to_string()),
-        mode: mode.map(str::to_string),
-        command: command.map(str::to_string),
+fn reg(v: &str, icon: Option<&str>, color: &str, font: &str, mode: Option<&str>) {
+    props::register_extension_input(props::ExtInput {
+        value: v.into(),
+        icon: icon.map(Into::into),
+        color: Some(color.into()),
+        font_icon: Some(font.into()),
+        mode: mode.map(Into::into),
+        command: None,
     });
 }
 
-/// Register every button-style source with the legacy mapper so its
-/// tiles resolve icon/color/mode: extension inputs plus the native
-/// Voicemeeter, Discord, system-info, callurl and AI dev-work
-/// declarations. One sweep for both hosts; call once after
-/// `ExtManager::load`, before any board is mapped.
+/// Register all extension and native button-style inputs with the legacy mapper.
 pub fn register_inputs(ext: &pulpit_ext::ExtManager) {
-    // extension inputs style tiles the same way the original's
-    // getExtensionButton did
-    for input in ext.inputs() {
-        register_input(
-            &input.value,
-            input.icon.as_deref(),
-            input.color.as_deref(),
-            input.font_icon.as_deref().unwrap_or("fas"),
-            input.mode.as_deref(),
-            input.command.as_deref(),
-        );
+    for i in ext.inputs().iter().cloned() {
+        let font = Some(i.font_icon.unwrap_or_else(|| "fas".into()));
+        props::register_extension_input(props::ExtInput {
+            value: i.value,
+            icon: i.icon,
+            color: i.color,
+            font_icon: font,
+            mode: i.mode,
+            command: i.command,
+        });
     }
-    // the native Voicemeeter bridge replaces the ffi-napi extension
-    for (value, icon, font_icon, color) in pulpit_vm::input_declarations() {
-        register_input(value, icon, Some(color), font_icon, None, None);
+    for (v, i, f, c) in pulpit_vm::input_declarations() {
+        reg(v, i, c, f, None);
     }
-    // native Discord RPC (colors/icons/modes from the discord-deckboard
-    // package; the custom-value mode is what makes the mute/deaf tiles
-    // watch their pushed ON/OFF label)
-    for (value, icon, color, mode) in pulpit_discord::input_declarations() {
-        register_input(value, Some(icon), Some(color), "fas", mode, None);
+    for (v, i, f, c, m) in pulpit_sysinfo::input_declarations() {
+        reg(v, Some(i), c, f, Some(m));
     }
-    // native system-info (values copied from the JS package's inputs,
-    // including its odd `headphones` icon); the graph mode is what makes
-    // the CPU/RAM tiles render as graphs
-    for (value, icon, font_icon, color, mode) in pulpit_sysinfo::input_declarations() {
-        register_input(value, Some(icon), Some(color), font_icon, Some(mode), None);
+    reg("url-to-call", Some("link"), "#ff29df", "fas", None);
+    for (v, i, c, m) in pulpit_aidev::input_declarations() {
+        reg(v, Some(i), c, "fas", Some(m));
     }
-    // native callurl (from the JS package's single input)
-    register_input(
-        "url-to-call",
-        Some("link"),
-        Some("#ff29df"),
-        "fas",
-        None,
-        None,
-    );
-    // native AI dev-work display tiles (plan limits, agent progress)
-    for (value, icon, color, mode) in pulpit_aidev::input_declarations() {
-        register_input(value, Some(icon), Some(color), "fas", Some(mode), None);
-    }
-    // native Spotify (control buttons + the custom-value toggles and
-    // slider/status shapes the pushed state keys drive)
-    for (value, icon, color, mode) in pulpit_spotify::input_declarations() {
-        register_input(value, Some(icon), Some(color), "fas", mode, None);
-    }
-    // native utility tools (clock, timer, stopwatch, counter)
-    for (value, icon, color, mode) in pulpit_tools::input_declarations() {
-        register_input(value, Some(icon), Some(color), "fas", mode, None);
-    }
-    // Christmas mode: the days-until-Wigilia display tile
-    for (value, icon, color, mode) in pulpit_season::input_declarations() {
-        register_input(value, Some(icon), Some(color), "fas", mode, None);
-    }
-    // native system media (SMTC): the now-playing display tile, transport
-    // buttons and the seek slider, for any player the system reports
-    for (value, icon, color, mode) in pulpit_os::media::input_declarations() {
-        register_input(value, Some(icon), Some(color), "fas", mode, None);
+    let fas = [
+        pulpit_discord::input_declarations(),
+        pulpit_spotify::input_declarations(),
+        pulpit_tools::input_declarations(),
+        pulpit_season::input_declarations(),
+        pulpit_os::media::input_declarations(),
+    ];
+    for (v, i, c, m) in fas.into_iter().flatten() {
+        reg(v, Some(i), c, "fas", m);
     }
 }
 
-/// The AI dev-work producer's source locations: `config` (the
-/// `PULPIT_AIDEV_CONFIG` override or `pulpitApp/aidev.json`, resolved by
-/// the host) plus the transcript roots in the real user home (they live
-/// outside the pulpitApp data dir). One place, both hosts.
-pub fn aidev_paths(config: std::path::PathBuf) -> pulpit_aidev::Paths {
-    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+/// Source paths for the AI dev-work producer (`config` plus user-home roots).
+pub fn aidev_paths(config: PathBuf) -> pulpit_aidev::Paths {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let p = |parts: &[&str]| parts.iter().fold(home.clone(), |acc, s| acc.join(s));
     pulpit_aidev::Paths {
         config,
-        zcode_cli: home.join(".zcode").join("cli"),
-        claude_projects: home.join(".claude").join("projects"),
-        codex_sessions: home.join(".codex").join("sessions"),
-        opencode_db: home
-            .join(".local")
-            .join("share")
-            .join("opencode")
-            .join("opencode.db"),
-        antigravity_conversations: home
-            .join(".gemini")
-            .join("antigravity")
-            .join("conversations"),
+        zcode_cli: p(&[".zcode", "cli"]),
+        claude_projects: p(&[".claude", "projects"]),
+        codex_sessions: p(&[".codex", "sessions"]),
+        opencode_db: p(&[".local", "share", "opencode", "opencode.db"]),
+        antigravity_conversations: p(&[".gemini", "antigravity", "conversations"]),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::art::{attach_image, SharedArtLru, SHARED_ART_LRU_CAP};
+    use crate::media::{
+        forward_media, forward_media_disabled, ART_DATA_KEY, ART_EXT_KEY, ART_KEY_KEY,
+    };
+    use crate::spotify::{
+        forward_spotify_disabled, forward_spotify_with, take_art_url, ArtFetch, ART_URL_KEY,
+    };
+    use base64::Engine as _;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        Mutex,
+    };
+    use tokio::sync::mpsc::unbounded_channel as chan;
 
-    use pulpit_v2::StateEngine;
-
-    /// Records every lane; the host lane can be told to "not deliver"
-    /// (hidden desktop window).
     struct FakeFeed {
-        engine: StateEngine,
-        broadcasts: std::sync::Mutex<Vec<String>>,
-        emit_attempts: AtomicUsize,
-        emits: std::sync::Mutex<Vec<Value>>,
-        emit_delivers: AtomicBool,
+        engine: pulpit_v2::StateEngine,
+        bcast: Mutex<Vec<String>>,
+        attempts: AtomicUsize,
+        emits: Mutex<Vec<Value>>,
+        delivers: AtomicBool,
     }
 
     impl FakeFeed {
-        fn delivering() -> FakeFeed {
-            FakeFeed {
-                engine: StateEngine::new(64),
-                broadcasts: std::sync::Mutex::new(Vec::new()),
-                emit_attempts: AtomicUsize::new(0),
-                emits: std::sync::Mutex::new(Vec::new()),
-                emit_delivers: AtomicBool::new(true),
-            }
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                engine: pulpit_v2::StateEngine::new(64),
+                bcast: Mutex::default(),
+                attempts: AtomicUsize::new(0),
+                emits: Mutex::default(),
+                delivers: AtomicBool::new(true),
+            })
         }
-
-        fn broadcasts(&self) -> Vec<String> {
-            self.broadcasts.lock().unwrap().clone()
-        }
-
         fn emits(&self) -> Vec<Value> {
             self.emits.lock().unwrap().clone()
+        }
+        fn bcast(&self) -> Vec<String> {
+            self.bcast.lock().unwrap().clone()
+        }
+        fn val(&self, k: &str) -> Option<Value> {
+            self.engine.snapshot().values.get(k).cloned()
         }
     }
 
     impl ClientFeed for FakeFeed {
-        fn engine_set(&self, key: &str, value: Value) {
-            self.engine.set(&pulpit_v2::ext_channel(key), value);
+        fn engine_set(&self, k: &str, v: Value) {
+            self.engine.set(&pulpit_v2::ext_channel(k), v);
         }
-        async fn broadcast_status(&self, payload: &str) {
-            self.broadcasts.lock().unwrap().push(payload.to_string());
+        async fn broadcast_status(&self, p: &str) {
+            self.bcast.lock().unwrap().push(p.into());
         }
-        fn emit_status(&self, payload: &Value) -> bool {
-            self.emit_attempts.fetch_add(1, Ordering::Relaxed);
-            if self.emit_delivers.load(Ordering::Relaxed) {
-                self.emits.lock().unwrap().push(payload.clone());
-                true
-            } else {
-                false
+        fn emit_status(&self, p: &Value) -> bool {
+            self.attempts.fetch_add(1, Relaxed);
+            if !self.delivers.load(Relaxed) {
+                return false;
             }
+            self.emits.lock().unwrap().push(p.clone());
+            true
         }
     }
 
-    /// Speaker stub: fixed snapshot, no SQLite behind it.
-    struct FakeSpeaker {
-        volume: f32,
-        muted: bool,
-        device: &'static str,
-    }
-
-    impl pulpit_legacy::Backend for FakeSpeaker {
+    struct FakeSpeaker(f32, bool, &'static str);
+    impl Backend for FakeSpeaker {
         fn get_boards(&self) -> Vec<pulpit_db::BoardRow> {
-            Vec::new()
+            vec![]
         }
-        fn get_board(&self, _board_id: i64) -> Option<pulpit_db::BoardRow> {
+        fn get_board(&self, _: i64) -> Option<pulpit_db::BoardRow> {
             None
         }
-        fn get_buttons_by_board(&self, _board_id: i64) -> Vec<pulpit_db::ButtonRow> {
-            Vec::new()
+        fn get_buttons_by_board(&self, _: i64) -> Vec<pulpit_db::ButtonRow> {
+            vec![]
         }
-        fn get_button(&self, _id: i64) -> Option<pulpit_db::ButtonRow> {
+        fn get_button(&self, _: i64) -> Option<pulpit_db::ButtonRow> {
             None
         }
-        fn exec(
-            &self,
-            _button: pulpit_db::ButtonRow,
-            _is_tap_start: bool,
-            _sink: &mut dyn pulpit_actions::EventSink,
-        ) {
+        fn exec(&self, _: pulpit_db::ButtonRow, _: bool, _: &mut dyn pulpit_actions::EventSink) {}
+        fn slider(&self, _: pulpit_db::ButtonRow, _: f64) {}
+        fn speaker_snapshot(&self, w: bool) -> (Option<f32>, Option<bool>, Option<String>) {
+            (Some(self.0), Some(self.1), w.then(|| self.2.into()))
         }
-        fn slider(&self, _button: pulpit_db::ButtonRow, _value: f64) {}
-        fn speaker_snapshot(
-            &self,
-            want_device: bool,
-        ) -> (Option<f32>, Option<bool>, Option<String>) {
+    }
+
+    fn img(e: &Value, k: &str) -> Option<String> {
+        e["data"][k].get("image")?.as_str().map(str::to_string)
+    }
+
+    fn sp(url: Option<&str>, c: &str) -> Value {
+        let mut v = json!({"spotify-playing":"ON","spotify-auth":"ok","spotify-now-playing":{"title":"S","rows":[],"compact":c}});
+        if let Some(u) = url {
+            v[ART_URL_KEY] = json!(u);
+        }
+        v
+    }
+
+    async fn fwd(f: &FakeFeed, g: &mut ProducerGate, v: &Value) {
+        forward_snapshot(f, StatusApp::CustomValue, g, v).await;
+    }
+
+    #[test]
+    fn shared_art_lru_evicts_promotes_and_withholds_multi_ref() {
+        let lru = SharedArtLru::new();
+        assert!((0..SHARED_ART_LRU_CAP).all(|i| lru.touch(&format!("h{i}")).is_empty()));
+        assert_eq!(
+            (lru.touch("h-new"), lru.touch("h0")),
+            (vec!["h0".into()], vec!["h1".into()])
+        );
+
+        let lru = SharedArtLru::new();
+        (0..SHARED_ART_LRU_CAP).for_each(|i| {
+            lru.touch(&format!("h{i}"));
+        });
+        assert!(lru.touch("h0").is_empty() && lru.touch("h-new") == ["h1"]);
+        assert!((0..3).all(|_| lru.touch("h-new").is_empty()));
+
+        let lru = SharedArtLru::new();
+        lru.entries
+            .lock()
+            .unwrap()
+            .extend((0..SHARED_ART_LRU_CAP).map(|_| "shared".into()));
+        let got: Vec<_> = (0..=SHARED_ART_LRU_CAP)
+            .flat_map(|i| lru.touch(&format!("n{i}")))
+            .collect();
+        assert_eq!(got, ["shared", "n0"]);
+    }
+
+    #[tokio::test]
+    async fn forward_gating_retries_samples_push_and_speaker() {
+        let (f, mut g) = (FakeFeed::new(), ProducerGate::default());
+        let s = json!({ "speaker-volume": 0.5, "speaker-muted": false });
+        fwd(&f, &mut g, &s).await;
+        assert_eq!(f.val("ext.speaker-volume"), Some(json!(0.5)));
+        assert_eq!(f.val("ext.speaker-muted"), Some(json!(false)));
+        let e0 =
+            r#"{"app":"APP_CUSTOM_VALUE","data":{"speaker-muted":false,"speaker-volume":0.5}}"#;
+        let e1 = r#"{"app":"APP_CUSTOM_VALUE","data":{"speaker-muted":true}}"#;
+        assert_eq!(
+            (f.bcast(), &f.emits()[0]["data"]["speaker-volume"]),
+            (vec![e0.into()], &json!(0.5))
+        );
+        fwd(&f, &mut g, &s).await;
+        fwd(
+            &f,
+            &mut g,
+            &json!({ "speaker-volume": 0.5, "speaker-muted": true }),
+        )
+        .await;
+        assert_eq!(f.bcast(), [e0, e1]);
+
+        let (f, mut g) = (FakeFeed::new(), ProducerGate::default());
+        f.delivers.store(false, Relaxed);
+        let s = json!({ "speaker-volume": 0.42 });
+        fwd(&f, &mut g, &s).await;
+        fwd(&f, &mut g, &s).await;
+        assert_eq!((f.bcast().len(), f.attempts.load(Relaxed)), (1, 2));
+        f.delivers.store(true, Relaxed);
+        fwd(&f, &mut g, &s).await;
+        assert_eq!((f.bcast().len(), f.emits().len()), (1, 1));
+
+        let (f, mut g) = (FakeFeed::new(), ProducerGate::default());
+        let smp = json!({ "si-load-cpu": { "title": "CPU", "value": "45.2", "suffix": "%" } });
+        fwd(&f, &mut g, &smp).await;
+        fwd(&f, &mut g, &smp).await;
+        assert_eq!(
             (
-                Some(self.volume),
-                Some(self.muted),
-                want_device.then(|| self.device.to_string()),
-            )
+                f.bcast().len(),
+                f.emits().len(),
+                f.engine.drain_dirty().len()
+            ),
+            (2, 2, 1)
+        );
+
+        let f = FakeFeed::new();
+        let val = json!({ "toggle-microphone": "ON" });
+        push_values(&*f, StatusApp::CustomValue, &val).await;
+        push_values(&*f, StatusApp::CustomValue, &val).await;
+        assert_eq!((f.bcast().len(), f.emits().len()), (2, 2));
+        assert_eq!(f.val("ext.toggle-microphone"), Some(json!("ON")));
+
+        let (f, mut g) = (FakeFeed::new(), ProducerGate::default());
+        let b1: Arc<dyn Backend> = Arc::new(FakeSpeaker(42.0, false, "speakers"));
+        speaker_tick(&*f, &b1, &mut g, true).await;
+        let lvl = (42.0f32 / 100.0 * 1000.0).round() / 1000.0;
+        assert_eq!(f.val("ext.speaker-volume"), Some(json!(lvl)));
+        assert_eq!(f.val("ext.speaker-muted"), Some(json!(false)));
+        assert_eq!(f.val("ext.speaker-device"), Some(json!("speakers")));
+        let p0 =
+            json!({"app":"APP_CUSTOM_VALUE","data":{"speaker-muted":false,"speaker-volume":lvl}});
+        let p1 = r#"{"app":"THIRD_PARTY_APP","data":{"speaker-device":"speakers"}}"#;
+        assert_eq!(f.bcast(), [p0.to_string(), p1.into()]);
+        speaker_tick(&*f, &b1, &mut g, false).await;
+        let b2: Arc<dyn Backend> = Arc::new(FakeSpeaker(43.0, false, "speakers"));
+        speaker_tick(&*f, &b2, &mut g, false).await;
+        let nxt = (43.0f32 / 100.0 * 1000.0).round() / 1000.0;
+        let p2 = json!({"app":"APP_CUSTOM_VALUE","data":{"speaker-volume":nxt}}).to_string();
+        assert_eq!((f.bcast().len(), f.bcast()[2].as_str()), (3, p2.as_str()));
+    }
+
+    #[tokio::test]
+    async fn media_and_spotify_pumps_and_cross_lane_churn() {
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let dir = tempfile::tempdir().unwrap();
+        let assets = Arc::new(pulpit_v2::AssetStore::open(dir.path().to_path_buf()).unwrap());
+        let board = assets.import_bytes(b"board-image", "png").unwrap();
+        let has = |h: &str| assets.get(h).is_some();
+        let np = |t: &str| json!({ "title": t, "rows": [] });
+
+        // media: import, digest memo, swap, internal key strip, disabled
+        let (f, (tx, rx), art) = (FakeFeed::new(), chan(), Arc::new(SharedArtLru::new()));
+        let p = tokio::spawn(forward_media(f.clone(), rx, Some(assets.clone()), art));
+        let d1 = pulpit_os::media::art_digest(b"c1");
+        let d2 = pulpit_os::media::art_digest(b"c2");
+        for s in [
+            json!({"media-playing":"ON","media-now-playing":np("T1"),"media-art-data":b64(b"c0"),"media-art-ext":"jpg"}),
+            json!({"media-progress":"0.1","media-now-playing":np("T2"),"media-art-key":d1,"media-art-data":b64(b"c1"),"media-art-ext":"jpg"}),
+            json!({"media-progress":"0.2","media-now-playing":np("T3"),"media-art-key":d1}),
+            json!({"media-now-playing":np("T4"),"media-art-key":d2,"media-art-data":b64(b"c2"),"media-art-ext":"jpg"}),
+        ] {
+            tx.send(s).unwrap();
         }
-    }
+        drop(tx);
+        p.await.unwrap();
+        let e = f.emits();
+        let mh = |i: usize| img(&e[i], "media-now-playing").unwrap();
+        assert_eq!((mh(0).len(), mh(1)), (64, mh(2)));
+        assert_ne!(mh(2), mh(3));
+        assert_eq!(assets.get(&mh(0)).unwrap(), b"c0");
+        assert_eq!(assets.get(&mh(1)).unwrap(), b"c1");
+        assert_eq!(assets.get(&mh(3)).unwrap(), b"c2");
+        let mk = [ART_KEY_KEY, ART_DATA_KEY, ART_EXT_KEY];
+        assert!(e
+            .iter()
+            .all(|x| mk.iter().all(|k| x["data"].get(k).is_none())));
+        let f = FakeFeed::new();
+        forward_media_disabled(f.clone()).await;
+        assert_eq!(f.val("ext.media-playing"), Some(json!("OFF")));
 
-    #[tokio::test]
-    async fn forward_prefixes_v2_channels_and_shapes_the_legacy_packet() {
-        let feed = FakeFeed::delivering();
-        let mut gate = ProducerGate::default();
-        forward_snapshot(
-            &feed,
-            StatusApp::CustomValue,
-            &mut gate,
-            &serde_json::json!({ "speaker-volume": 0.5, "speaker-muted": false }),
-        )
-        .await;
+        // spotify: take_art_url, attach_image, memo cache, missing store, disabled
+        let (url, snp) = ("https://i.scdn.co/image/300", "spotify-now-playing");
+        let mut s = sp(Some(url), "");
+        assert_eq!(take_art_url(&mut s).as_deref(), Some(url));
+        assert_eq!(take_art_url(&mut s), None);
+        attach_image(&mut s, snp, Some("ab12"));
+        assert_eq!(s[snp]["image"], "ab12");
+        attach_image(&mut s, snp, None);
+        assert!(s[snp].get("image").is_none());
 
-        // v2 lane: ext.-prefixed channels (CORE-01)
-        let sync = feed.engine.snapshot();
-        assert_eq!(sync.values["ext.speaker-volume"], serde_json::json!(0.5));
-        assert_eq!(sync.values["ext.speaker-muted"], serde_json::json!(false));
-
-        // legacy lane: the exact APP_CUSTOM_VALUE packet shape, built by
-        // serde (keys sorted, values serialized)
-        assert_eq!(
-            feed.broadcasts(),
-            [r#"{"app":"APP_CUSTOM_VALUE","data":{"speaker-muted":false,"speaker-volume":0.5}}"#]
-        );
-        // host lane: the same payload
-        assert_eq!(feed.emits().len(), 1);
-        assert_eq!(
-            feed.emits()[0]["data"]["speaker-volume"],
-            serde_json::json!(0.5)
-        );
-    }
-
-    #[tokio::test]
-    async fn identical_snapshots_broadcast_once_until_a_key_changes() {
-        // CORE-05: an unchanged value must not re-broadcast every tick
-        let feed = FakeFeed::delivering();
-        let mut gate = ProducerGate::default();
-        let snapshot = serde_json::json!({ "speaker-volume": 0.42, "speaker-muted": false });
-        forward_snapshot(&feed, StatusApp::CustomValue, &mut gate, &snapshot).await;
-        forward_snapshot(&feed, StatusApp::CustomValue, &mut gate, &snapshot).await;
-        assert_eq!(feed.broadcasts().len(), 1);
-
-        // one changed key sends exactly that key
-        let changed = serde_json::json!({ "speaker-volume": 0.42, "speaker-muted": true });
-        forward_snapshot(&feed, StatusApp::CustomValue, &mut gate, &changed).await;
-        assert_eq!(feed.broadcasts().len(), 2);
-        assert_eq!(
-            feed.broadcasts()[1],
-            r#"{"app":"APP_CUSTOM_VALUE","data":{"speaker-muted":true}}"#
-        );
-    }
-
-    #[tokio::test]
-    async fn undelivered_host_emits_retry_without_re_broadcasting() {
-        // plan 004's pump contract: a hidden window must not advance the
-        // gate - but tablets must not hear the value twice either
-        let feed = FakeFeed::delivering();
-        feed.emit_delivers.store(false, Ordering::Relaxed);
-        let mut gate = ProducerGate::default();
-        let snapshot = serde_json::json!({ "speaker-volume": 0.42 });
-        forward_snapshot(&feed, StatusApp::CustomValue, &mut gate, &snapshot).await;
-        forward_snapshot(&feed, StatusApp::CustomValue, &mut gate, &snapshot).await;
-        // hub lane advanced after its one broadcast; host lane retried
-        assert_eq!(feed.broadcasts().len(), 1);
-        assert_eq!(feed.emit_attempts.load(Ordering::Relaxed), 2);
-
-        // the window shows: the pending value finally lands, still with
-        // no extra hub broadcast
-        feed.emit_delivers.store(true, Ordering::Relaxed);
-        forward_snapshot(&feed, StatusApp::CustomValue, &mut gate, &snapshot).await;
-        assert_eq!(feed.broadcasts().len(), 1);
-        assert_eq!(feed.emits().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn graph_sample_keys_keep_flowing_on_identical_values() {
-        // sparklines append a sample per push (App.vue mergeCustomValues
-        // and the stock client do the same), so a repeated identical
-        // reading must still go out
-        let feed = FakeFeed::delivering();
-        let mut gate = ProducerGate::default();
-        let sample = serde_json::json!({
-            "si-load-cpu": { "title": "CPU Load", "value": "45.2", "suffix": "%" }
+        let (calls, f, (tx, rx)) = (Arc::new(AtomicUsize::new(0)), FakeFeed::new(), chan());
+        let c = calls.clone();
+        let fetch: ArtFetch = Arc::new(move |u| {
+            c.fetch_add(1, Relaxed);
+            Some((format!("bytes-{u}").into_bytes(), "jpg"))
         });
-        forward_snapshot(&feed, StatusApp::CustomValue, &mut gate, &sample).await;
-        forward_snapshot(&feed, StatusApp::CustomValue, &mut gate, &sample).await;
-        assert_eq!(feed.broadcasts().len(), 2);
-        assert_eq!(feed.emits().len(), 2);
-        // the engine's series lane gets every push too
-        assert_eq!(feed.engine.drain_dirty().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn push_values_fans_out_without_a_gate() {
-        // CORE-04's exec lane: every user-driven push reaches every lane
-        let feed = FakeFeed::delivering();
-        push_values(
-            &feed,
-            StatusApp::CustomValue,
-            &serde_json::json!({ "toggle-microphone": "ON" }),
-        )
-        .await;
-        push_values(
-            &feed,
-            StatusApp::CustomValue,
-            &serde_json::json!({ "toggle-microphone": "ON" }),
-        )
-        .await;
-        assert_eq!(feed.broadcasts().len(), 2);
-        assert_eq!(feed.emits().len(), 2);
-        let sync = feed.engine.snapshot();
+        let p = tokio::spawn(forward_spotify_with(
+            f.clone(),
+            rx,
+            Some(assets.clone()),
+            fetch,
+            Arc::new(SharedArtLru::new()),
+        ));
+        for x in [sp(Some(url), "1"), sp(Some(url), "2"), sp(None, "3")] {
+            tx.send(x).unwrap();
+        }
+        drop(tx);
+        p.await.unwrap();
+        assert_eq!(calls.load(Relaxed), 1);
+        assert!(f.val("ext.spotify-art-url").is_none());
+        let e = f.emits();
+        let h0 = img(&e[0], snp).unwrap();
         assert_eq!(
-            sync.values["ext.toggle-microphone"],
-            serde_json::json!("ON")
+            (h0.len(), img(&e[1], snp).as_deref()),
+            (64, Some(h0.as_str()))
         );
-    }
-
-    #[tokio::test]
-    async fn speaker_tick_uses_prefixed_channels_and_gates_repeats() {
-        let feed = FakeFeed::delivering();
-        let backend: Arc<dyn pulpit_legacy::Backend> = Arc::new(FakeSpeaker {
-            volume: 42.0,
-            muted: false,
-            device: "speakers",
-        });
-        let mut gate = ProducerGate::default();
-        speaker_tick(&feed, &backend, &mut gate, true).await;
-
-        // CORE-01: the engine channels are the prefixed ones the v2
-        // tiles declare, and the level is the n/100 fraction (f32
-        // artifact included - the wire value matches the old pumps)
-        let level = (42.0f32 / 100.0 * 1000.0).round() / 1000.0;
-        let sync = feed.engine.snapshot();
-        assert_eq!(sync.values["ext.speaker-volume"], serde_json::json!(level));
-        assert_eq!(sync.values["ext.speaker-muted"], serde_json::json!(false));
-        assert_eq!(
-            sync.values["ext.speaker-device"],
-            serde_json::json!("speakers")
+        assert!(
+            img(&e[2], snp).is_none()
+                && assets.get(&h0).unwrap() == format!("bytes-{url}").as_bytes()
         );
 
-        // volume/mute under APP_CUSTOM_VALUE, device under
-        // THIRD_PARTY_APP, both in the legacy packet shapes
-        let volume_packet = serde_json::json!({
-            "app": "APP_CUSTOM_VALUE",
-            "data": { "speaker-muted": false, "speaker-volume": level },
-        })
-        .to_string();
-        assert_eq!(
-            feed.broadcasts(),
-            [
-                volume_packet,
-                r#"{"app":"THIRD_PARTY_APP","data":{"speaker-device":"speakers"}}"#.to_string(),
-            ]
+        let (f, (tx, rx), art) = (FakeFeed::new(), chan(), Arc::new(SharedArtLru::new()));
+        let p = tokio::spawn(forward_spotify_with(
+            f.clone(),
+            rx,
+            None,
+            Arc::new(|_| panic!("no")),
+            art,
+        ));
+        tx.send(sp(Some(url), "x")).unwrap();
+        drop(tx);
+        p.await.unwrap();
+        assert!(
+            img(&f.emits()[0], snp).is_none() && f.emits()[0]["data"].get(ART_URL_KEY).is_none()
         );
 
-        // CORE-05: unchanged ticks stay silent; a changed volume sends
-        // just the changed keys
-        speaker_tick(&feed, &backend, &mut gate, false).await;
-        assert_eq!(feed.broadcasts().len(), 2);
-        let backend: Arc<dyn pulpit_legacy::Backend> = Arc::new(FakeSpeaker {
-            volume: 43.0,
-            muted: false,
-            device: "speakers",
-        });
-        speaker_tick(&feed, &backend, &mut gate, false).await;
-        assert_eq!(feed.broadcasts().len(), 3);
-        let next = (43.0f32 / 100.0 * 1000.0).round() / 1000.0;
+        let f = FakeFeed::new();
+        forward_spotify_disabled(f.clone()).await;
         assert_eq!(
-            feed.broadcasts()[2],
-            serde_json::json!({
-                "app": "APP_CUSTOM_VALUE",
-                "data": { "speaker-volume": next },
-            })
-            .to_string()
+            (f.engine.snapshot().values.len(), f.val("ext.spotify-auth")),
+            (1, Some(json!("off")))
         );
+
+        // cross-lane churn: SMTC churns past cap while Spotify keeps re-touching one album
+        let (art, spf, mdf) = (
+            Arc::new(SharedArtLru::new()),
+            FakeFeed::new(),
+            FakeFeed::new(),
+        );
+        let ((btx, brx), (atx, arx)) = (chan(), chan());
+        let f: ArtFetch = Arc::new(|u| Some((format!("art-{u}").into_bytes(), "jpg")));
+        let a = Some(assets.clone());
+        let pb = tokio::spawn(forward_spotify_with(
+            spf.clone(),
+            brx,
+            a.clone(),
+            f,
+            art.clone(),
+        ));
+        let pa = tokio::spawn(forward_media(mdf.clone(), arx, a, art));
+        let su = Some("https://i.scdn.co/s");
+        btx.send(sp(su, "init")).unwrap();
+        let n = SHARED_ART_LRU_CAP + 1;
+        for i in 0..n {
+            let b = b64(format!("smtc-{i}").as_bytes());
+            let m = json!({"media-playing":"ON","media-now-playing":np(&format!("T{i}")),"media-art-data":b,"media-art-ext":"jpg"});
+            atx.send(m).unwrap();
+            btx.send(sp(su, &i.to_string())).unwrap();
+        }
+        drop((atx, btx));
+        pa.await.unwrap();
+        pb.await.unwrap();
+        let (be, ae) = (spf.emits(), mdf.emits());
+        let album = img(&be[0], snp).unwrap();
+        assert!(be
+            .iter()
+            .all(|x| img(x, snp).as_deref() == Some(album.as_str())));
+        assert!(has(&album) && has(&board));
+        let ah = |i: usize| img(&ae[i], "media-now-playing").unwrap();
+        assert!(!has(&ah(0)) && has(&ah(n - 1)));
     }
 }

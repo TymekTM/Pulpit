@@ -1,6 +1,3 @@
-//! Application: initializes structured logging (Plog) before any
-//! ViewModel can emit a line.
-
 package app.pulpit.mobile
 
 import android.app.Application

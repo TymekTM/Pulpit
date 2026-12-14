@@ -1,16 +1,11 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Injected clock for deterministic unit testing.
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
-
-/// Real system clock reading elapsed milliseconds since the Unix epoch.
 pub struct SystemClock;
-
 impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
         SystemTime::now()
@@ -20,7 +15,22 @@ impl Clock for SystemClock {
     }
 }
 
-/// Action to execute when a countdown timer reaches 0.
+fn toggle_run(running: &mut bool, started: &mut u64, elapsed: &mut u64, now: u64) {
+    if *running {
+        *elapsed += now.saturating_sub(*started);
+        *running = false;
+    } else {
+        (*started, *running) = (now, true);
+    }
+}
+fn elapsed_now(running: bool, started: u64, elapsed: u64, now: u64) -> u64 {
+    if running {
+        elapsed + now.saturating_sub(started)
+    } else {
+        elapsed
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "target")]
 pub enum FinishAction {
@@ -33,7 +43,6 @@ pub enum FinishAction {
     Board(i64),
 }
 
-/// Pure countdown timer state machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimerState {
     pub duration_ms: u64,
@@ -43,20 +52,11 @@ pub struct TimerState {
     pub elapsed_ms: u64,
     pub finished: bool,
 }
-
 impl Default for TimerState {
     fn default() -> Self {
-        Self {
-            duration_ms: 300_000, // 5 min default
-            finish_action: FinishAction::None,
-            running: false,
-            started_at_ms: 0,
-            elapsed_ms: 0,
-            finished: false,
-        }
+        Self::new(300_000, FinishAction::None)
     }
 }
-
 impl TimerState {
     pub fn new(duration_ms: u64, finish_action: FinishAction) -> Self {
         Self {
@@ -68,147 +68,91 @@ impl TimerState {
             finished: false,
         }
     }
-
-    /// Tap interaction:
-    /// - If finished: restarts from beginning
-    /// - If running: pauses
-    /// - If paused: starts/resumes
     pub fn tap(&mut self, now_ms: u64) {
         if self.finished {
-            self.finished = false;
-            self.elapsed_ms = 0;
-            self.started_at_ms = now_ms;
-            self.running = true;
-        } else if self.running {
-            self.elapsed_ms += now_ms.saturating_sub(self.started_at_ms);
-            self.running = false;
-        } else {
-            self.started_at_ms = now_ms;
-            self.running = true;
+            self.reset();
         }
+        toggle_run(
+            &mut self.running,
+            &mut self.started_at_ms,
+            &mut self.elapsed_ms,
+            now_ms,
+        );
     }
-
-    /// Reset interaction (long-press or double-tap).
     pub fn reset(&mut self) {
-        self.running = false;
-        self.started_at_ms = 0;
-        self.elapsed_ms = 0;
-        self.finished = false;
+        (
+            self.running,
+            self.started_at_ms,
+            self.elapsed_ms,
+            self.finished,
+        ) = (false, 0, 0, false);
     }
-
-    /// Advancing time / tick: checks if the timer has reached zero.
-    /// Returns `Some(FinishAction)` if it completed on this tick.
     pub fn tick(&mut self, now_ms: u64) -> Option<FinishAction> {
-        if !self.running {
-            return None;
-        }
-        let total_elapsed = self.elapsed_ms + now_ms.saturating_sub(self.started_at_ms);
-        if total_elapsed >= self.duration_ms {
-            self.elapsed_ms = self.duration_ms;
-            self.running = false;
-            self.finished = true;
-            Some(self.finish_action.clone())
-        } else {
-            None
-        }
-    }
-
-    /// Remaining time in milliseconds.
-    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
-        if self.finished {
-            0
-        } else if self.running {
-            let total_elapsed = self.elapsed_ms + now_ms.saturating_sub(self.started_at_ms);
-            self.duration_ms.saturating_sub(total_elapsed)
-        } else {
-            self.duration_ms.saturating_sub(self.elapsed_ms)
-        }
-    }
-
-    /// Compact state pushed to clients.
-    pub fn compact_state(&self, now_ms: u64) -> Value {
-        json!({
-            "type": "timer",
-            "running": self.running,
-            "startedAtMs": self.started_at_ms,
-            "elapsedMs": self.elapsed_ms,
-            "durationMs": self.duration_ms,
-            "finished": self.finished,
-            "remainingMs": self.remaining_ms(now_ms),
+        let done = self.running
+            && elapsed_now(true, self.started_at_ms, self.elapsed_ms, now_ms) >= self.duration_ms;
+        done.then(|| {
+            (self.elapsed_ms, self.running, self.finished) = (self.duration_ms, false, true);
+            self.finish_action.clone()
         })
     }
-
-    /// Formatted label for legacy stock client (mm:ss).
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        if self.finished {
+            return 0;
+        }
+        let el = elapsed_now(self.running, self.started_at_ms, self.elapsed_ms, now_ms);
+        self.duration_ms.saturating_sub(el)
+    }
+    pub fn compact_state(&self, now_ms: u64) -> Value {
+        json!({
+            "type": "timer", "running": self.running, "startedAtMs": self.started_at_ms,
+            "elapsedMs": self.elapsed_ms, "durationMs": self.duration_ms,
+            "finished": self.finished, "remainingMs": self.remaining_ms(now_ms),
+        })
+    }
     pub fn format_legacy(&self, now_ms: u64) -> String {
-        let remaining_secs = self.remaining_ms(now_ms).div_ceil(1000);
-        let mins = remaining_secs / 60;
-        let secs = remaining_secs % 60;
-        format!("{mins:02}:{secs:02}")
+        let s = self.remaining_ms(now_ms).div_ceil(1000);
+        format!("{:02}:{:02}", s / 60, s % 60)
     }
 }
 
-/// Pure stopwatch state machine.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StopwatchState {
     pub running: bool,
     pub started_at_ms: u64,
     pub elapsed_ms: u64,
 }
-
 impl StopwatchState {
-    /// Tap interaction: start or stop.
     pub fn tap(&mut self, now_ms: u64) {
-        if self.running {
-            self.elapsed_ms += now_ms.saturating_sub(self.started_at_ms);
-            self.running = false;
-        } else {
-            self.started_at_ms = now_ms;
-            self.running = true;
-        }
+        toggle_run(
+            &mut self.running,
+            &mut self.started_at_ms,
+            &mut self.elapsed_ms,
+            now_ms,
+        );
     }
-
-    /// Reset interaction (long-press or double-tap).
     pub fn reset(&mut self) {
-        self.running = false;
-        self.started_at_ms = 0;
-        self.elapsed_ms = 0;
+        (self.running, self.started_at_ms, self.elapsed_ms) = (false, 0, 0);
     }
-
-    /// Total accumulated elapsed time in milliseconds.
     pub fn elapsed_total_ms(&self, now_ms: u64) -> u64 {
-        if self.running {
-            self.elapsed_ms + now_ms.saturating_sub(self.started_at_ms)
-        } else {
-            self.elapsed_ms
-        }
+        elapsed_now(self.running, self.started_at_ms, self.elapsed_ms, now_ms)
     }
-
-    /// Compact state pushed to clients.
     pub fn compact_state(&self, now_ms: u64) -> Value {
         json!({
-            "type": "stopwatch",
-            "running": self.running,
-            "startedAtMs": self.started_at_ms,
-            "elapsedMs": self.elapsed_ms,
-            "currentElapsedMs": self.elapsed_total_ms(now_ms),
+            "type": "stopwatch", "running": self.running, "startedAtMs": self.started_at_ms,
+            "elapsedMs": self.elapsed_ms, "currentElapsedMs": self.elapsed_total_ms(now_ms),
         })
     }
-
-    /// Formatted label for legacy stock client.
     pub fn format_legacy(&self, now_ms: u64) -> String {
-        let total_secs = self.elapsed_total_ms(now_ms) / 1000;
-        let hours = total_secs / 3600;
-        let mins = (total_secs % 3600) / 60;
-        let secs = total_secs % 60;
-        if hours > 0 {
-            format!("{hours:02}:{mins:02}:{secs:02}")
+        let s = self.elapsed_total_ms(now_ms) / 1000;
+        let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
+        if h > 0 {
+            format!("{h:02}:{m:02}:{sec:02}")
         } else {
-            format!("{mins:02}:{secs:02}")
+            format!("{m:02}:{sec:02}")
         }
     }
 }
 
-/// Pure counter state machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CounterState {
     pub step: i64,
@@ -216,18 +160,11 @@ pub struct CounterState {
     pub label: String,
     pub count: i64,
 }
-
 impl Default for CounterState {
     fn default() -> Self {
-        Self {
-            step: 1,
-            start_value: 0,
-            label: "Licznik".to_string(),
-            count: 0,
-        }
+        Self::new(1, 0, "Licznik".into())
     }
 }
-
 impl CounterState {
     pub fn new(step: i64, start_value: i64, label: String) -> Self {
         Self {
@@ -237,39 +174,23 @@ impl CounterState {
             count: start_value,
         }
     }
-
-    /// Tap interaction: +step.
     pub fn tap(&mut self) {
         self.count += self.step;
     }
-
-    /// Double-tap interaction: -step.
     pub fn double_tap(&mut self) {
         self.count -= self.step;
     }
-
-    /// Long-press / reset interaction: reset to start_value.
     pub fn reset(&mut self) {
         self.count = self.start_value;
     }
-
-    /// Compact state pushed to clients.
     pub fn compact_state(&self) -> Value {
-        json!({
-            "type": "counter",
-            "count": self.count,
-            "step": self.step,
-            "label": self.label,
-        })
+        json!({ "type": "counter", "count": self.count, "step": self.step, "label": self.label })
     }
-
-    /// Formatted label for legacy client.
     pub fn format_legacy(&self) -> String {
         self.count.to_string()
     }
 }
 
-/// Tool kind enumeration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
     Clock,
@@ -277,22 +198,19 @@ pub enum ToolKind {
     Stopwatch,
     Counter,
 }
-
 impl std::str::FromStr for ToolKind {
     type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+    fn from_str(s: &str) -> Result<Self, ()> {
         match s {
-            "tool-clock" => Ok(ToolKind::Clock),
-            "tool-timer" => Ok(ToolKind::Timer),
-            "tool-stopwatch" => Ok(ToolKind::Stopwatch),
-            "tool-counter" => Ok(ToolKind::Counter),
+            "tool-clock" => Ok(Self::Clock),
+            "tool-timer" => Ok(Self::Timer),
+            "tool-stopwatch" => Ok(Self::Stopwatch),
+            "tool-counter" => Ok(Self::Counter),
             _ => Err(()),
         }
     }
 }
 
-/// Combined enum for stored state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum ToolState {
@@ -306,154 +224,105 @@ pub enum ToolState {
     Counter(CounterState),
 }
 
+fn arg_i64(a: &Value, k: &str) -> Option<i64> {
+    a.get(k)
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+}
+fn arg_str<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
+    a.get(k).and_then(Value::as_str)
+}
+fn parse_finish(a: &Value) -> Option<FinishAction> {
+    Some(match arg_str(a, "finish_action")? {
+        "play" => FinishAction::Play(arg_str(a, "sound_path").unwrap_or("").into()),
+        "board" => FinishAction::Board(arg_i64(a, "board_id").unwrap_or(0)),
+        _ => FinishAction::None,
+    })
+}
+fn parse_cmd(cmd: Option<&str>) -> Value {
+    cmd.and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null)
+}
+fn parse_dur(a: &Value) -> Option<u64> {
+    let v = a.get("duration")?;
+    v.as_u64()
+        .map(|n| n * 1000)
+        .or_else(|| parse_duration_ms(v.as_str()?))
+}
+
 impl ToolState {
     pub fn from_config(kind: &str, command: Option<&str>) -> Self {
-        let args = parse_command_json(command);
+        let a = parse_cmd(command);
         match kind {
-            "tool-timer" => {
-                let duration_ms = args
-                    .get("duration")
-                    .and_then(parse_duration_val)
-                    .unwrap_or(300_000);
-                let finish_action = match args.get("finish_action").and_then(Value::as_str) {
-                    Some("play") => {
-                        let path = args
-                            .get("sound_path")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        FinishAction::Play(path)
-                    }
-                    Some("board") => {
-                        let id = args
-                            .get("board_id")
-                            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                            .unwrap_or(0);
-                        FinishAction::Board(id)
-                    }
-                    _ => FinishAction::None,
-                };
-                ToolState::Timer(TimerState::new(duration_ms, finish_action))
-            }
-            "tool-stopwatch" => ToolState::Stopwatch(StopwatchState::default()),
-            "tool-counter" => {
-                let step = args
-                    .get("step")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                    .unwrap_or(1);
-                let start_value = args
-                    .get("start_value")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                    .unwrap_or(0);
-                let label = args
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Licznik")
-                    .to_string();
-                ToolState::Counter(CounterState::new(step, start_value, label))
-            }
-            _ => ToolState::Clock,
+            "tool-timer" => Self::Timer(TimerState::new(
+                parse_dur(&a).unwrap_or(300_000),
+                parse_finish(&a).unwrap_or(FinishAction::None),
+            )),
+            "tool-stopwatch" => Self::Stopwatch(StopwatchState::default()),
+            "tool-counter" => Self::Counter(CounterState::new(
+                arg_i64(&a, "step").unwrap_or(1),
+                arg_i64(&a, "start_value").unwrap_or(0),
+                arg_str(&a, "label").unwrap_or("Licznik").into(),
+            )),
+            _ => Self::Clock,
         }
     }
-
     pub fn update_config(&mut self, kind: &str, command: Option<&str>) {
-        let args = parse_command_json(command);
+        let a = parse_cmd(command);
         match (self, kind) {
-            (ToolState::Timer(t), "tool-timer") => {
-                if let Some(dur) = args.get("duration").and_then(parse_duration_val) {
-                    if !t.running && t.elapsed_ms == 0 {
-                        t.duration_ms = dur;
-                    }
+            (Self::Timer(t), "tool-timer") => {
+                if let Some(d) = parse_dur(&a).filter(|_| !t.running && t.elapsed_ms == 0) {
+                    t.duration_ms = d;
                 }
-                if let Some(act) = args.get("finish_action").and_then(Value::as_str) {
-                    t.finish_action = match act {
-                        "play" => {
-                            let path = args
-                                .get("sound_path")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            FinishAction::Play(path)
-                        }
-                        "board" => {
-                            let id = args
-                                .get("board_id")
-                                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                                .unwrap_or(0);
-                            FinishAction::Board(id)
-                        }
-                        _ => FinishAction::None,
-                    };
+                if let Some(act) = parse_finish(&a) {
+                    t.finish_action = act;
                 }
             }
-            (ToolState::Counter(c), "tool-counter") => {
-                if let Some(step) = args
-                    .get("step")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                {
-                    c.step = step;
+            (Self::Counter(c), "tool-counter") => {
+                if let Some(s) = arg_i64(&a, "step") {
+                    c.step = s;
                 }
-                if let Some(start) = args
-                    .get("start_value")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                {
-                    c.start_value = start;
+                if let Some(s) = arg_i64(&a, "start_value") {
+                    c.start_value = s;
                 }
-                if let Some(lbl) = args.get("label").and_then(Value::as_str) {
-                    c.label = lbl.to_string();
+                if let Some(l) = arg_str(&a, "label") {
+                    c.label = l.into();
                 }
             }
             _ => {}
         }
     }
-
     pub fn compact_state(&self, now_ms: u64) -> Value {
         match self {
-            ToolState::Clock => json!({ "type": "clock" }),
-            ToolState::Timer(t) => t.compact_state(now_ms),
-            ToolState::Stopwatch(s) => s.compact_state(now_ms),
-            ToolState::Counter(c) => c.compact_state(),
+            Self::Clock => json!({ "type": "clock" }),
+            Self::Timer(t) => t.compact_state(now_ms),
+            Self::Stopwatch(s) => s.compact_state(now_ms),
+            Self::Counter(c) => c.compact_state(),
+        }
+    }
+    pub(crate) fn is_running(&self) -> bool {
+        matches!(self, Self::Timer(t) if t.running)
+            || matches!(self, Self::Stopwatch(s) if s.running)
+    }
+    pub(crate) fn running_label(&self, now_ms: u64) -> Option<String> {
+        match self {
+            Self::Timer(t) if t.running => Some(t.format_legacy(now_ms)),
+            Self::Stopwatch(s) if s.running => Some(s.format_legacy(now_ms)),
+            _ => None,
         }
     }
 }
 
-fn parse_command_json(cmd: Option<&str>) -> Value {
-    cmd.and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(Value::Null)
-}
-
-fn parse_duration_val(v: &Value) -> Option<u64> {
-    if let Some(n) = v.as_u64() {
-        return Some(n * 1000);
-    }
-    if let Some(s) = v.as_str() {
-        return parse_duration_ms(s);
-    }
-    None
-}
-
-/// Parses a duration string (e.g. "05:00", "5:00", "1:23:45", "300") into milliseconds.
 pub fn parse_duration_ms(s: &str) -> Option<u64> {
     let s = s.trim();
     if s.is_empty() {
         return None;
     }
-    if let Ok(secs) = s.parse::<u64>() {
-        return Some(secs * 1000);
-    }
-    let parts: Vec<&str> = s.split(':').collect();
-    match parts.len() {
-        2 => {
-            let m = parts[0].trim().parse::<u64>().ok()?;
-            let s = parts[1].trim().parse::<u64>().ok()?;
-            Some((m * 60 + s) * 1000)
-        }
-        3 => {
-            let h = parts[0].trim().parse::<u64>().ok()?;
-            let m = parts[1].trim().parse::<u64>().ok()?;
-            let s = parts[2].trim().parse::<u64>().ok()?;
-            Some((h * 3600 + m * 60 + s) * 1000)
-        }
-        _ => None,
-    }
+    let parts: Option<Vec<u64>> = s.split(':').map(|p| p.trim().parse().ok()).collect();
+    let secs = match parts?.as_slice() {
+        [s] => *s,
+        [m, s] => m * 60 + s,
+        [h, m, s] => h * 3600 + m * 60 + s,
+        _ => return None,
+    };
+    Some(secs * 1000)
 }

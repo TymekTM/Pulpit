@@ -1,39 +1,19 @@
-//! Paired devices (`~/pulpitApp/devices.json`) and one-time pairing codes
-//! (docs/protocol-v2.md §3). One token per device: revoking a device is
-//! removing its entry; a leaked token never widens beyond one tablet.
+//! Paired devices (`devices.json`), one-time pairing codes, and M8 pair-requests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Alphabet for pairing codes: Crockford-style base32 without the
-/// confusable 0/O/1/I.
 pub const PAIR_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ234567";
 pub const PAIR_CODE_LEN: usize = 8;
 pub const PAIR_CODE_TTL: Duration = Duration::from_secs(300);
-/// How long a decided (approved / rejected / cancelled) pair request
-/// still holds the one-live-request slot after its decision: long
-/// enough for the original tablet to poll its terminal answer, short
-/// enough to bound how fast a client can re-spawn the operator dialog
-/// (each request parks a blocking gate worker for up to 6 minutes).
 pub const PAIR_DECIDED_GRACE: Duration = Duration::from_secs(5);
-
-/// Wrong pairing codes within one TTL window that burn every
-/// outstanding code. Codes are 8 chars from a 31-char alphabet - short
-/// enough that unlimited free guesses would eventually hit, so after
-/// this many misses the operator mints a fresh one instead.
 const MAX_FAILED_PAIR_ATTEMPTS: usize = 5;
-
-/// Marker + sha-256 of a device token, as stored in `devices.json`
-/// (`sha256:<hex>`). Only digests are persisted: the file is as
-/// sensitive as the tokens themselves otherwise, and every verify
-/// already compares digests. The prefix keeps a stored digest
-/// distinguishable from a legacy plaintext token (both are hex-shaped)
-/// so migration is one-way and idempotent.
 const DIGEST_PREFIX: &str = "sha256:";
 
 fn token_digest(token: &str) -> String {
@@ -41,10 +21,9 @@ fn token_digest(token: &str) -> String {
 }
 
 fn is_digest(stored: &str) -> bool {
-    let Some(hex) = stored.strip_prefix(DIGEST_PREFIX) else {
-        return false;
-    };
-    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    stored
+        .strip_prefix(DIGEST_PREFIX)
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 pub fn unix_now() -> u64 {
@@ -60,40 +39,29 @@ pub struct DeviceEntry {
     pub last_seen: u64,
 }
 
-/// Device registry backed by a JSON file. Loads eagerly; every mutation
-/// persists atomically (write temp + rename) so a crash never truncates
-/// the file.
 pub struct DeviceStore {
     path: PathBuf,
-    entries: std::sync::Mutex<Vec<DeviceEntry>>,
-    /// `touch`-only saves are debounced to one per minute: hello arrives on
-    /// every (re)connect and `last_seen` is metadata, not data.
-    last_touch_save: std::sync::Mutex<Option<std::time::Instant>>,
+    entries: Mutex<Vec<DeviceEntry>>,
+    last_touch_save: Mutex<Option<Instant>>,
 }
 
 impl DeviceStore {
-    /// Missing file = no paired devices yet; unreadable file = refuse to
-    /// start rather than silently wiping the registry. Legacy files with
-    /// plaintext tokens migrate to digests on load (one-way, persisted).
-    pub fn load(path: PathBuf) -> std::io::Result<DeviceStore> {
+    pub fn load(path: PathBuf) -> std::io::Result<Self> {
         let entries = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let store = DeviceStore {
+        let store = Self {
             path,
-            entries: std::sync::Mutex::new(entries),
-            last_touch_save: std::sync::Mutex::new(None),
+            entries: Mutex::new(entries),
+            last_touch_save: Mutex::new(None),
         };
         store.migrate_plaintext_tokens();
         Ok(store)
     }
 
-    /// Replaces any legacy plaintext token with its digest and persists.
-    /// `sha256:`-prefixed values pass through untouched, so this is safe
-    /// to run on every load.
     fn migrate_plaintext_tokens(&self) {
         let mut entries = self.entries.lock().expect("device store poisoned");
         let mut migrated = 0;
@@ -113,8 +81,6 @@ impl DeviceStore {
         }
     }
 
-    /// Token -> device, or `None` for unknown tokens. Comparison runs on
-    /// sha-256 digests so the match leaks nothing about the token itself.
     pub fn verify(&self, token: &str) -> Option<DeviceEntry> {
         let wanted = token_digest(token);
         self.entries
@@ -129,8 +95,6 @@ impl DeviceStore {
         self.update(id, None)
     }
 
-    /// hello.name may rename a paired device; persisted with the touch.
-    /// Returns the updated entry so the caller's `welcome` reflects it.
     pub fn rename(&self, id: &str, name: &str) -> Option<DeviceEntry> {
         self.update(id, Some(name.to_string()))
     }
@@ -141,8 +105,8 @@ impl DeviceStore {
             let mut entries = self.entries.lock().expect("device store poisoned");
             let entry = entries.iter_mut().find(|d| d.id == id)?;
             entry.last_seen = unix_now();
-            if let Some(name) = name {
-                entry.name = name;
+            if let Some(n) = name {
+                entry.name = n;
             }
             entry.clone()
         };
@@ -150,29 +114,28 @@ impl DeviceStore {
             self.save();
             return Some(updated);
         }
-        // Debounced last_seen persistence: at most one file write a minute.
         let mut last_save = self.last_touch_save.lock().expect("device store poisoned");
-        let due = last_save.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
-        if due {
-            *last_save = Some(std::time::Instant::now());
+        if last_save.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+            *last_save = Some(Instant::now());
             drop(last_save);
             self.save();
         }
         Some(updated)
     }
 
-    /// Creates a device with a fresh random id + token (pairing step 4).
-    /// Only the token's digest is stored; the plaintext travels exactly
-    /// once, in this return value, on its way to the new device's
-    /// `welcome`.
     pub fn create(&self, name: &str) -> (DeviceEntry, String) {
-        let plaintext = hex_encode(&random_bytes(32));
+        let mut rng = rand::thread_rng();
+        let hex = |n: usize, r: &mut rand::rngs::ThreadRng| -> String {
+            (0..n).map(|_| format!("{:02x}", r.gen::<u8>())).collect()
+        };
+        let plaintext = hex(32, &mut rng);
+        let now = unix_now();
         let entry = DeviceEntry {
-            id: hex_encode(&random_bytes(16)),
+            id: hex(16, &mut rng),
             name: name.to_string(),
             token: token_digest(&plaintext),
-            created: unix_now(),
-            last_seen: unix_now(),
+            created: now,
+            last_seen: now,
         };
         self.entries
             .lock()
@@ -199,82 +162,43 @@ impl DeviceStore {
     }
 
     fn save(&self) {
-        let bytes = {
-            let entries = self.entries.lock().expect("device store poisoned");
-            serde_json::to_vec_pretty(&*entries).unwrap_or_default()
-        };
+        let bytes =
+            serde_json::to_vec_pretty(&*self.entries.lock().expect("device store poisoned"))
+                .unwrap_or_default();
         if let Err(e) = pulpit_db::write_atomic(&self.path, &bytes) {
             tracing::warn!(path = %self.path.display(), error = %e, "cannot persist devices.json");
         }
     }
 }
 
-fn random_bytes(n: usize) -> Vec<u8> {
-    (0..n).map(|_| rand::thread_rng().gen()).collect()
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PairError {
-    /// Unknown code.
     Invalid,
-    /// Known code but older than `PAIR_CODE_TTL`.
     Expired,
 }
 
-/// The desktop's fresh-pairing approval decision: the sanitized device
-/// name in, trust out. Blocking by contract - see [`Pairing::ask_trust`].
 type TrustGate = dyn Fn(&str) -> bool + Send + Sync;
-
-/// M8 pair-request gate: the desktop decides on a Bluetooth-style
-/// request, receiving the device name AND the verification code both
-/// screens display.
 type PairRequestGate = dyn Fn(&str, &str) -> bool + Send + Sync;
 
-/// In-memory pool of live one-time codes. Codes burn on use, valid or not:
-/// a second connection attempt with the same code always fails. A burst
-/// of wrong codes (a guessing client) burns every outstanding code.
-///
-/// Fresh pairings also pass an operator gate ([`Pairing::set_trust_gate`]):
-/// minting a device needs the desktop's trust decision (audit B2 step 6).
 #[derive(Default)]
 pub struct Pairing {
-    codes: std::sync::Mutex<HashMap<String, Instant>>,
-    /// Wrong-code attempts inside the TTL window (the failed-attempt
-    /// budget's sliding window).
-    failures: std::sync::Mutex<Vec<Instant>>,
-    /// How long a code stays valid. `PAIR_CODE_TTL` in production;
-    /// tests shrink it so expiry is observable without waiting.
+    codes: Mutex<HashMap<String, Instant>>,
+    failures: Mutex<Vec<Instant>>,
     ttl: Duration,
-    /// The fresh-pairing approval gate; `None` (headless builds, tests)
-    /// keeps the pre-UI auto-accept behavior, with its warning log.
-    trust: std::sync::Mutex<Option<std::sync::Arc<TrustGate>>>,
-    /// Codes pre-approved by the M8 pair-request flow (the operator just
-    /// confirmed a dialog carrying this very code, so the hello path
-    /// must not ask again). Single-use; burned on any consume attempt.
-    pre_approved: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// The M8 pair-request operator gate: `(name, code) -> bool`. The
-    /// code is the verification number shown on BOTH screens.
-    request_gate: std::sync::Mutex<Option<std::sync::Arc<PairRequestGate>>>,
+    trust: Mutex<Option<Arc<TrustGate>>>,
+    pre_approved: Mutex<HashSet<String>>,
+    request_gate: Mutex<Option<Arc<PairRequestGate>>>,
 }
 
 impl Pairing {
-    pub fn new() -> Pairing {
-        Pairing {
-            ttl: PAIR_CODE_TTL,
-            ..Pairing::default()
-        }
+    pub fn new() -> Self {
+        Self::with_ttl(PAIR_CODE_TTL)
     }
 
-    /// A pool whose codes expire after `ttl` - the test seam for the
-    /// expiry paths (production always uses [`Pairing::new`]).
-    pub fn with_ttl(ttl: Duration) -> Pairing {
-        Pairing {
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
             ttl,
-            ..Pairing::default()
+            ..Self::default()
         }
     }
 
@@ -283,45 +207,31 @@ impl Pairing {
         let code: String = (0..PAIR_CODE_LEN)
             .map(|_| PAIR_ALPHABET[rng.gen_range(0..PAIR_ALPHABET.len())] as char)
             .collect();
-        // Purge expired codes so the map cannot grow without bound.
-        self.codes
-            .lock()
-            .expect("pairing poisoned")
-            .retain(|_, created| created.elapsed() < self.ttl);
-        self.codes
-            .lock()
-            .expect("pairing poisoned")
-            .insert(code.clone(), Instant::now());
+        let mut codes = self.codes.lock().expect("pairing poisoned");
+        codes.retain(|_, created| created.elapsed() < self.ttl);
+        codes.insert(code.clone(), Instant::now());
         code
     }
 
-    /// Test-only probe: validate a code without consuming it.
     #[cfg(test)]
     pub fn peek(&self, code: &str) -> Result<(), PairError> {
-        let codes = self.codes.lock().expect("pairing poisoned");
-        match codes.get(code) {
+        match self.codes.lock().expect("pairing poisoned").get(code) {
             None => Err(PairError::Invalid),
-            Some(created) if created.elapsed() >= self.ttl => Err(PairError::Expired),
+            Some(c) if c.elapsed() >= self.ttl => Err(PairError::Expired),
             Some(_) => Ok(()),
         }
     }
 
     pub fn consume(&self, code: &str) -> Result<(), PairError> {
-        // Lookup and remove under one lock: with separate scopes two
-        // concurrent consumes could both pass the check and both mint
-        // devices off a single one-time code.
         let mut codes = self.codes.lock().expect("pairing poisoned");
         let outcome = match codes.get(code) {
             None => Err(PairError::Invalid),
-            Some(created) if created.elapsed() >= self.ttl => Err(PairError::Expired),
+            Some(c) if c.elapsed() >= self.ttl => Err(PairError::Expired),
             Some(_) => Ok(()),
         };
         match outcome {
             Ok(()) => {
                 codes.remove(code);
-                // any consume attempt burns the M8 pre-approval too: a
-                // failed exchange cannot leave it attached to a guessable
-                // value
                 self.pre_approved
                     .lock()
                     .expect("pairing poisoned")
@@ -329,11 +239,12 @@ impl Pairing {
                 Ok(())
             }
             Err(PairError::Invalid) => {
-                // A wrong code is a guess at an 8-char secret: budget
-                // them, and past the budget invalidate everything
-                // outstanding (the operator re-mints).
                 drop(codes);
-                if self.record_failed_attempt() {
+                let mut failures = self.failures.lock().expect("pairing poisoned");
+                failures.push(Instant::now());
+                failures.retain(|at| at.elapsed() < self.ttl);
+                if failures.len() >= MAX_FAILED_PAIR_ATTEMPTS {
+                    drop(failures);
                     self.codes.lock().expect("pairing poisoned").clear();
                     tracing::warn!(
                         attempts = MAX_FAILED_PAIR_ATTEMPTS,
@@ -346,40 +257,17 @@ impl Pairing {
         }
     }
 
-    /// The pool's code TTL - also the bound for the trust-gate wait
-    /// (see [`Pairing::ask_trust`]); tests shrink it so the timeout is
-    /// observable without waiting.
     pub(crate) fn ttl(&self) -> Duration {
         self.ttl
     }
 
-    /// Records one wrong-code attempt; `true` when the budget is spent.
-    fn record_failed_attempt(&self) -> bool {
-        let mut failures = self.failures.lock().expect("pairing poisoned");
-        failures.push(Instant::now());
-        failures.retain(|at| at.elapsed() < self.ttl);
-        failures.len() >= MAX_FAILED_PAIR_ATTEMPTS
+    pub fn set_trust_gate<F: Fn(&str) -> bool + Send + Sync + 'static>(&self, gate: F) {
+        *self.trust.lock().expect("pairing poisoned") = Some(Arc::new(gate));
     }
 
-    /// Installs the operator-approval gate for fresh pairings (the
-    /// desktop does this at startup; headless builds keep the
-    /// auto-accept default). Receives the sanitized device name.
-    pub fn set_trust_gate<F>(&self, gate: F)
-    where
-        F: Fn(&str) -> bool + Send + Sync + 'static,
-    {
-        *self.trust.lock().expect("pairing poisoned") = Some(std::sync::Arc::new(gate));
-    }
-
-    /// Consults the trust gate about a fresh pairing. Blocking on
-    /// purpose: the session calls it from its blocking pool and bounds
-    /// the wait by the pairing-code TTL - a gate that never answers
-    /// (nobody at the desktop) denies once the code would have expired
-    /// anyway. `false` rejects the hello.
     pub fn ask_trust(&self, name: &str) -> bool {
-        let gate = self.trust.lock().expect("pairing poisoned").clone();
-        match gate {
-            Some(gate) => gate(name),
+        match self.trust.lock().expect("pairing poisoned").clone() {
+            Some(g) => g(name),
             None => {
                 tracing::warn!(name = %name, "pairing auto-accepted (no trust gate installed)");
                 true
@@ -387,22 +275,17 @@ impl Pairing {
         }
     }
 
-    /// Installs the M8 pair-request gate (desktop startup; headless
-    /// builds auto-accept, like [`Pairing::ask_trust`]). Receives the
-    /// device name and the verification code both screens show.
-    pub fn set_pair_request_gate<F>(&self, gate: F)
-    where
-        F: Fn(&str, &str) -> bool + Send + Sync + 'static,
-    {
-        *self.request_gate.lock().expect("pairing poisoned") = Some(std::sync::Arc::new(gate));
+    pub fn set_pair_request_gate<F: Fn(&str, &str) -> bool + Send + Sync + 'static>(
+        &self,
+        gate: F,
+    ) {
+        *self.request_gate.lock().expect("pairing poisoned") = Some(Arc::new(gate));
     }
 
-    pub fn request_gate(&self) -> Option<std::sync::Arc<PairRequestGate>> {
+    pub fn request_gate(&self) -> Option<Arc<PairRequestGate>> {
         self.request_gate.lock().expect("pairing poisoned").clone()
     }
 
-    /// Marks a code as already operator-approved (M8 pair-request flow):
-    /// the hello that consumes it skips the trust dialog. Single-use.
     pub fn pre_approve(&self, code: &str) {
         self.pre_approved
             .lock()
@@ -410,7 +293,6 @@ impl Pairing {
             .insert(code.to_string());
     }
 
-    /// Consumes a pre-approval; `false` when the code was not one.
     pub fn take_pre_approved(&self, code: &str) -> bool {
         self.pre_approved
             .lock()
@@ -418,11 +300,6 @@ impl Pairing {
             .remove(code)
     }
 
-    /// Kills a code outright: off the valid set and off the
-    /// pre-approvals. Called when a request dies without a hello - a
-    /// 409-refused attempt (nobody was told the code), a tablet cancel,
-    /// or a newer request displacing an older one - so no unattended
-    /// code stays pairable for the TTL.
     pub fn discard(&self, code: &str) {
         self.codes.lock().expect("pairing poisoned").remove(code);
         self.pre_approved
@@ -431,27 +308,16 @@ impl Pairing {
             .remove(code);
     }
 
-    /// How many codes are currently valid (a read-only probe for
-    /// tests).
     pub fn outstanding_codes(&self) -> usize {
         self.codes.lock().expect("pairing poisoned").len()
     }
 }
 
-/// M8 Bluetooth-style pairing requests (plan 014): the tablet posts a
-/// request, the desktop shows a dialog carrying the verification code
-/// (the tablet shows the same code from the POST response), the tablet
-/// polls until the operator decides. One live request at a time - a
-/// second attempt while one is open reads as a conflict, which also
-/// caps dialog-spam from a rogue LAN client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairDecision {
     Pending,
     Approved,
     Rejected,
-    /// The tablet backed out (DELETE /v2/pair-request/:id): terminal
-    /// like the operator decisions, but answered as `unknown` on the
-    /// wire and never pre-approving its code.
     Cancelled,
 }
 
@@ -460,12 +326,8 @@ pub struct PairRequest {
     pub code: String,
     pub name: String,
     created: Instant,
-    decision: std::sync::Mutex<PairDecision>,
-    /// When the request became terminal (any non-`Pending` decision);
-    /// `None` while pending - `set_decision` keeps the two in sync, so
-    /// a terminal decision always has a stamp. Bounds how long a
-    /// decided request still holds the slot ([`PAIR_DECIDED_GRACE`]).
-    decided_at: std::sync::Mutex<Option<Instant>>,
+    decision: Mutex<PairDecision>,
+    decided_at: Mutex<Option<Instant>>,
 }
 
 impl PairRequest {
@@ -480,7 +342,6 @@ impl PairRequest {
         }
     }
 
-    /// How long ago the request became terminal; `None` while pending.
     fn terminal_for(&self) -> Option<Duration> {
         self.decided_at
             .lock()
@@ -494,35 +355,27 @@ impl PairRequest {
 }
 
 pub struct PairRequests {
-    current: std::sync::Mutex<Option<std::sync::Arc<PairRequest>>>,
-    /// How long a request holds the slot: `PAIR_CODE_TTL` in production.
-    /// A field so tests can shorten it and exercise the expiry path
-    /// without waiting five minutes.
+    current: Mutex<Option<Arc<PairRequest>>>,
     ttl: Duration,
-    /// How long a *decided* request keeps holding the slot after its
-    /// decision: `PAIR_DECIDED_GRACE` in production; tests shrink it so
-    /// the grace path is observable without waiting.
     decided_grace: Duration,
 }
 
 impl Default for PairRequests {
     fn default() -> Self {
-        PairRequests::with_ttl(PAIR_CODE_TTL)
+        Self::with_ttl(PAIR_CODE_TTL)
     }
 }
 
 impl PairRequests {
-    pub fn with_ttl(ttl: Duration) -> PairRequests {
-        PairRequests {
-            current: std::sync::Mutex::new(None),
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            current: Mutex::new(None),
             ttl,
             decided_grace: PAIR_DECIDED_GRACE,
         }
     }
 
-    /// Test seam: shrink the decided-grace window (production keeps
-    /// [`PAIR_DECIDED_GRACE`]).
-    pub fn with_decided_grace(mut self, decided_grace: Duration) -> PairRequests {
+    pub fn with_decided_grace(mut self, decided_grace: Duration) -> Self {
         self.decided_grace = decided_grace;
         self
     }
@@ -531,60 +384,40 @@ impl PairRequests {
         self.ttl
     }
 
-    /// Registers a new request; `None` while the existing one is live:
-    /// not expired, and either still `Pending` or terminal for less
-    /// than `decided_grace`. The grace lets the original tablet poll
-    /// its terminal answer before the slot is reused, and bounds how
-    /// fast a client can re-spawn the operator dialog. On success
-    /// returns the new request plus the one it replaced (if any), so
-    /// the caller can discard the replaced request's code.
     pub fn begin(
         &self,
         id: String,
         code: String,
         name: String,
-    ) -> Option<(
-        std::sync::Arc<PairRequest>,
-        Option<std::sync::Arc<PairRequest>>,
-    )> {
+    ) -> Option<(Arc<PairRequest>, Option<Arc<PairRequest>>)> {
         let mut current = self.current.lock().expect("pair requests poisoned");
-        let holds_slot = current.as_ref().is_some_and(|existing| {
-            if existing.age() >= self.ttl {
-                return false;
-            }
-            match existing.terminal_for() {
-                // Pending: holds the slot for the whole TTL.
-                None => true,
-                // Decided: holds it only for the grace window.
-                Some(terminal_for) => terminal_for < self.decided_grace,
-            }
+        let holds = current.as_ref().is_some_and(|ex| {
+            ex.age() < self.ttl && ex.terminal_for().is_none_or(|t| t < self.decided_grace)
         });
-        if holds_slot {
+        if holds {
             return None;
         }
         let replaced = current.take();
-        let request = std::sync::Arc::new(PairRequest {
+        let req = Arc::new(PairRequest {
             id,
             code,
             name,
             created: Instant::now(),
-            decision: std::sync::Mutex::new(PairDecision::Pending),
-            decided_at: std::sync::Mutex::new(None),
+            decision: Mutex::new(PairDecision::Pending),
+            decided_at: Mutex::new(None),
         });
-        *current = Some(request.clone());
-        Some((request, replaced))
+        *current = Some(req.clone());
+        Some((req, replaced))
     }
 
-    pub fn get(&self, id: &str) -> Option<std::sync::Arc<PairRequest>> {
+    pub fn get(&self, id: &str) -> Option<Arc<PairRequest>> {
         self.current
             .lock()
             .expect("pair requests poisoned")
             .clone()
-            .filter(|request| request.id == id)
+            .filter(|r| r.id == id)
     }
 
-    /// Drops the entry (after a terminal decision was polled, or on
-    /// expiry) so the next request can start immediately.
     pub fn reset(&self, id: &str) {
         let mut current = self.current.lock().expect("pair requests poisoned");
         if current.as_ref().is_some_and(|r| r.id == id) {
@@ -598,240 +431,134 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pair_codes_are_one_time_and_expiring() {
-        let pairing = Pairing::new();
-        let code = pairing.new_code();
-        assert_eq!(code.len(), PAIR_CODE_LEN);
-        assert_eq!(pairing.peek(&code), Ok(()));
-        assert_eq!(pairing.consume(&code), Ok(()));
-        assert_eq!(pairing.consume(&code), Err(PairError::Invalid));
-        assert_eq!(pairing.consume("NOPE2345"), Err(PairError::Invalid));
-    }
-
-    #[test]
-    fn pre_approval_is_single_use_and_burns_with_the_code() {
-        let pairing = Pairing::new();
-        let code = pairing.new_code();
-        assert!(!pairing.take_pre_approved(&code));
-        pairing.pre_approve(&code);
-        assert!(pairing.take_pre_approved(&code));
-        // second take: already consumed - a replayed code is not pre-approved
-        assert!(!pairing.take_pre_approved(&code));
-        // any consume attempt burns the pre-approval too
-        pairing.pre_approve(&code);
-        assert_eq!(pairing.consume(&code), Ok(()));
-        assert!(!pairing.take_pre_approved(&code));
-    }
-
-    #[test]
-    fn pair_requests_are_one_at_a_time_until_resolved() {
-        let requests = PairRequests::default();
-        let first = requests
-            .begin("r1".into(), "CODE1".into(), "Tab".into())
-            .expect("begin")
-            .0;
-        assert!(
-            requests
-                .begin("r2".into(), "CODE2".into(), "Tab".into())
-                .is_none(),
-            "a second live request is a conflict"
-        );
-        assert_eq!(first.decision(), PairDecision::Pending);
-        first.set_decision(PairDecision::Approved);
+    fn pairing_codes_gates_concurrency_and_burn() {
+        let p = Pairing::new();
+        let c = p.new_code();
         assert_eq!(
-            requests.get("r1").unwrap().decision(),
-            PairDecision::Approved
+            (c.len(), p.peek(&c), p.consume(&c), p.consume(&c)),
+            (PAIR_CODE_LEN, Ok(()), Ok(()), Err(PairError::Invalid))
         );
-        assert!(requests.get("nope").is_none());
-        // a polled terminal decision frees the slot
-        requests.reset("r1");
-        assert!(requests.get("r1").is_none());
-        assert!(requests
-            .begin("r3".into(), "CODE3".into(), "Tab".into())
-            .is_some());
-    }
+        assert_eq!(p.consume("NOPE2345"), Err(PairError::Invalid));
 
-    #[test]
-    fn a_decided_request_frees_the_slot_after_the_grace() {
-        let requests = PairRequests::with_ttl(Duration::from_secs(60))
-            .with_decided_grace(Duration::from_millis(50));
-        let first = requests
-            .begin("r1".into(), "CODE1".into(), "Tab".into())
-            .expect("begin")
-            .0;
-        // a Pending request is a conflict, decided or not
-        assert!(requests
-            .begin("r2".into(), "CODE2".into(), "Tab".into())
-            .is_none());
-        first.set_decision(PairDecision::Rejected);
+        let c2 = p.new_code();
+        assert!(!p.take_pre_approved(&c2));
+        p.pre_approve(&c2);
+        assert!(p.take_pre_approved(&c2) && !p.take_pre_approved(&c2));
+        p.pre_approve(&c2);
+        assert_eq!(p.consume(&c2), Ok(()));
+        assert!(!p.take_pre_approved(&c2));
+
+        let c3 = p.new_code();
+        p.pre_approve(&c3);
+        p.discard(&c3);
         assert!(
-            requests
-                .begin("r2".into(), "CODE2".into(), "Tab".into())
-                .is_none(),
-            "a decided request holds the slot for the grace"
+            !p.take_pre_approved(&c3)
+                && p.consume(&c3) == Err(PairError::Invalid)
+                && p.outstanding_codes() == 0
         );
-        std::thread::sleep(Duration::from_millis(80));
-        // past the grace begin succeeds and reports the replaced request
-        let (second, replaced) = requests
-            .begin("r2".into(), "CODE2".into(), "Tab".into())
-            .expect("begin after the grace");
-        let replaced = replaced.expect("the decided request was replaced");
-        assert!(std::sync::Arc::ptr_eq(&replaced, &first));
-        assert_eq!(second.id, "r2");
-    }
 
-    #[test]
-    fn a_pending_request_holds_the_slot_until_expiry() {
-        let requests = PairRequests::with_ttl(Duration::from_millis(40))
-            .with_decided_grace(Duration::from_millis(200));
-        let first = requests
-            .begin("r1".into(), "CODE1".into(), "Tab".into())
-            .expect("begin")
-            .0;
-        // Pending is never replaced before the TTL, however short the grace
-        assert!(
-            requests
-                .begin("r2".into(), "CODE2".into(), "Tab".into())
-                .is_none(),
-            "a Pending request holds the slot for the whole TTL"
-        );
-        std::thread::sleep(Duration::from_millis(60));
-        let (second, replaced) = requests
-            .begin("r2".into(), "CODE2".into(), "Tab".into())
-            .expect("an expired request frees the slot");
-        assert!(std::sync::Arc::ptr_eq(&replaced.expect("replaced"), &first));
-        assert_eq!(second.id, "r2");
-    }
-
-    #[test]
-    fn discard_removes_the_code_and_its_pre_approval() {
-        let pairing = Pairing::new();
-        let code = pairing.new_code();
-        pairing.pre_approve(&code);
-        assert_eq!(pairing.outstanding_codes(), 1);
-        pairing.discard(&code);
-        assert!(
-            !pairing.take_pre_approved(&code),
-            "the pre-approval dies with the code"
-        );
-        assert_eq!(
-            pairing.consume(&code),
-            Err(PairError::Invalid),
-            "a discarded code must not pair"
-        );
-        assert_eq!(pairing.outstanding_codes(), 0);
-    }
-
-    #[test]
-    fn concurrent_consumers_burn_one_code_exactly_once() {
-        let pairing = std::sync::Arc::new(Pairing::new());
-        let code = pairing.new_code();
+        let shared = Arc::new(Pairing::new());
+        let cc = shared.new_code();
         let winners = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..16 {
-                let pairing = pairing.clone();
-                let code = code.clone();
-                let winners = &winners;
+                let (sh, cc, w) = (shared.clone(), cc.clone(), &winners);
                 s.spawn(move || {
-                    if pairing.consume(&code).is_ok() {
-                        winners.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if sh.consume(&cc).is_ok() {
+                        w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
             }
         });
-        assert_eq!(
-            winners.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "exactly one consumer may mint off a one-time code"
-        );
-    }
+        assert_eq!(winners.load(std::sync::atomic::Ordering::Relaxed), 1);
 
-    #[test]
-    fn pairing_gate_decides_fresh_devices() {
-        let pairing = Pairing::new();
-        // no gate installed: the headless default auto-accepts (the
-        // pre-UI behavior, with its warning log)
-        assert!(pairing.ask_trust("Tablet salon"));
-
-        // an installed gate decides: this one approves the salon
-        // tablet and denies the stranger
-        let (ask_tx, ask_rx) = std::sync::mpsc::channel::<String>();
-        pairing.set_trust_gate(move |name| {
-            let _ = ask_tx.send(name.to_string());
-            name == "Tablet salon"
+        let gp = Pairing::new();
+        assert!(gp.ask_trust("Tablet salon"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        gp.set_trust_gate(move |n| {
+            let _ = tx.send(n.to_string());
+            n == "Tablet salon"
         });
-        assert!(pairing.ask_trust("Tablet salon"));
-        assert!(!pairing.ask_trust("Stranger"));
-        assert_eq!(ask_rx.recv().unwrap(), "Tablet salon");
-        assert_eq!(ask_rx.recv().unwrap(), "Stranger");
-    }
+        assert!(gp.ask_trust("Tablet salon") && !gp.ask_trust("Stranger"));
+        assert_eq!(
+            (rx.recv().unwrap().as_str(), rx.recv().unwrap().as_str()),
+            ("Tablet salon", "Stranger")
+        );
 
-    #[test]
-    fn wrong_codes_burn_every_outstanding_code() {
-        let pairing = Pairing::new();
-        let a = pairing.new_code();
-        let b = pairing.new_code();
-        // one under the budget: outstanding codes survive
+        let bp = Pairing::new();
+        let (a, b) = (bp.new_code(), bp.new_code());
         for _ in 0..MAX_FAILED_PAIR_ATTEMPTS - 1 {
-            assert_eq!(pairing.consume("WRONGCOD"), Err(PairError::Invalid));
+            assert_eq!(bp.consume("WRONGCOD"), Err(PairError::Invalid));
         }
-        assert_eq!(pairing.peek(&a), Ok(()));
-        // the budget's last attempt invalidates everything outstanding
-        assert_eq!(pairing.consume("WRONGCOD"), Err(PairError::Invalid));
-        assert_eq!(pairing.peek(&a), Err(PairError::Invalid));
-        assert_eq!(pairing.peek(&b), Err(PairError::Invalid));
-        // minting still works; the operator relays a fresh code
-        let c = pairing.new_code();
-        assert_eq!(pairing.peek(&c), Ok(()));
-        // and a valid consume still succeeds after the burn
-        assert_eq!(pairing.consume(&c), Ok(()));
+        assert_eq!(bp.peek(&a), Ok(()));
+        assert_eq!(bp.consume("WRONGCOD"), Err(PairError::Invalid));
+        assert_eq!(
+            (bp.peek(&a), bp.peek(&b)),
+            (Err(PairError::Invalid), Err(PairError::Invalid))
+        );
+        let fresh = bp.new_code();
+        assert_eq!(bp.consume(&fresh), Ok(()));
     }
 
     #[test]
-    fn devices_persist_and_verify() {
+    fn pair_requests_and_device_store_persistence() {
+        let r = PairRequests::default();
+        let first = r.begin("r1".into(), "C1".into(), "Tab".into()).unwrap().0;
+        assert!(
+            r.begin("r2".into(), "C2".into(), "Tab".into()).is_none()
+                && first.decision() == PairDecision::Pending
+        );
+        first.set_decision(PairDecision::Approved);
+        assert_eq!(r.get("r1").unwrap().decision(), PairDecision::Approved);
+        assert!(r.get("nope").is_none());
+        r.reset("r1");
+        assert!(r.get("r1").is_none() && r.begin("r3".into(), "C3".into(), "Tab".into()).is_some());
+
+        let gr = PairRequests::with_ttl(Duration::from_secs(60))
+            .with_decided_grace(Duration::from_millis(50));
+        let f1 = gr.begin("r1".into(), "C1".into(), "Tab".into()).unwrap().0;
+        f1.set_decision(PairDecision::Rejected);
+        assert!(gr.begin("r2".into(), "C2".into(), "Tab".into()).is_none());
+        std::thread::sleep(Duration::from_millis(80));
+        let (s2, rep) = gr.begin("r2".into(), "C2".into(), "Tab".into()).unwrap();
+        assert!(Arc::ptr_eq(&rep.unwrap(), &f1) && s2.id == "r2");
+
+        let ex = PairRequests::with_ttl(Duration::from_millis(40))
+            .with_decided_grace(Duration::from_millis(200));
+        let f2 = ex.begin("r1".into(), "C1".into(), "Tab".into()).unwrap().0;
+        assert!(ex.begin("r2".into(), "C2".into(), "Tab".into()).is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        let (s3, rep2) = ex.begin("r2".into(), "C2".into(), "Tab".into()).unwrap();
+        assert!(Arc::ptr_eq(&rep2.unwrap(), &f2) && s3.id == "r2");
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("devices.json");
         let store = DeviceStore::load(path.clone()).unwrap();
         assert!(store.verify("nope").is_none());
-        let (device, plaintext) = store.create("Tablet salon");
-        assert_eq!(device.name, "Tablet salon");
-        // only the digest is stored; the plaintext verifies against it
-        assert!(is_digest(&device.token));
-        assert_eq!(store.verify(&plaintext).unwrap().id, device.id);
-
-        // The file holds the digest, never the plaintext token.
-        let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert!(on_disk.contains("sha256:"));
-        assert!(!on_disk.contains(&plaintext));
-
-        // A second store instance over the same file sees the device.
+        let (dev, tok) = store.create("Tablet salon");
+        assert!(is_digest(&dev.token) && store.verify(&tok).unwrap().id == dev.id);
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("sha256:") && !disk.contains(&tok));
         let reopened = DeviceStore::load(path).unwrap();
-        assert_eq!(reopened.verify(&plaintext).unwrap().id, device.id);
-        assert!(reopened.revoke(&device.id));
-        assert!(reopened.verify(&plaintext).is_none());
-    }
+        assert_eq!(reopened.verify(&tok).unwrap().id, dev.id);
+        assert!(reopened.revoke(&dev.id) && reopened.verify(&tok).is_none());
 
-    #[test]
-    fn legacy_plaintext_tokens_migrate_on_load() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("devices.json");
-        // an obvious fake token, plaintext like the pre-digest format
-        let legacy_token = "f4k3-legacy-plaintext-token-000000000000";
-        let file = format!(
-            r#"[{{"id":"aa","name":"Old tablet","token":"{legacy_token}","created":1,"last_seen":2}}]"#
+        let leg_path = dir.path().join("legacy.json");
+        let legacy_tok = "f4k3-legacy-plaintext-token-000000000000";
+        std::fs::write(
+            &leg_path,
+            format!(
+                r#"[{{"id":"aa","name":"Old","token":"{legacy_tok}","created":1,"last_seen":2}}]"#
+            ),
+        )
+        .unwrap();
+        let migrated = DeviceStore::load(leg_path.clone()).unwrap();
+        assert!(
+            migrated.verify(legacy_tok).unwrap().id == "aa" && is_digest(&migrated.list()[0].token)
         );
-        std::fs::write(&path, file).unwrap();
-
-        let store = DeviceStore::load(path.clone()).unwrap();
-        // the legacy token still verifies after migration
-        assert_eq!(store.verify(legacy_token).unwrap().id, "aa");
-        assert!(is_digest(&store.list()[0].token));
-
-        // migration is persisted and idempotent across reloads
-        let reopened = DeviceStore::load(path.clone()).unwrap();
-        assert_eq!(reopened.verify(legacy_token).unwrap().id, "aa");
-        let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert!(!on_disk.contains(legacy_token));
-        assert!(on_disk.contains("sha256:"));
+        let again = DeviceStore::load(leg_path.clone()).unwrap();
+        assert_eq!(again.verify(legacy_tok).unwrap().id, "aa");
+        let disk2 = std::fs::read_to_string(&leg_path).unwrap();
+        assert!(!disk2.contains(legacy_tok) && disk2.contains("sha256:"));
     }
 }

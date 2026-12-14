@@ -1,7 +1,4 @@
-//! The Spotify handle: one cheap-to-clone `Arc` owning the config file,
-//! the HTTP transport and the live token state. All requests are
-//! serialized through the handle; a global 429 pause gates every call;
-//! token refresh is lazy and rotation is persisted.
+//! Spotify tile action planning and API handle (token refresh, 429 pause, playback controls).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,110 +8,136 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::auth::{self, now_unix};
-use crate::config::SpotifyConfig;
-use crate::error::{Result, SpotifyError};
 use crate::http::{HttpRequest, HttpResponse, Method, Transport};
-use crate::plan::Plan;
+use crate::{jbool, jstr, pstr, pu64, Result, SpotifyConfig, SpotifyError};
 
 const API: &str = "https://api.spotify.com/v1";
-
-/// Refresh the token when the access token expires within this window.
 const EXPIRY_MARGIN: i64 = 60;
-
-/// Cap a 429 pause so a hostile/broken `Retry-After` cannot brick the
-/// handle for hours.
-const MAX_PAUSE: Duration = Duration::from_secs(300);
-
-/// Extra quiet time after `Retry-After` (design §1: +0.5 s).
+const MAX_PAUSE_SECS: u64 = 300;
 const PAUSE_SLACK: Duration = Duration::from_millis(500);
 
-/// Live token state, mirrored into `spotify.json` on every change.
-#[derive(Clone)]
-struct Auth {
-    client_id: String,
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_at: Option<i64>,
-    needs_login: bool,
-    user: Option<String>,
-    product: Option<String>,
+const ACTIONS: [(&str, &str, Option<&str>); 10] = [
+    ("spotify-playback", "play", None),
+    ("spotify-shuffle", "random", Some("custom-value")),
+    ("spotify-repeat", "repeat", Some("custom-value")),
+    ("spotify-like", "heart", Some("custom-value")),
+    ("spotify-add", "plus", None),
+    ("spotify-tracks", "record-vinyl", None),
+    ("spotify-device", "tv", None),
+    ("spotify-volume", "volume-up", Some("slider")),
+    ("spotify-seek", "clock", Some("slider")),
+    ("spotify-now-playing", "music", Some("status")),
+];
+
+#[derive(Debug, PartialEq, Clone)]
+pub enum Plan {
+    PlayPause,
+    Next,
+    Previous,
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    Shuffle,
+    Repeat,
+    Like,
+    AddToPlaylist(String),
+    PlayUri(String),
+    TransferDevice(String),
+    SetVolume(f64),
+    Seek(f64),
+    Noop,
 }
 
-impl From<&SpotifyConfig> for Auth {
-    fn from(config: &SpotifyConfig) -> Auth {
-        Auth {
-            needs_login: !config.has_login(),
-            client_id: config.client_id.clone(),
-            access_token: config.access_token.clone(),
-            refresh_token: config.refresh_token.clone(),
-            expires_at: config.expires_at,
-            user: config.user.clone(),
-            product: config.product.clone(),
-        }
+pub fn plan(kind: &str, command: &str, slider: Option<f64>) -> Result<Plan> {
+    let sl = |f: fn(f64) -> Plan| {
+        slider
+            .map(|v| f(v.clamp(0.0, 1.0)))
+            .ok_or_else(|| SpotifyError::BadPayload("slider", "missing".into()))
+    };
+    let field = |k: &str| -> Result<String> {
+        let v: Value = serde_json::from_str(command)
+            .map_err(|e| SpotifyError::BadPayload("command", e.to_string()))?;
+        jstr(&v, k)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| SpotifyError::BadPayload("command", format!("missing \"{k}\"")))
+    };
+    use Plan::*;
+    match kind {
+        "spotify-playback" => match command.trim().trim_matches('"') {
+            "play" => Ok(PlayPause),
+            "next" => Ok(Next),
+            "prev" => Ok(Previous),
+            "vol_up" => Ok(VolumeUp),
+            "vol_down" => Ok(VolumeDown),
+            "vol_mute" => Ok(VolumeMute),
+            o => Err(SpotifyError::BadPayload(
+                "spotify-playback",
+                format!("unknown {o:?}"),
+            )),
+        },
+        "spotify-shuffle" => Ok(Shuffle),
+        "spotify-repeat" => Ok(Repeat),
+        "spotify-like" => Ok(Like),
+        "spotify-add" => Ok(AddToPlaylist(field("playlist")?)),
+        "spotify-tracks" => Ok(PlayUri(field("uri")?)),
+        "spotify-device" => Ok(TransferDevice(field("device")?)),
+        "spotify-volume" => sl(SetVolume),
+        "spotify-seek" => sl(Seek),
+        "spotify-now-playing" => Ok(Noop),
+        o => Err(SpotifyError::BadPayload(
+            "kind",
+            format!("not spotify: {o}"),
+        )),
     }
 }
 
-impl Auth {
-    fn to_config(&self) -> SpotifyConfig {
-        SpotifyConfig {
-            client_id: self.client_id.clone(),
-            access_token: if self.needs_login {
-                String::new()
-            } else {
-                self.access_token.clone()
-            },
-            refresh_token: if self.needs_login {
-                None
-            } else {
-                self.refresh_token.clone()
-            },
-            expires_at: self.expires_at,
-            user: self.user.clone(),
-            product: self.product.clone(),
-        }
-    }
+pub fn is_spotify_action(kind: &str) -> bool {
+    ACTIONS.iter().any(|(v, ..)| *v == kind)
 }
 
-/// Which `/v1/me/library...` variant worked last (Feb 2026: the
-/// `/v1/me/tracks` endpoints were replaced by `/v1/me/library`; on
-/// 400/404 we fall back and remember).
+pub fn input_declarations() -> Vec<(
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+)> {
+    ACTIONS
+        .into_iter()
+        .map(|(v, i, m)| (v, i, "#1DB954", m))
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum LibraryEndpoint {
     New,
     Legacy,
 }
 
-/// Fast re-poll signal between exec (control calls) and the poller
-/// thread: waking makes the poller re-read state ~300 ms later.
 #[derive(Clone, Default)]
-pub(crate) struct Wake {
-    inner: Arc<(Mutex<bool>, Condvar)>,
-}
+pub(crate) struct Wake(Arc<(Mutex<bool>, Condvar)>);
 
 impl Wake {
     pub(crate) fn signal(&self) {
-        let (flag, cv) = &*self.inner;
-        *flag.lock().unwrap() = true;
-        cv.notify_all();
+        *self.0 .0.lock().unwrap() = true;
+        self.0 .1.notify_all();
     }
-
-    /// Sleep until `deadline` or a signal. Returns true when signaled.
     pub(crate) fn sleep_until(&self, deadline: Instant) -> bool {
-        let (flag, cv) = &*self.inner;
-        let mut signaled = flag.lock().unwrap();
+        let mut g = self.0 .0.lock().unwrap();
         loop {
-            if *signaled {
-                *signaled = false;
+            if std::mem::take(&mut *g) {
                 return true;
             }
             let now = Instant::now();
             if now >= deadline {
                 return false;
             }
-            let (guard, _timed_out) = cv
-                .wait_timeout(signaled, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            signaled = guard;
+            g = self
+                .0
+                 .1
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 }
@@ -122,42 +145,34 @@ impl Wake {
 struct Inner {
     path: PathBuf,
     transport: Box<dyn Transport>,
-    auth: Mutex<Auth>,
+    cfg: Mutex<SpotifyConfig>,
     paused_until: Mutex<Instant>,
     library: Mutex<Option<LibraryEndpoint>>,
-    /// Volume before the last mute, for mute-restore.
     last_volume: Mutex<Option<u32>>,
-    /// Re-check the liked state on the next poll (track changed / Like
-    /// pressed); keeps contains-calls off the hot path (design §4).
     liked_dirty: AtomicBool,
     wake: Wake,
 }
 
-/// The integration handle. Clone is cheap (`Arc`); requests serialize
-/// through the shared state, so clones (backend + poller + host) never
-/// race tokens or the rate-limit pause.
 #[derive(Clone)]
 pub struct Spotify {
     inner: Arc<Inner>,
 }
 
 impl Spotify {
-    /// Production handle over the real transport.
-    pub fn new(config: SpotifyConfig, path: PathBuf) -> Spotify {
-        Spotify::with_transport(config, path, Box::new(crate::http::UreqTransport::new()))
+    pub fn new(config: SpotifyConfig, path: PathBuf) -> Self {
+        Self::with_transport(config, path, Box::new(crate::http::UreqTransport::new()))
     }
 
-    /// Test handle over a scripted transport (no network).
     pub fn with_transport(
         config: SpotifyConfig,
         path: PathBuf,
         transport: Box<dyn Transport>,
-    ) -> Spotify {
-        Spotify {
+    ) -> Self {
+        Self {
             inner: Arc::new(Inner {
                 path,
                 transport,
-                auth: Mutex::new(Auth::from(&config)),
+                cfg: Mutex::new(config),
                 paused_until: Mutex::new(Instant::now()),
                 library: Mutex::new(None),
                 last_volume: Mutex::new(None),
@@ -167,71 +182,55 @@ impl Spotify {
         }
     }
 
-    /// Wake clone for the poller (shares the fast re-poll signal).
     pub(crate) fn wake(&self) -> Wake {
         self.inner.wake.clone()
     }
-
-    /// The persisted config as it stands now (settings UI).
-    pub fn config(&self) -> SpotifyConfig {
-        self.inner.auth.lock().unwrap().to_config()
+    pub fn needs_login(&self) -> bool {
+        !self.inner.cfg.lock().unwrap().has_login()
     }
-
-    /// Re-read the persisted config and swap the live auth state to it.
-    /// The host calls this after login / logout / client-id changes:
-    /// the backend and the poller hold clones of this same handle, so an
-    /// in-place swap (not a new handle) is what makes the change visible
-    /// to the next exec without a restart.
+    pub fn user(&self) -> Option<String> {
+        self.inner.cfg.lock().unwrap().user.clone()
+    }
+    pub fn product(&self) -> Option<String> {
+        self.inner.cfg.lock().unwrap().product.clone()
+    }
     pub fn reload(&self) -> Result<()> {
-        let config = SpotifyConfig::load(&self.inner.path)?;
-        *self.inner.auth.lock().unwrap() = Auth::from(&config);
+        *self.inner.cfg.lock().unwrap() = SpotifyConfig::load(&self.inner.path)?;
         Ok(())
     }
-
-    /// True when the saved login is gone/expired: every call now fails
-    /// fast with [`SpotifyError::NeedsLogin`] until the host re-logs in.
-    pub fn needs_login(&self) -> bool {
-        self.inner.auth.lock().unwrap().needs_login
+    pub(crate) fn mark_liked_dirty(&self) {
+        self.inner.liked_dirty.store(true, Ordering::Relaxed);
+    }
+    pub(crate) fn take_liked_dirty(&self) -> bool {
+        self.inner.liked_dirty.swap(false, Ordering::Relaxed)
     }
 
-    /// Account facts from `/v1/me` (cached from login/refresh time).
-    pub fn user(&self) -> Option<String> {
-        self.inner.auth.lock().unwrap().user.clone()
-    }
-
-    pub fn product(&self) -> Option<String> {
-        self.inner.auth.lock().unwrap().product.clone()
-    }
-
-    // ------------------------------------------------------------- requests
-
-    /// Send one authorized request: pause gate, lazy token refresh, one
-    /// 401-refresh-retry, 429 global pause. Statuses are the caller's
-    /// business (204 is data here, not an error).
-    fn request(&self, method: Method, url: &str, body: Option<&Value>) -> Result<HttpResponse> {
-        {
-            let paused = self.inner.paused_until.lock().unwrap();
-            let remaining = paused.saturating_duration_since(Instant::now());
-            if remaining > Duration::ZERO {
-                return Err(SpotifyError::RateLimited {
-                    retry_after_secs: remaining.as_secs() as u32,
-                });
-            }
+    pub fn config(&self) -> SpotifyConfig {
+        let mut c = self.inner.cfg.lock().unwrap().clone();
+        if !c.has_login() {
+            c.access_token.clear();
         }
-        let token = self.usable_token()?;
-        let resp = self.send(method, url, body, &token)?;
+        c
+    }
+
+    fn request(&self, method: Method, url: &str, body: Option<&Value>) -> Result<HttpResponse> {
+        let rem = self
+            .inner
+            .paused_until
+            .lock()
+            .unwrap()
+            .saturating_duration_since(Instant::now());
+        if rem > Duration::ZERO {
+            return Err(SpotifyError::RateLimited {
+                retry_after_secs: rem.as_secs() as u32,
+            });
+        }
+        let mut resp = self.send(method, url, body, &self.usable_token(false)?)?;
+        if resp.status == 401 {
+            resp = self.send(method, url, body, &self.usable_token(true)?)?;
+        }
         if resp.status == 429 {
             return Err(self.apply_pause(&resp));
-        }
-        if resp.status == 401 {
-            // expired between calls: silent refresh, then exactly one retry
-            self.force_refresh()?;
-            let token = self.usable_token()?;
-            let resp = self.send(method, url, body, &token)?;
-            if resp.status == 429 {
-                return Err(self.apply_pause(&resp));
-            }
-            return Ok(resp);
         }
         Ok(resp)
     }
@@ -241,21 +240,19 @@ impl Spotify {
         method: Method,
         url: &str,
         body: Option<&Value>,
-        token: &str,
+        tok: &str,
     ) -> Result<HttpResponse> {
+        let body = body
+            .map(|v| serde_json::to_vec(v).map_err(|e| SpotifyError::Io(std::io::Error::other(e))))
+            .transpose()?;
         let req = HttpRequest {
             method,
-            url: url.to_string(),
+            url: url.into(),
+            body,
             headers: vec![
-                ("authorization".into(), format!("Bearer {token}")),
+                ("authorization".into(), format!("Bearer {tok}")),
                 ("content-type".into(), "application/json".into()),
             ],
-            body: match body {
-                Some(v) => Some(serde_json::to_vec(v).map_err(|e| {
-                    SpotifyError::Io(std::io::Error::other(format!("request body: {e}")))
-                })?),
-                None => None,
-            },
         };
         self.inner
             .transport
@@ -263,538 +260,321 @@ impl Spotify {
             .map_err(|_| SpotifyError::Network("api request"))
     }
 
-    /// Read a fresh-enough access token, refreshing when inside the
-    /// 60 s expiry margin (design §1).
-    fn usable_token(&self) -> Result<String> {
-        let mut auth = self.inner.auth.lock().unwrap();
-        if auth.needs_login {
+    fn usable_token(&self, force: bool) -> Result<String> {
+        let mut cfg = self.inner.cfg.lock().unwrap();
+        if !cfg.has_login() {
             return Err(SpotifyError::NeedsLogin);
         }
-        let expires_soon = auth
-            .expires_at
-            .is_none_or(|at| now_unix() >= at - EXPIRY_MARGIN);
-        if expires_soon {
-            self.refresh_locked(&mut auth)?;
-        }
-        if auth.access_token.is_empty() {
-            return Err(SpotifyError::NeedsLogin);
-        }
-        Ok(auth.access_token.clone())
-    }
-
-    /// Unconditional refresh (used by the 401 retry path).
-    fn force_refresh(&self) -> Result<()> {
-        let mut auth = self.inner.auth.lock().unwrap();
-        if auth.needs_login {
-            return Err(SpotifyError::NeedsLogin);
-        }
-        self.refresh_locked(&mut auth)
-    }
-
-    /// Refresh under the auth lock. A rotating answer (new refresh
-    /// token) is stored and persisted immediately - Spotify reportedly
-    /// invalidates the old token. `invalid_grant` flips the handle into
-    /// NeedsLogin and clears the tokens on disk; it is never retried.
-    fn refresh_locked(&self, auth: &mut Auth) -> Result<()> {
-        let Some(refresh_token) = auth.refresh_token.clone() else {
-            self.enter_needs_login(auth);
-            return Err(SpotifyError::NeedsLogin);
-        };
-        match auth::refresh_tokens(
-            self.inner.transport.as_ref(),
-            &auth.client_id,
-            &refresh_token,
-        ) {
-            Ok(tokens) => {
-                auth.access_token = tokens.access_token;
-                auth.expires_at = Some(now_unix() + tokens.expires_in as i64);
-                if tokens.refresh_token.is_some() {
-                    auth.refresh_token = tokens.refresh_token;
+        if force
+            || cfg
+                .expires_at
+                .is_none_or(|at| now_unix() >= at - EXPIRY_MARGIN)
+        {
+            let rt = cfg.refresh_token.clone().ok_or(SpotifyError::NeedsLogin)?;
+            match auth::refresh_tokens(self.inner.transport.as_ref(), &cfg.client_id, &rt) {
+                Ok(tok) => {
+                    cfg.access_token = tok.access_token;
+                    cfg.expires_at = Some(now_unix() + tok.expires_in as i64);
+                    if tok.refresh_token.is_some() {
+                        cfg.refresh_token = tok.refresh_token;
+                    }
+                    let _ = cfg.save(&self.inner.path);
                 }
-                self.persist(auth);
-                Ok(())
+                Err(SpotifyError::NeedsLogin) => {
+                    (cfg.access_token, cfg.refresh_token, cfg.expires_at) =
+                        (String::new(), None, None);
+                    let _ = cfg.save(&self.inner.path);
+                    return Err(SpotifyError::NeedsLogin);
+                }
+                Err(e) => return Err(e),
             }
-            Err(SpotifyError::NeedsLogin) => {
-                self.enter_needs_login(auth);
-                Err(SpotifyError::NeedsLogin)
-            }
-            Err(e) => Err(e),
         }
-    }
-
-    fn enter_needs_login(&self, auth: &mut Auth) {
-        auth.needs_login = true;
-        auth.access_token.clear();
-        auth.refresh_token = None;
-        auth.expires_at = None;
-        self.persist(auth);
-        tracing::warn!("spotify login expired (invalid_grant) - needs re-login from settings");
-    }
-
-    fn persist(&self, auth: &Auth) {
-        if let Err(e) = auth.to_config().save(&self.inner.path) {
-            tracing::warn!(error = %e, "could not persist spotify.json");
+        if cfg.access_token.is_empty() {
+            return Err(SpotifyError::NeedsLogin);
         }
+        Ok(cfg.access_token.clone())
     }
 
-    /// Record a 429: pause everything for `Retry-After + 0.5 s`.
     fn apply_pause(&self, resp: &HttpResponse) -> SpotifyError {
-        let retry_after = resp
+        let secs = resp
             .header("retry-after")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(1)
-            .min(MAX_PAUSE.as_secs());
-        let until = Instant::now() + Duration::from_secs(retry_after) + PAUSE_SLACK;
-        *self.inner.paused_until.lock().unwrap() = until;
-        tracing::warn!(
-            retry_after_secs = retry_after,
-            "spotify rate limit - pausing all calls"
-        );
+            .min(MAX_PAUSE_SECS);
+        *self.inner.paused_until.lock().unwrap() =
+            Instant::now() + Duration::from_secs(secs) + PAUSE_SLACK;
         SpotifyError::RateLimited {
-            retry_after_secs: retry_after as u32,
+            retry_after_secs: secs as u32,
         }
     }
 
-    /// Map a non-2xx answer to the typed errors (design §3).
-    fn api_error(resp: &HttpResponse) -> SpotifyError {
-        let parsed = resp.json().unwrap_or_default();
-        let reason = parsed
-            .pointer("/error/reason")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let message = parsed
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        match (resp.status, reason) {
+    fn api_error(r: &HttpResponse) -> SpotifyError {
+        let p = r.json().unwrap_or_default();
+        let (reason, msg) = (pstr(&p, "/error/reason"), pstr(&p, "/error/message"));
+        match (r.status, reason) {
             (403, "PREMIUM_REQUIRED") => SpotifyError::PremiumRequired,
             (404, "NO_ACTIVE_DEVICE") => SpotifyError::NoActiveDevice,
-            _ => SpotifyError::Api(if message.is_empty() {
-                format!("HTTP {}", resp.status)
-            } else {
-                format!("HTTP {}: {message}", resp.status)
-            }),
+            _ if msg.is_empty() => SpotifyError::Api(format!("HTTP {}", r.status)),
+            _ => SpotifyError::Api(format!("HTTP {}: {msg}", r.status)),
         }
     }
 
-    /// Fire-and-forget control call: success is any 2xx (204 typical).
-    fn control(&self, method: Method, url: &str, body: Option<&Value>) -> Result<()> {
-        let resp = self.request(method, url, body)?;
-        if (200..300).contains(&resp.status) {
+    fn ctl(&self, m: Method, path: &str, body: Option<&Value>) -> Result<()> {
+        let r = self.request(m, &format!("{API}{path}"), body)?;
+        if (200..300).contains(&r.status) {
             Ok(())
         } else {
-            Err(Self::api_error(&resp))
+            Err(Self::api_error(&r))
         }
     }
 
-    // ------------------------------------------------------------- reads
-
-    /// Current playback (`GET /v1/me/player`): `None` on 204 (nothing
-    /// playing anywhere). This is the poller's read.
-    pub fn player(&self) -> Result<Option<Value>> {
-        let resp = self.request(Method::Get, &format!("{API}/me/player"), None)?;
-        match resp.status {
-            204 => Ok(None),
-            200 => Ok(resp.json()),
-            _ => Err(Self::api_error(&resp)),
-        }
-    }
-
-    /// One device entry for the editor picker / transfer matching.
-    fn devices_internal(&self) -> Result<Vec<Device>> {
-        let resp = self.request(Method::Get, &format!("{API}/me/player/devices"), None)?;
-        if resp.status == 401 {
+    fn get_json(&self, path: &str) -> Result<Value> {
+        let r = self.request(Method::Get, &format!("{API}{path}"), None)?;
+        if r.status == 401 {
             return Err(SpotifyError::NeedsLogin);
         }
-        if !(200..300).contains(&resp.status) {
-            return Err(Self::api_error(&resp));
+        if !(200..300).contains(&r.status) {
+            return Err(Self::api_error(&r));
         }
-        let parsed = resp.json().unwrap_or_default();
-        let Some(list) = parsed.pointer("/devices").and_then(Value::as_array) else {
-            return Ok(Vec::new());
-        };
-        Ok(list
-            .iter()
+        Ok(r.json().unwrap_or_default())
+    }
+
+    pub fn player(&self) -> Result<Option<Value>> {
+        let r = self.request(Method::Get, &format!("{API}/me/player"), None)?;
+        match r.status {
+            204 => Ok(None),
+            200 => Ok(r.json()),
+            _ => Err(Self::api_error(&r)),
+        }
+    }
+
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        let v = self.get_json("/me/player/devices")?;
+        let arr = v
+            .pointer("/devices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        Ok(arr
             .map(|d| Device {
-                id: d
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                name: d
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                is_active: d.get("is_active").and_then(Value::as_bool).unwrap_or(false),
+                id: jstr(d, "id").unwrap_or_default().into(),
+                name: jstr(d, "name").unwrap_or_default().into(),
+                is_active: jbool(d, "is_active"),
             })
             .filter(|d| !d.id.is_empty())
             .collect())
     }
 
-    /// Active Spotify Connect devices (editor picker).
-    pub fn devices(&self) -> Result<Vec<Device>> {
-        self.devices_internal()
-    }
-
-    /// The user's playlists, paged (editor picker). The 60 s caching the
-    /// design asks for lives in the host command layer.
     pub fn playlists(&self) -> Result<Vec<Playlist>> {
         let mut out = Vec::new();
-        let mut offset = 0u32;
-        // hard cap: 10 pages of 50 - enough for real accounts, bounded
-        // against a misbehaving API
-        for _ in 0..10 {
-            let resp = self.request(
-                Method::Get,
-                &format!("{API}/me/playlists?limit=50&offset={offset}"),
-                None,
-            )?;
-            if resp.status == 401 {
-                return Err(SpotifyError::NeedsLogin);
-            }
-            if !(200..300).contains(&resp.status) {
-                return Err(Self::api_error(&resp));
-            }
-            let parsed = resp.json().unwrap_or_default();
-            let Some(items) = parsed.pointer("/items").and_then(Value::as_array) else {
-                break;
-            };
+        for page in 0..10 {
+            let v = self.get_json(&format!("/me/playlists?limit=50&offset={}", page * 50))?;
+            let items = v
+                .pointer("/items")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
             if items.is_empty() {
                 break;
             }
-            for item in items {
-                let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-                if id.is_empty() {
-                    continue;
-                }
-                out.push(Playlist {
-                    id: id.to_string(),
-                    name: item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    uri: item
-                        .get("uri")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                });
-            }
-            let more = parsed.pointer("/next").and_then(Value::as_str).is_some();
-            if !more {
+            out.extend(
+                items
+                    .iter()
+                    .filter(|i| !jstr(i, "id").unwrap_or_default().is_empty())
+                    .map(|i| Playlist {
+                        id: jstr(i, "id").unwrap_or_default().into(),
+                        name: jstr(i, "name").unwrap_or_default().into(),
+                        uri: jstr(i, "uri").unwrap_or_default().into(),
+                    }),
+            );
+            if v.pointer("/next").and_then(Value::as_str).is_none() {
                 break;
             }
-            offset += 50;
         }
         Ok(out)
     }
 
-    // ------------------------------------------------------------ library
+    fn library_call(
+        &self,
+        f: impl Fn(LibraryEndpoint) -> Result<HttpResponse>,
+    ) -> Result<HttpResponse> {
+        let order = match *self.inner.library.lock().unwrap() {
+            Some(LibraryEndpoint::Legacy) => [LibraryEndpoint::Legacy, LibraryEndpoint::New],
+            _ => [LibraryEndpoint::New, LibraryEndpoint::Legacy],
+        };
+        let mut last = None;
+        for v in order {
+            let r = f(v)?;
+            if (200..300).contains(&r.status) {
+                *self.inner.library.lock().unwrap() = Some(v);
+                return Ok(r);
+            }
+            if matches!(r.status, 400 | 404) {
+                last = Some(Self::api_error(&r));
+                continue;
+            }
+            return Err(Self::api_error(&r));
+        }
+        Err(last.unwrap_or_else(|| SpotifyError::Api("library endpoints exhausted".into())))
+    }
 
-    /// `spotify:track:ID` -> `ID` (the legacy `/me/tracks` endpoints take
-    /// bare ids).
     fn track_id(uri: &str) -> &str {
         uri.rsplit(':').next().unwrap_or(uri)
     }
 
-    /// Save (`save = true`) or unsave the track. Tries the memoized
-    /// endpoint variant first, then the other one on 400/404 (Feb 2026
-    /// endpoint migration), remembering which worked.
     fn library_mutate(&self, save: bool, uri: &str) -> Result<()> {
-        let memo = *self.inner.library.lock().unwrap();
-        let order = match memo {
-            Some(LibraryEndpoint::Legacy) => [LibraryEndpoint::Legacy, LibraryEndpoint::New],
-            _ => [LibraryEndpoint::New, LibraryEndpoint::Legacy],
-        };
-        let method = if save { Method::Put } else { Method::Delete };
-        let mut last: Option<SpotifyError> = None;
-        for variant in order {
-            let resp = match variant {
-                LibraryEndpoint::New => self.request(
-                    method,
-                    &format!("{API}/me/library"),
-                    Some(&json!({ "uris": [uri] })),
-                )?,
-                LibraryEndpoint::Legacy => self.request(
-                    method,
-                    &format!("{API}/me/tracks?ids={}", Self::track_id(uri)),
-                    None,
-                )?,
-            };
-            if (200..300).contains(&resp.status) {
-                *self.inner.library.lock().unwrap() = Some(variant);
-                return Ok(());
-            }
-            // 404/400: the variant does not exist on this account/API
-            // build - fall back to the other one
-            if resp.status == 400 || resp.status == 404 {
-                last = Some(Self::api_error(&resp));
-                continue;
-            }
-            return Err(Self::api_error(&resp));
-        }
-        Err(last.unwrap_or(SpotifyError::Api("library endpoints exhausted".into())))
+        let m = if save { Method::Put } else { Method::Delete };
+        self.library_call(|v| match v {
+            LibraryEndpoint::New => self.request(
+                m,
+                &format!("{API}/me/library"),
+                Some(&json!({"uris": [uri]})),
+            ),
+            LibraryEndpoint::Legacy => self.request(
+                m,
+                &format!("{API}/me/tracks?ids={}", Self::track_id(uri)),
+                None,
+            ),
+        })
+        .map(|_| ())
     }
 
-    /// Is the track in the user's library? Same new-then-legacy fallback.
     pub(crate) fn library_contains(&self, uri: &str) -> Result<bool> {
-        let memo = *self.inner.library.lock().unwrap();
-        let order = match memo {
-            Some(LibraryEndpoint::Legacy) => [LibraryEndpoint::Legacy, LibraryEndpoint::New],
-            _ => [LibraryEndpoint::New, LibraryEndpoint::Legacy],
-        };
-        let mut last: Option<SpotifyError> = None;
-        for variant in order {
-            let url = match variant {
+        let r = self.library_call(|v| {
+            let u = match v {
                 LibraryEndpoint::New => {
-                    format!(
-                        "{API}/me/library/contains?uris={}",
-                        crate::pkce::urlencode(uri)
-                    )
+                    format!("{API}/me/library/contains?uris={}", auth::urlencode(uri))
                 }
                 LibraryEndpoint::Legacy => {
                     format!("{API}/me/tracks/contains?ids={}", Self::track_id(uri))
                 }
             };
-            let resp = self.request(Method::Get, &url, None)?;
-            if resp.status == 200 {
-                *self.inner.library.lock().unwrap() = Some(variant);
-                if let Some(list) = resp.json().and_then(|v| v.as_array().cloned()) {
-                    return Ok(list.first().and_then(Value::as_bool).unwrap_or(false));
-                }
-            }
-            if resp.status == 400 || resp.status == 404 {
-                last = Some(Self::api_error(&resp));
-                continue;
-            }
-            return Err(Self::api_error(&resp));
+            self.request(Method::Get, &u, None)
+        })?;
+        Ok(r.json()
+            .and_then(|v| v.as_array()?.first()?.as_bool())
+            .unwrap_or(false))
+    }
+
+    pub fn exec(&self, kind: &str, command: &str, slider: Option<f64>) -> Result<()> {
+        let what = plan(kind, command, slider)?;
+        if what == Plan::Noop {
+            return Ok(());
         }
-        Err(last.unwrap_or(SpotifyError::Api(
-            "library contains endpoints exhausted".into(),
-        )))
-    }
-
-    pub(crate) fn mark_liked_dirty(&self) {
-        self.inner.liked_dirty.store(true, Ordering::Relaxed);
-    }
-
-    pub(crate) fn take_liked_dirty(&self) -> bool {
-        self.inner.liked_dirty.swap(false, Ordering::Relaxed)
-    }
-
-    // -------------------------------------------------------------- exec
-
-    /// Execute one tile action: parse (pure) then apply over HTTP. After
-    /// any control call the poller is woken for a fast re-poll.
-    pub fn exec(&self, kind: &str, command: &str, slider_value: Option<f64>) -> Result<()> {
-        let what = crate::plan::plan(kind, command, slider_value)?;
-        self.apply(&what)
+        let out = self.apply(&what);
+        self.inner.wake.signal();
+        out
     }
 
     fn apply(&self, what: &Plan) -> Result<()> {
+        use Method::{Post, Put};
         match what {
-            Plan::Noop => {
-                tracing::debug!("spotify display tile pressed (no-op)");
-                Ok(())
-            }
+            Plan::Noop => Ok(()),
             Plan::PlayPause => {
-                let playing = self
-                    .player()?
-                    .as_ref()
-                    .and_then(|p| p.get("is_playing"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let outcome = if playing {
-                    self.control(Method::Put, &format!("{API}/me/player/pause"), None)
+                if self.player()?.is_some_and(|p| jbool(&p, "is_playing")) {
+                    self.ctl(Put, "/me/player/pause", None)
                 } else {
-                    self.control(
-                        Method::Put,
-                        &format!("{API}/me/player/play"),
-                        Some(&json!({})),
-                    )
-                };
-                self.after_control(outcome)
+                    self.ctl(Put, "/me/player/play", Some(&json!({})))
+                }
             }
-            Plan::Next => self.after_control(self.control(
-                Method::Post,
-                &format!("{API}/me/player/next"),
-                None,
-            )),
-            Plan::Previous => self.after_control(self.control(
-                Method::Post,
-                &format!("{API}/me/player/previous"),
-                None,
-            )),
-            Plan::VolumeUp => self.apply_volume_step(10),
-            Plan::VolumeDown => self.apply_volume_step(-10),
-            Plan::VolumeMute => self.apply_volume_mute(),
+            Plan::Next => self.ctl(Post, "/me/player/next", None),
+            Plan::Previous => self.ctl(Post, "/me/player/previous", None),
+            Plan::VolumeUp => self.set_vol((self.cur_vol()? as i32 + 10).clamp(0, 100) as u32),
+            Plan::VolumeDown => self.set_vol((self.cur_vol()? as i32 - 10).clamp(0, 100) as u32),
+            Plan::VolumeMute => {
+                let cur = self.cur_vol()?;
+                let next = {
+                    let mut mem = self.inner.last_volume.lock().unwrap();
+                    if cur > 0 {
+                        *mem = Some(cur);
+                        0
+                    } else {
+                        mem.unwrap_or(50)
+                    }
+                };
+                self.set_vol(next)
+            }
             Plan::Shuffle => {
-                let on = self
-                    .player()?
-                    .as_ref()
-                    .and_then(|p| p.get("shuffle_state"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let outcome = self.control(
-                    Method::Put,
-                    &format!("{API}/me/player/shuffle?state={}", !on),
-                    None,
-                );
-                self.after_control(outcome)
+                let on = self.player()?.is_some_and(|p| jbool(&p, "shuffle_state"));
+                self.ctl(Put, &format!("/me/player/shuffle?state={}", !on), None)
             }
             Plan::Repeat => {
-                let player = self.player()?;
-                let current = player
+                let cur = self.player()?;
+                let next = match cur
                     .as_ref()
-                    .and_then(|p| p.get("repeat_state"))
-                    .and_then(Value::as_str)
+                    .and_then(|p| jstr(p, "repeat_state"))
                     .unwrap_or("off")
-                    .to_string();
-                let next = match current.as_str() {
+                {
                     "off" => "context",
                     "context" => "track",
                     _ => "off",
                 };
-                let outcome = self.control(
-                    Method::Put,
-                    &format!("{API}/me/player/repeat?state={next}"),
-                    None,
-                );
-                self.after_control(outcome)
+                self.ctl(Put, &format!("/me/player/repeat?state={next}"), None)
             }
             Plan::Like => {
-                let uri = self.current_track_uri()?;
-                let liked = self.library_contains(&uri).unwrap_or(false);
-                let outcome = self.library_mutate(!liked, &uri);
-                // the poller re-checks on the fast re-poll so the heart
-                // flips even if the optimistic guess was wrong
+                let uri = self.cur_uri()?;
+                let out = self.library_mutate(!self.library_contains(&uri).unwrap_or(false), &uri);
                 self.mark_liked_dirty();
-                self.after_control(outcome)
+                out
             }
-            Plan::AddToPlaylist(target) => {
-                let uri = self.current_track_uri()?;
-                let id = target
-                    .rsplit(':')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(target.as_str());
-                let outcome = self.control(
-                    Method::Post,
-                    &format!("{API}/playlists/{id}/tracks"),
-                    Some(&json!({ "uris": [uri] })),
-                );
-                self.after_control(outcome)
+            Plan::AddToPlaylist(t) => {
+                let uri = self.cur_uri()?;
+                let id = t.rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or(t);
+                self.ctl(
+                    Post,
+                    &format!("/playlists/{id}/tracks"),
+                    Some(&json!({"uris": [uri]})),
+                )
             }
             Plan::PlayUri(raw) => {
                 let uri = normalize_context_uri(raw);
-                let body = if uri.starts_with("spotify:track:") {
-                    json!({ "uris": [uri] })
+                let b = if uri.starts_with("spotify:track:") {
+                    json!({"uris": [uri]})
                 } else {
-                    json!({ "context_uri": uri })
+                    json!({"context_uri": uri})
                 };
-                let outcome =
-                    self.control(Method::Put, &format!("{API}/me/player/play"), Some(&body));
-                self.after_control(outcome)
+                self.ctl(Put, "/me/player/play", Some(&b))
             }
-            Plan::TransferDevice(target) => {
-                let devices = self.devices_internal()?;
-                let matched = match_device(&devices, target);
-                let Some(device) = matched else {
-                    return Err(SpotifyError::Api(format!(
-                        "unknown Spotify device {target:?}"
-                    )));
-                };
-                let outcome = self.control(
-                    Method::Put,
-                    &format!("{API}/me/player"),
-                    Some(&json!({ "device_ids": [device.id], "play": false })),
-                );
-                self.after_control(outcome)
+            Plan::TransferDevice(t) => {
+                let devs = self.devices()?;
+                let dev = match_device(&devs, t)
+                    .ok_or_else(|| SpotifyError::Api(format!("unknown device {t:?}")))?;
+                self.ctl(
+                    Put,
+                    "/me/player",
+                    Some(&json!({"device_ids": [dev.id], "play": false})),
+                )
             }
-            Plan::SetVolume(v) => {
-                let percent = (v.clamp(0.0, 1.0) * 100.0).round() as i32;
-                let outcome = self.control(
-                    Method::Put,
-                    &format!("{API}/me/player/volume?volume_percent={percent}"),
-                    None,
-                );
-                self.after_control(outcome)
-            }
+            Plan::SetVolume(v) => self.set_vol((v.clamp(0.0, 1.0) * 100.0).round() as u32),
             Plan::Seek(v) => {
-                let player = self.player()?.ok_or(SpotifyError::NoActiveDevice)?;
-                let duration = player
-                    .pointer("/item/duration_ms")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| SpotifyError::Api("no track duration to seek within".into()))?;
-                let position = (v.clamp(0.0, 1.0) * duration as f64).round() as u64;
-                let outcome = self.control(
-                    Method::Put,
-                    &format!("{API}/me/player/seek?position_ms={position}"),
-                    None,
-                );
-                self.after_control(outcome)
+                let p = self.player()?.ok_or(SpotifyError::NoActiveDevice)?;
+                let dur = pu64(&p, "/item/duration_ms")
+                    .ok_or_else(|| SpotifyError::Api("no track duration".into()))?;
+                let pos = (v.clamp(0.0, 1.0) * dur as f64).round() as u64;
+                self.ctl(Put, &format!("/me/player/seek?position_ms={pos}"), None)
             }
         }
     }
 
-    /// Volume ±10 % on the active device's volume (design §3).
-    fn apply_volume_step(&self, delta: i32) -> Result<()> {
-        let current = self.current_volume()?;
-        let next = (current as i32 + delta).clamp(0, 100) as u32;
-        let outcome = self.control(
+    fn set_vol(&self, pct: u32) -> Result<()> {
+        self.ctl(
             Method::Put,
-            &format!("{API}/me/player/volume?volume_percent={next}"),
+            &format!("/me/player/volume?volume_percent={pct}"),
             None,
-        );
-        self.after_control(outcome)
+        )
     }
-
-    /// Mute remembering the level; restore when already muted.
-    fn apply_volume_mute(&self) -> Result<()> {
-        let current = self.current_volume()?;
-        let next = if current > 0 {
-            *self.inner.last_volume.lock().unwrap() = Some(current);
-            0
-        } else {
-            self.inner.last_volume.lock().unwrap().unwrap_or(50)
-        };
-        let outcome = self.control(
-            Method::Put,
-            &format!("{API}/me/player/volume?volume_percent={next}"),
-            None,
-        );
-        self.after_control(outcome)
-    }
-
-    fn current_volume(&self) -> Result<u32> {
+    fn cur_vol(&self) -> Result<u32> {
         self.player()?
-            .as_ref()
-            .and_then(|p| p.pointer("/device/volume_percent"))
-            .and_then(Value::as_u64)
+            .and_then(|p| pu64(&p, "/device/volume_percent"))
             .map(|v| v.min(100) as u32)
             .ok_or(SpotifyError::NoActiveDevice)
     }
-
-    fn current_track_uri(&self) -> Result<String> {
+    fn cur_uri(&self) -> Result<String> {
         self.player()?
-            .as_ref()
-            .and_then(|p| p.pointer("/item/uri"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
+            .and_then(|p| p.pointer("/item/uri")?.as_str().map(str::to_string))
             .ok_or(SpotifyError::NoActiveDevice)
-    }
-
-    /// Bookkeeping after a control call: signal the fast re-poll and
-    /// pass the outcome through.
-    fn after_control(&self, outcome: Result<()>) -> Result<()> {
-        self.inner.wake.signal();
-        outcome
     }
 }
 
-/// One Connect device.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Device {
     pub id: String,
@@ -802,7 +582,6 @@ pub struct Device {
     pub is_active: bool,
 }
 
-/// One user playlist (editor picker).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Playlist {
     pub id: String,
@@ -810,453 +589,300 @@ pub struct Playlist {
     pub uri: String,
 }
 
-/// Match a `{"device": "<name or id>"}` target: exact name
-/// (case-insensitive), then substring, then id (design §3 - names are
-/// stable, ids change).
-fn match_device<'a>(devices: &'a [Device], target: &str) -> Option<&'a Device> {
-    let lower = target.to_ascii_lowercase();
-    devices
-        .iter()
-        .find(|d| d.name.to_ascii_lowercase() == lower)
+fn match_device<'a>(devs: &'a [Device], target: &str) -> Option<&'a Device> {
+    let lo = target.to_ascii_lowercase();
+    devs.iter()
+        .find(|d| d.name.to_ascii_lowercase() == lo)
         .or_else(|| {
-            devices
-                .iter()
-                .find(|d| d.name.to_ascii_lowercase().contains(&lower))
+            devs.iter()
+                .find(|d| d.name.to_ascii_lowercase().contains(&lo))
         })
-        .or_else(|| devices.iter().find(|d| d.id == target))
+        .or_else(|| devs.iter().find(|d| d.id == target))
 }
 
-/// Accept `spotify:playlist:...` URIs and `open.spotify.com/<type>/<id>`
-/// URLs; anything else passes through untouched (already a URI).
 fn normalize_context_uri(raw: &str) -> String {
     let raw = raw.trim();
     if let Some(rest) = raw.strip_prefix("https://open.spotify.com/") {
-        let mut parts = rest.split('/');
-        if let (Some(kind), Some(id)) = (parts.next(), parts.next()) {
+        let mut p = rest.split('/');
+        if let (Some(k), Some(id)) = (p.next(), p.next()) {
             let id = id.split(['?', '#']).next().unwrap_or(id);
-            if matches!(kind, "playlist" | "album" | "track" | "artist") && !id.is_empty() {
-                return format!("spotify:{kind}:{id}");
+            if matches!(k, "playlist" | "album" | "track" | "artist") && !id.is_empty() {
+                return format!("spotify:{k}:{id}");
             }
         }
     }
-    raw.to_string()
+    raw.into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::{FakeTransport, TransportError};
+    use crate::http::FakeTransport;
 
-    /// FakeTransport handle shared with the Spotify instance, so tests
-    /// can script answers and read requests after construction.
-    #[derive(Clone)]
-    struct SharedFake(Arc<FakeTransport>);
-
-    impl Transport for SharedFake {
-        fn send(&self, req: &HttpRequest) -> std::result::Result<HttpResponse, TransportError> {
-            self.0.send(req)
-        }
-    }
-
-    fn logged_in(expires_in: i64) -> SpotifyConfig {
-        SpotifyConfig {
+    fn handle(exp: i64) -> (Spotify, Arc<FakeTransport>, tempfile::TempDir) {
+        let (dir, fake) = (tempfile::tempdir().unwrap(), Arc::new(FakeTransport::new()));
+        let path = dir.path().join("spotify.json");
+        let cfg = SpotifyConfig {
             client_id: "cid".into(),
             access_token: "ACCESS".into(),
             refresh_token: Some("REFRESH".into()),
-            expires_at: Some(now_unix() + expires_in),
+            expires_at: Some(now_unix() + exp),
             user: Some("u".into()),
             product: Some("premium".into()),
-        }
-    }
-
-    fn handle(config: SpotifyConfig) -> (Spotify, Arc<FakeTransport>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = Arc::new(FakeTransport::new());
-        let path = dir.path().join("spotify.json");
-        config.save(&path).unwrap();
-        let spotify = Spotify::with_transport(
-            SpotifyConfig::load(&path).unwrap(),
-            path.clone(),
-            Box::new(SharedFake(fake.clone())),
-        );
-        (spotify, fake, dir)
-    }
-
-    fn body_of(req: &HttpRequest) -> Option<String> {
-        req.body
-            .as_deref()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
+        };
+        cfg.save(&path).unwrap();
+        (
+            Spotify::with_transport(cfg, path, Box::new(fake.clone())),
+            fake,
+            dir,
+        )
     }
 
     fn ok(status: u16) -> HttpResponse {
         HttpResponse {
             status,
-            headers: Vec::new(),
-            body: Vec::new(),
+            headers: vec![],
+            body: vec![],
         }
     }
-
-    fn api_err(status: u16, reason: &str) -> HttpResponse {
+    fn err(status: u16, r: &str) -> HttpResponse {
         HttpResponse {
             status,
-            headers: Vec::new(),
-            body: serde_json::to_vec(&json!({ "error": { "message": "m", "reason": reason } }))
-                .unwrap(),
+            headers: vec![],
+            body: serde_json::to_vec(&json!({"error":{"message":"m","reason":r}})).unwrap(),
         }
     }
-
-    fn player_body(playing: bool) -> HttpResponse {
+    fn pb(playing: bool, vol: u64) -> HttpResponse {
         HttpResponse {
-            status: 200,
-            headers: Vec::new(),
+            status: 200, headers: vec![],
             body: serde_json::to_vec(&json!({
-                "is_playing": playing,
-                "shuffle_state": true,
-                "repeat_state": "off",
-                "progress_ms": 1000,
-                "device": { "id": "d", "name": "Kitchen", "volume_percent": 55, "is_active": true },
-                "item": { "uri": "spotify:track:abc", "name": "S", "duration_ms": 200_000 }
-            }))
-            .unwrap(),
+                "is_playing": playing, "shuffle_state": true, "repeat_state": "off", "progress_ms": 1000,
+                "device": {"id":"d","name":"Kitchen","volume_percent":vol,"is_active":true},
+                "item": {"uri":"spotify:track:abc","name":"S","duration_ms":200_000}
+            })).unwrap(),
         }
     }
+    fn body_s(r: &HttpRequest) -> String {
+        String::from_utf8_lossy(r.body.as_deref().unwrap_or(&[])).into()
+    }
 
-    // ---- design §7: error mapping -----------------------------------
+    macro_rules! check_plans {
+        ($($k:literal, $c:literal, $s:expr => $w:expr;)*) => { $(assert_eq!(plan($k, $c, $s).unwrap(), $w);)* };
+    }
 
     #[test]
-    fn unauthorized_refreshes_once_with_rotation_persisted() {
-        let (spotify, fake, dir) = handle(logged_in(3600));
-        // player 401 -> token refresh (rotated) -> player retry 200
-        fake.push(ok(401));
-        fake.push_json(
-            200,
-            json!({ "access_token": "FRESH", "token_type": "Bearer", "expires_in": 3600, "refresh_token": "ROTATED" }),
-        );
-        let mut player = player_body(true);
-        player.body = serde_json::to_vec(&json!({ "is_playing": false })).unwrap();
-        fake.push(player);
+    fn plan_grammar_and_action_declarations() {
+        use Plan::*;
+        check_plans! {
+            "spotify-playback", "play", None => PlayPause;
+            "spotify-playback", " \"play\" ", None => PlayPause;
+            "spotify-playback", "next", None => Next;
+            "spotify-playback", "prev", None => Previous;
+            "spotify-playback", "vol_up", None => VolumeUp;
+            "spotify-playback", "vol_down", None => VolumeDown;
+            "spotify-playback", "vol_mute", None => VolumeMute;
+            "spotify-shuffle", "", None => Shuffle;
+            "spotify-repeat", "", None => Repeat;
+            "spotify-like", "", None => Like;
+            "spotify-now-playing", "", None => Noop;
+            "spotify-add", r#"{"playlist":"spotify:playlist:1"}"#, None => AddToPlaylist("spotify:playlist:1".into());
+            "spotify-tracks", r#"{"uri":"spotify:album:1"}"#, None => PlayUri("spotify:album:1".into());
+            "spotify-device", r#"{"device":"Kitchen"}"#, None => TransferDevice("Kitchen".into());
+            "spotify-volume", "", Some(0.55) => SetVolume(0.55);
+            "spotify-volume", "", Some(7.0) => SetVolume(1.0);
+            "spotify-seek", "", Some(-1.0) => Seek(0.0);
+        }
+        for (k, c) in [
+            ("spotify-playback", "x"),
+            ("spotify-tracks", r#"{"uri":""}"#),
+            ("spotify-add", "x"),
+            ("spotify-volume", ""),
+        ] {
+            assert!(plan(k, c, None).is_err());
+        }
+        assert!(input_declarations()
+            .iter()
+            .all(|(k, ..)| is_spotify_action(k)));
+        assert!(!is_spotify_action("spotify") && !is_spotify_action("obs-start"));
+    }
 
-        let found = spotify.player().unwrap();
-        assert!(found.is_some());
-        // the retry used the fresh token
+    #[test]
+    fn auth_refresh_rate_limit_and_error_mapping() {
+        let (sp, f, d) = handle(3600);
+        f.push(ok(401))
+            .push_json(
+                200,
+                json!({"access_token":"FRESH","expires_in":3600,"refresh_token":"ROT"}),
+            )
+            .push_json(200, json!({"is_playing":false}));
+        assert!(sp.player().unwrap().is_some());
+        assert!(f.requests()[2]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer FRESH"));
+        let saved = SpotifyConfig::load(&d.path().join("spotify.json")).unwrap();
         assert_eq!(
-            fake.requests()[2]
-                .headers
-                .iter()
-                .find(|(k, _)| k == "authorization")
-                .map(|(_, v)| v.clone()),
-            Some("Bearer FRESH".into())
+            (saved.refresh_token.as_deref(), saved.access_token.as_str()),
+            (Some("ROT"), "FRESH")
         );
-        // rotation is persisted: the file (not just memory) has it
-        let saved = SpotifyConfig::load(&dir.path().join("spotify.json")).unwrap();
-        assert_eq!(saved.refresh_token.as_deref(), Some("ROTATED"));
-        assert_eq!(saved.access_token, "FRESH");
-    }
 
-    #[test]
-    fn premium_required_maps() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(player_body(true)); // playing -> pause
-        fake.push(api_err(403, "PREMIUM_REQUIRED"));
-        let err = spotify.exec("spotify-playback", "play", None).unwrap_err();
-        assert!(matches!(err, SpotifyError::PremiumRequired));
-    }
-
-    #[test]
-    fn no_active_device_maps() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(api_err(404, "NO_ACTIVE_DEVICE"));
-        let err = spotify.exec("spotify-playback", "next", None).unwrap_err();
-        assert!(matches!(err, SpotifyError::NoActiveDevice));
-    }
-
-    #[test]
-    fn too_many_requests_pauses_everything() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        let mut resp = api_err(429, "rate limit exceeded");
-        resp.headers.push(("retry-after".into(), "3".into()));
-        fake.push(resp);
-        let err = spotify.exec("spotify-playback", "next", None).unwrap_err();
-        assert!(matches!(err, SpotifyError::RateLimited { .. }));
-        // the pause gates the NEXT call before any transport happens:
-        // no scripted response remains, so a transport attempt would
-        // surface as Network, not RateLimited
-        let err = spotify.player().unwrap_err();
-        assert!(matches!(err, SpotifyError::RateLimited { retry_after_secs: s } if s <= 4));
-    }
-
-    #[test]
-    fn invalid_grant_flips_to_needs_login_and_is_not_retried() {
-        let (spotify, fake, dir) = handle(logged_in(-10)); // expired: refresh on entry
-        fake.push_json(400, json!({ "error": "invalid_grant" }));
-        assert!(matches!(spotify.player(), Err(SpotifyError::NeedsLogin)));
-        assert!(spotify.needs_login());
-        // tokens wiped on disk; the client id survives
-        let saved = SpotifyConfig::load(&dir.path().join("spotify.json")).unwrap();
-        assert_eq!(saved.client_id, "cid");
-        assert_eq!(saved.refresh_token, None);
-        // later calls fail fast without touching the transport
-        assert!(matches!(spotify.player(), Err(SpotifyError::NeedsLogin)));
-        assert_eq!(fake.requests().len(), 1);
+        let (sp, f, _) = handle(3600);
+        f.push(pb(true, 55)).push(err(403, "PREMIUM_REQUIRED"));
         assert!(matches!(
-            spotify.exec("spotify-playback", "play", None),
-            Err(SpotifyError::NeedsLogin)
+            sp.exec("spotify-playback", "play", None),
+            Err(SpotifyError::PremiumRequired)
         ));
-        assert_eq!(fake.requests().len(), 1);
-    }
 
-    // ---- design §7: library endpoint fallback ------------------------
-
-    #[test]
-    fn library_falls_back_to_legacy_endpoints_and_memorizes() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        // mutate (save): new 400 -> legacy 200; the memo remembers legacy
-        fake.push(ok(400));
-        fake.push(ok(200));
-        spotify.library_mutate(true, "spotify:track:abc").unwrap();
-        // contains: memoized legacy directly, one call
-        fake.push_json(200, json!([true]));
-        assert!(spotify.library_contains("spotify:track:abc").unwrap());
-        let urls: Vec<String> = fake.requests().into_iter().map(|r| r.url).collect();
-        assert_eq!(
-            urls,
-            vec![
-                "https://api.spotify.com/v1/me/library",
-                "https://api.spotify.com/v1/me/tracks?ids=abc",
-                "https://api.spotify.com/v1/me/tracks/contains?ids=abc",
-            ]
-        );
-        // the new-endpoint attempt carried the documented body
-        assert_eq!(
-            body_of(&fake.requests()[0]).as_deref(),
-            Some(r#"{"uris":["spotify:track:abc"]}"#)
-        );
-
-        // fresh handle: contains falls back new 404 -> legacy
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(ok(404));
-        fake.push_json(200, json!([false]));
-        assert!(!spotify.library_contains("spotify:track:abc").unwrap());
-        assert_eq!(
-            fake.requests()[1].url,
-            "https://api.spotify.com/v1/me/tracks/contains?ids=abc"
-        );
-    }
-
-    // ---- design §7-ish: apply URLs per plan --------------------------
-
-    #[test]
-    fn play_pauses_or_resumes_by_current_state() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(player_body(true)); // playing -> pause
-        fake.push(ok(204));
-        spotify.exec("spotify-playback", "play", None).unwrap();
-        assert!(fake.last_url().ends_with("/me/player/pause"));
-
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(player_body(false)); // paused -> play
-        fake.push(ok(204));
-        spotify.exec("spotify-playback", "play", None).unwrap();
-        assert!(fake.last_url().ends_with("/me/player/play"));
-    }
-
-    #[test]
-    fn volume_steps_mute_memory_and_slider_mapping() {
-        // vol_up: 55 -> 65
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(player_body(true));
-        fake.push(ok(204));
-        spotify.exec("spotify-playback", "vol_up", None).unwrap();
-        assert!(fake
-            .last_url()
-            .ends_with("/me/player/volume?volume_percent=65"));
-
-        // mute remembers 55 and restores it
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(player_body(true));
-        fake.push(ok(204));
-        spotify.exec("spotify-playback", "vol_mute", None).unwrap();
-        assert!(fake
-            .last_url()
-            .ends_with("/me/player/volume?volume_percent=0"));
-        let mut muted = player_body(false);
-        muted.body = serde_json::to_vec(&json!({
-            "is_playing": false,
-            "device": { "id": "d", "name": "Kitchen", "volume_percent": 0 }
-        }))
-        .unwrap();
-        fake.push(muted);
-        fake.push(ok(204));
-        spotify.exec("spotify-playback", "vol_mute", None).unwrap();
-        assert!(fake
-            .last_url()
-            .ends_with("/me/player/volume?volume_percent=55"));
-
-        // slider: 0..1 -> percent
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(ok(204));
-        spotify.exec("spotify-volume", "", Some(0.55)).unwrap();
-        assert!(fake
-            .last_url()
-            .ends_with("/me/player/volume?volume_percent=55"));
-    }
-
-    #[test]
-    fn seek_maps_the_slider_into_the_track_position() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(player_body(true)); // duration 200_000
-        fake.push(ok(204));
-        spotify.exec("spotify-seek", "", Some(0.5)).unwrap();
-        assert!(fake
-            .last_url()
-            .ends_with("/me/player/seek?position_ms=100000"));
-    }
-
-    #[test]
-    fn shuffle_and_repeat_send_the_toggled_state() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(player_body(true)); // shuffle_state: true
-        fake.push(ok(204));
-        spotify.exec("spotify-shuffle", "", None).unwrap();
-        assert!(fake.last_url().ends_with("/me/player/shuffle?state=false"));
-
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(player_body(true)); // repeat_state: "off" -> context
-        fake.push(ok(204));
-        spotify.exec("spotify-repeat", "", None).unwrap();
-        assert!(fake.last_url().ends_with("/me/player/repeat?state=context"));
-    }
-
-    #[test]
-    fn transfer_matches_by_name_then_id() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push_json(
-            200,
-            json!({ "devices": [
-                { "id": "id-1", "name": "Kitchen", "is_active": false },
-                { "id": "id-2", "name": "PC", "is_active": true },
-            ]}),
-        );
-        fake.push(ok(204));
-        spotify
-            .exec("spotify-device", r#"{"device":"kitchen"}"#, None)
-            .unwrap();
-        assert!(fake.last_url().ends_with("/me/player"));
-        assert_eq!(
-            body_of(&fake.requests()[1]).as_deref(),
-            Some(r#"{"device_ids":["id-1"],"play":false}"#)
-        );
-
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push_json(
-            200,
-            json!({ "devices": [{ "id": "id-1", "name": "Kitchen" }, { "id": "id-2", "name": "PC" }] }),
-        );
-        fake.push(ok(204));
-        spotify
-            .exec("spotify-device", r#"{"device":"id-2"}"#, None)
-            .unwrap();
-        assert_eq!(
-            body_of(&fake.requests()[1]).as_deref(),
-            Some(r#"{"device_ids":["id-2"],"play":false}"#)
-        );
-    }
-
-    #[test]
-    fn play_uri_picks_uris_or_context_by_type() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(ok(204));
-        spotify
-            .exec("spotify-tracks", r#"{"uri":"spotify:track:xyz"}"#, None)
-            .unwrap();
-        assert_eq!(
-            body_of(&fake.requests()[0]).as_deref(),
-            Some(r#"{"uris":["spotify:track:xyz"]}"#)
-        );
-
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(ok(204));
-        spotify
-            .exec(
-                "spotify-tracks",
-                r#"{"uri":"https://open.spotify.com/album/5z7tK5aXmnS7jlU6iv4Z7e?si=abc"}"#,
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            body_of(&fake.requests()[0]).as_deref(),
-            Some(r#"{"context_uri":"spotify:album:5z7tK5aXmnS7jlU6iv4Z7e"}"#)
-        );
-    }
-
-    #[test]
-    fn add_to_playlist_extracts_the_id_from_uri() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(player_body(true)); // current track uri
-        fake.push(ok(201));
-        spotify
-            .exec(
-                "spotify-add",
-                r#"{"playlist":"spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"}"#,
-                None,
-            )
-            .unwrap();
-        assert!(fake
-            .last_url()
-            .ends_with("/playlists/37i9dQZF1DXcBWIGoYBM5M/tracks"));
-        assert_eq!(
-            body_of(&fake.requests()[1]).as_deref(),
-            Some(r#"{"uris":["spotify:track:abc"]}"#)
-        );
-    }
-
-    #[test]
-    fn like_flips_the_current_library_state_and_marks_dirty() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(player_body(true)); // current track
-        fake.push_json(200, json!([true])); // contains: liked -> unsave
-        fake.push(ok(200));
-        spotify.exec("spotify-like", "", None).unwrap();
-        assert!(fake.last_url().ends_with("/me/library"));
-        assert_eq!(fake.requests()[2].method, crate::http::Method::Delete);
-        // the poller re-checks on its fast re-poll
-        assert!(spotify.take_liked_dirty());
-    }
-
-    #[test]
-    fn display_tile_press_is_a_claimed_noop() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        spotify.exec("spotify-now-playing", "", None).unwrap();
-        assert!(fake.requests().is_empty());
-    }
-
-    #[test]
-    fn playlists_and_devices_read_their_endpoints() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push_json(
-            200,
-            json!({ "items": [{ "id": "p1", "name": "Focus", "uri": "spotify:playlist:p1" }], "next": null }),
-        );
-        let lists = spotify.playlists().unwrap();
-        assert_eq!(lists.len(), 1);
-        assert_eq!(lists[0].name, "Focus");
-
-        fake.push_json(
-            200,
-            json!({ "devices": [{ "id": "d1", "name": "Kitchen", "is_active": true }] }),
-        );
-        let devices = spotify.devices().unwrap();
-        assert_eq!(devices[0].id, "d1");
-        assert!(devices[0].is_active);
-    }
-
-    #[test]
-    fn devices_parses_and_seek_requires_a_track() {
-        let (spotify, fake, _dir) = handle(logged_in(3600));
-        fake.push(ok(204)); // nothing playing
+        let (sp, f, _) = handle(3600);
+        f.push(err(404, "NO_ACTIVE_DEVICE"));
         assert!(matches!(
-            spotify.exec("spotify-seek", "", Some(0.5)),
+            sp.exec("spotify-playback", "next", None),
             Err(SpotifyError::NoActiveDevice)
         ));
+
+        let (sp, f, _) = handle(3600);
+        let mut r429 = err(429, "limit");
+        r429.headers.push(("retry-after".into(), "3".into()));
+        f.push(r429);
+        assert!(matches!(
+            sp.exec("spotify-playback", "next", None),
+            Err(SpotifyError::RateLimited { .. })
+        ));
+        assert!(
+            matches!(sp.player(), Err(SpotifyError::RateLimited { retry_after_secs: s }) if s <= 4)
+        );
+
+        let (sp, f, d) = handle(-10);
+        f.push_json(400, json!({"error":"invalid_grant"}));
+        assert!(matches!(sp.player(), Err(SpotifyError::NeedsLogin)) && sp.needs_login());
+        assert!(SpotifyConfig::load(&d.path().join("spotify.json"))
+            .unwrap()
+            .refresh_token
+            .is_none());
+        assert!(
+            matches!(
+                sp.exec("spotify-playback", "play", None),
+                Err(SpotifyError::NeedsLogin)
+            ) && f.requests().len() == 1
+        );
+    }
+
+    #[test]
+    fn library_fallback_and_control_actions() {
+        let (sp, f, _) = handle(3600);
+        f.push(ok(400)).push(ok(200)).push_json(200, json!([true]));
+        sp.library_mutate(true, "spotify:track:abc").unwrap();
+        assert!(sp.library_contains("spotify:track:abc").unwrap());
+        let urls: Vec<_> = f.requests().into_iter().map(|r| r.url).collect();
+        assert_eq!(
+            urls,
+            [
+                format!("{API}/me/library"),
+                format!("{API}/me/tracks?ids=abc"),
+                format!("{API}/me/tracks/contains?ids=abc")
+            ]
+        );
+
+        let (sp, f, _) = handle(3600);
+        f.push(ok(404)).push_json(200, json!([false]));
+        assert!(!sp.library_contains("spotify:track:abc").unwrap());
+
+        let (sp, f, _) = handle(3600);
+        for r in [
+            pb(true, 55),
+            ok(204),
+            pb(false, 55),
+            ok(204),
+            pb(true, 55),
+            ok(204),
+            pb(true, 55),
+            ok(204),
+            pb(false, 0),
+            ok(204),
+            ok(204),
+            pb(true, 55),
+            ok(204),
+        ] {
+            f.push(r);
+        }
+        for (k, c, sl, suf) in [
+            ("spotify-playback", "play", None, "/pause"),
+            ("spotify-playback", "play", None, "/play"),
+            ("spotify-playback", "vol_up", None, "volume_percent=65"),
+            ("spotify-playback", "vol_mute", None, "volume_percent=0"),
+            ("spotify-playback", "vol_mute", None, "volume_percent=55"),
+            ("spotify-volume", "", Some(0.55), "volume_percent=55"),
+            ("spotify-seek", "", Some(0.5), "position_ms=100000"),
+        ] {
+            sp.exec(k, c, sl).unwrap();
+            assert!(f.last_url().ends_with(suf), "{suf}");
+        }
+
+        f.push(ok(204))
+            .push(pb(true, 55))
+            .push(ok(204))
+            .push(pb(true, 55))
+            .push(ok(204));
+        assert!(matches!(
+            sp.exec("spotify-seek", "", Some(0.5)),
+            Err(SpotifyError::NoActiveDevice)
+        ));
+        sp.exec("spotify-shuffle", "", None).unwrap();
+        assert!(f.last_url().ends_with("shuffle?state=false"));
+        sp.exec("spotify-repeat", "", None).unwrap();
+        assert!(f.last_url().ends_with("repeat?state=context"));
+
+        f.push_json(
+            200,
+            json!({"devices":[{"id":"id-1","name":"Kitchen","is_active":false}]}),
+        )
+        .push(ok(204))
+        .push(ok(204))
+        .push(ok(204));
+        for (k, c, want) in [
+            (
+                "spotify-device",
+                r#"{"device":"kitchen"}"#,
+                r#"{"device_ids":["id-1"],"play":false}"#,
+            ),
+            (
+                "spotify-tracks",
+                r#"{"uri":"spotify:track:xyz"}"#,
+                r#"{"uris":["spotify:track:xyz"]}"#,
+            ),
+            (
+                "spotify-tracks",
+                r#"{"uri":"https://open.spotify.com/album/5z7?si=a"}"#,
+                r#"{"context_uri":"spotify:album:5z7"}"#,
+            ),
+        ] {
+            sp.exec(k, c, None).unwrap();
+            assert_eq!(body_s(f.requests().last().unwrap()), want);
+        }
+
+        f.push(pb(true, 55))
+            .push(ok(201))
+            .push(pb(true, 55))
+            .push_json(200, json!([true]))
+            .push(ok(200));
+        sp.exec("spotify-add", r#"{"playlist":"spotify:playlist:P1"}"#, None)
+            .unwrap();
+        assert!(f.last_url().ends_with("/playlists/P1/tracks"));
+        sp.exec("spotify-like", "", None).unwrap();
+        assert!(sp.take_liked_dirty() && f.requests().last().unwrap().method == Method::Delete);
+
+        let before = f.requests().len();
+        sp.exec("spotify-now-playing", "", None).unwrap();
+        assert_eq!(f.requests().len(), before);
+
+        f.push_json(
+            200,
+            json!({"items":[{"id":"p1","name":"Focus","uri":"spotify:playlist:p1"}],"next":null}),
+        )
+        .push_json(
+            200,
+            json!({"devices":[{"id":"d1","name":"Kitchen","is_active":true}]}),
+        );
+        assert!(sp.playlists().unwrap()[0].name == "Focus" && sp.devices().unwrap()[0].is_active);
     }
 }

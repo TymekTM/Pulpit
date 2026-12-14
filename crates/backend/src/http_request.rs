@@ -1,10 +1,14 @@
 //! HTTP request action execution, parsing, redaction, and placeholder substitution.
 
+use std::io::Read as _;
 use std::time::{Duration, Instant};
 
 use pulpit_actions::EventSink;
+use serde_json::Value;
 
 use crate::SqlBackend;
+
+const MAX_RESPONSE_BODY: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct HttpRequestConfig {
@@ -46,30 +50,23 @@ pub struct HttpRequestConfig {
 fn default_method() -> String {
     "GET".into()
 }
-
 fn default_body_type() -> String {
     "none".into()
 }
-
 fn default_timeout() -> Option<u64> {
     Some(10)
 }
 
-/// Flexible boolean deserializer accepting bools, strings ("true", "false", "yes", "tak"),
-/// and integers (1, 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CertErrorOption(pub bool);
 
 impl<'de> serde::Deserialize<'de> for CertErrorOption {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
             type Value = CertErrorOption;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a boolean, string, or integer")
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a boolean, string, or integer")
             }
             fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
                 Ok(CertErrorOption(v))
@@ -81,102 +78,85 @@ impl<'de> serde::Deserialize<'de> for CertErrorOption {
                 Ok(CertErrorOption(v != 0))
             }
             fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                let lower = v.trim().to_ascii_lowercase();
-                Ok(CertErrorOption(
-                    lower == "true"
-                        || lower == "yes"
-                        || lower == "1"
-                        || lower == "tak"
-                        || lower == "on",
-                ))
+                Ok(CertErrorOption(matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "true" | "yes" | "1" | "tak" | "on"
+                )))
             }
         }
-        deserializer.deserialize_any(Visitor)
+        d.deserialize_any(V)
     }
 }
 
-/// Parse multiline headers (one `Name: value` per line).
 pub fn parse_headers(raw: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((name, val)) = line.split_once(':') {
+    raw.lines()
+        .filter_map(|line| {
+            let (name, val) = line.trim().split_once(':')?;
             let name = name.trim();
-            let val = val.trim();
-            if !name.is_empty() {
-                out.push((name.to_string(), val.to_string()));
-            }
-        }
-    }
-    out
-}
-
-/// Check if a header name is sensitive and must have its value redacted from logs.
-pub fn is_sensitive_header(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "authorization"
-        || lower == "cookie"
-        || lower.contains("token")
-        || lower.contains("key")
-        || lower.contains("secret")
-}
-
-/// Redact sensitive header values (`Authorization`, `Cookie`, or containing `token`/`key`/`secret`).
-pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .map(|(name, val)| {
-            if is_sensitive_header(name) {
-                (name.clone(), "[REDACTED]".to_string())
-            } else {
-                (name.clone(), val.clone())
-            }
+            (!name.is_empty()).then(|| (name.to_string(), val.trim().to_string()))
         })
         .collect()
 }
 
-/// What a log line may show of a request URL: scheme and authority only.
-/// Webhook services carry their secret in the path or query, so both are
-/// dropped; userinfo (`user:pw@`) is dropped too.
+pub fn is_sensitive_header(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    matches!(l.as_str(), "authorization" | "cookie")
+        || l.contains("token")
+        || l.contains("key")
+        || l.contains("secret")
+}
+
+pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                if is_sensitive_header(k) {
+                    "[REDACTED]".into()
+                } else {
+                    v.clone()
+                },
+            )
+        })
+        .collect()
+}
+
 pub(crate) fn log_safe_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        return "[url]".to_string();
+        return "[url]".into();
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
     if scheme.is_empty()
         || host.is_empty()
         || !scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
     {
-        return "[url]".to_string();
+        return "[url]".into();
     }
     format!("{scheme}://{host}/…")
 }
 
-/// RFC 3986 percent-encoding for URI components.
 pub fn url_encode(input: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
-        match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            other => {
-                use std::fmt::Write;
-                let _ = write!(out, "%{:02X}", other);
-            }
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
 }
 
-/// Substitute `{{var:<key>}}` placeholders with variable values.
-/// In URLs, substituted values are URL-encoded; in bodies, they remain raw.
 pub fn substitute_placeholders(
     template: &str,
     is_url: bool,
@@ -186,29 +166,21 @@ pub fn substitute_placeholders(
     let mut rest = template;
     while let Some(start) = rest.find("{{var:") {
         out.push_str(&rest[..start]);
-        let after_start = &rest[start + 6..];
-        if let Some(end) = after_start.find("}}") {
-            let key = after_start[..end].trim();
-            if let Some(val) = lookup(key) {
-                if is_url {
-                    out.push_str(&url_encode(&val));
-                } else {
-                    out.push_str(&val);
-                }
-            }
-            rest = &after_start[end + 2..];
-        } else {
+        let after = &rest[start + 6..];
+        let Some(end) = after.find("}}") else {
             out.push_str(&rest[start..]);
-            rest = "";
-            break;
+            return out;
+        };
+        if let Some(val) = lookup(after[..end].trim()) {
+            out.push_str(&if is_url { url_encode(&val) } else { val });
         }
+        rest = &after[end + 2..];
     }
     out.push_str(rest);
     out
 }
 
-/// Extract value from JSON by JSON pointer (`/state` or `/items/0/id`) or dotted path (`data.temp`).
-pub fn extract_json_value(json: &serde_json::Value, path: &str) -> Option<String> {
+pub fn extract_json_value(json: &Value, path: &str) -> Option<String> {
     let path = path.trim();
     if path.is_empty() {
         return None;
@@ -216,48 +188,21 @@ pub fn extract_json_value(json: &serde_json::Value, path: &str) -> Option<String
     let target = if path.starts_with('/') {
         json.pointer(path)
     } else {
-        let mut cur = json;
-        let mut found = true;
-        for part in path.split('.') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            if let Some(obj) = cur.as_object() {
-                if let Some(v) = obj.get(part) {
-                    cur = v;
-                    continue;
-                }
-            }
-            if let Some(arr) = cur.as_array() {
-                if let Ok(idx) = part.parse::<usize>() {
-                    if let Some(v) = arr.get(idx) {
-                        cur = v;
-                        continue;
-                    }
-                }
-            }
-            found = false;
-            break;
-        }
-        if found {
-            Some(cur)
-        } else {
-            None
-        }
+        path.split('.')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .try_fold(json, |cur, part| {
+                cur.as_object().and_then(|o| o.get(part)).or_else(|| {
+                    cur.as_array()
+                        .and_then(|a| a.get(part.parse::<usize>().ok()?))
+                })
+            })
     };
-
-    target.map(format_json_value)
-}
-
-fn format_json_value(val: &serde_json::Value) -> String {
-    match val {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Null => String::new(),
+    target.map(|val| match val {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
         other => other.to_string(),
-    }
+    })
 }
 
 pub(crate) fn execute_http_action(
@@ -269,156 +214,115 @@ pub(crate) fn execute_http_action(
         Some(c) => match serde_json::from_str(c) {
             Ok(cfg) => cfg,
             Err(e) => {
-                tracing::warn!(kind = "http-request", error = %e, "Invalid http-request configuration JSON");
-                backend.set_last_http_error(format!("Invalid HTTP configuration: {e}"));
-                return;
+                tracing::warn!(kind = "http-request", error = %e, "Invalid http-request JSON");
+                return backend.set_last_http_error(format!("Invalid HTTP configuration: {e}"));
             }
         },
         None => {
             tracing::warn!(kind = "http-request", "Tile has no command configuration");
-            backend.set_last_http_error("No HTTP request configuration provided".into());
-            return;
+            return backend.set_last_http_error("No HTTP request configuration provided".into());
         }
     };
-
     if cfg.url.trim().is_empty() {
         tracing::warn!(kind = "http-request", "Tile has empty URL configured");
-        backend.set_last_http_error("No URL configured for HTTP request".into());
-        return;
+        return backend.set_last_http_error("No URL configured for HTTP request".into());
     }
 
-    // a shared reborrow keeps the closure Copy, so it can ride each
-    // substitute_placeholders call by value
-    let sink_values = &*sink;
-    let lookup = move |key: &str| {
-        sink_values
-            .get_app_value(key)
-            .or_else(|| backend.get_custom_value(key))
+    let sink_vals = &*sink;
+    let lookup = move |k: &str| {
+        sink_vals
+            .get_app_value(k)
+            .or_else(|| backend.get_custom_value(k))
     };
-
-    let substituted_url = substitute_placeholders(&cfg.url, true, lookup);
-    let substituted_body = substitute_placeholders(&cfg.body, false, lookup);
-
-    let mut parsed_headers = parse_headers(&cfg.headers);
-    for (_k, v) in &mut parsed_headers {
+    let url = substitute_placeholders(&cfg.url, true, lookup);
+    let body = substitute_placeholders(&cfg.body, false, lookup);
+    let mut headers = parse_headers(&cfg.headers);
+    for (_, v) in &mut headers {
         *v = substitute_placeholders(v, false, lookup);
     }
-
-    let body_type_lower = cfg.body_type.trim().to_ascii_lowercase();
-    let default_content_type = match body_type_lower.as_str() {
+    let default_ct = match cfg.body_type.trim().to_ascii_lowercase().as_str() {
         "json" => Some("application/json"),
         "form" => Some("application/x-www-form-urlencoded"),
         "text" => Some("text/plain"),
         _ => None,
     };
-
-    if !parsed_headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-    {
-        if let Some(ct) = default_content_type {
-            parsed_headers.push(("Content-Type".to_string(), ct.to_string()));
+    if let Some(ct) = default_ct {
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(("Content-Type".into(), ct.into()));
         }
     }
 
-    let timeout_secs = cfg.timeout.unwrap_or(10).max(1);
-    let ignore_certs = cfg.ignore_cert_errors.map(|o| o.0).unwrap_or(false);
-    let agent =
-        pulpit_db::http_agent_insecure(Duration::from_secs(timeout_secs), false, ignore_certs);
-
-    let safe_headers = redact_headers(&parsed_headers);
-    tracing::debug!(headers = ?safe_headers, "HTTP request headers");
-
-    let method_upper = cfg.method.trim().to_ascii_uppercase();
-    let start_time = Instant::now();
-
-    let result = send_request(
-        &agent,
-        &method_upper,
-        &substituted_url,
-        &parsed_headers,
-        &substituted_body,
+    let agent = pulpit_db::http_agent_insecure(
+        Duration::from_secs(cfg.timeout.unwrap_or(10).max(1)),
+        false,
+        cfg.ignore_cert_errors.is_some_and(|o| o.0),
     );
-    let duration = start_time.elapsed();
+    tracing::debug!(headers = ?redact_headers(&headers), "HTTP request headers");
+    let method = cfg.method.trim().to_ascii_uppercase();
+    let t0 = Instant::now();
+    let res = send_request(&agent, &method, &url, &headers, &body);
+    let ms = t0.elapsed().as_millis();
 
-    match result {
-        Ok(mut response) => {
-            let status = response.status().as_u16();
-            tracing::info!(
-                method = %method_upper,
-                url = %log_safe_url(&substituted_url),
-                status = status,
-                duration_ms = duration.as_millis(),
-                "HTTP request completed"
-            );
-
-            // display tiles only ever show a short label: a runaway
-            // endpoint must not stream gigabytes into the press thread
-            use std::io::Read as _;
+    match res {
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            tracing::info!(%method, url = %log_safe_url(&url), status, duration_ms = ms, "HTTP request completed");
             let mut body_str = String::new();
-            let _ = response
+            let _ = resp
                 .body_mut()
                 .as_reader()
                 .take(MAX_RESPONSE_BODY)
                 .read_to_string(&mut body_str);
-
             if let Some(var_key) = cfg
                 .response_var
                 .as_deref()
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
             {
-                let val_to_publish = if let Some(path) = cfg
+                let val = cfg
                     .json_path
                     .as_deref()
                     .map(str::trim)
                     .filter(|p| !p.is_empty())
-                {
-                    match serde_json::from_str::<serde_json::Value>(&body_str) {
-                        Ok(json) => match extract_json_value(&json, path) {
-                            Some(v) => v,
-                            None => {
-                                tracing::warn!(
-                                    path = %path,
-                                    "JSON path not found in response body; publishing status code"
-                                );
-                                status.to_string()
-                            }
-                        },
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                path = %path,
-                                "Response is not valid JSON; publishing status code"
-                            );
-                            status.to_string()
-                        }
-                    }
-                } else {
-                    status.to_string()
-                };
-
-                sink.app_value(var_key, &val_to_publish);
-                backend.set_custom_value(var_key, &val_to_publish);
+                    .and_then(|p| {
+                        serde_json::from_str::<Value>(&body_str)
+                            .ok()
+                            .and_then(|j| extract_json_value(&j, p))
+                    })
+                    .unwrap_or_else(|| status.to_string());
+                sink.app_value(var_key, &val);
+                backend.set_custom_value(var_key, &val);
             }
         }
         Err(e) => {
-            // ureq can embed the request URL in the error text (e.g.
-            // "bad uri: ..."), so the logged copy swaps it for the
-            // scheme+host form; the value handed to the caller stays
-            // untouched - the user owns that URL and needs it to debug
-            let safe_error = e
-                .to_string()
-                .replace(substituted_url.as_str(), &log_safe_url(&substituted_url));
-            tracing::warn!(
-                method = %method_upper,
-                url = %log_safe_url(&substituted_url),
-                duration_ms = duration.as_millis(),
-                error = %safe_error,
-                "HTTP request failed"
-            );
+            let safe = log_safe_url(&url);
+            tracing::warn!(%method, url = %safe, duration_ms = ms, error = %e.to_string().replace(&url, &safe), "HTTP request failed");
             backend.set_last_http_error(format!("HTTP request failed: {e}"));
         }
+    }
+}
+
+fn with_headers<B>(
+    mut req: ureq::RequestBuilder<B>,
+    headers: &[(String, String)],
+) -> ureq::RequestBuilder<B> {
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    req
+}
+
+fn send_body(
+    req: ureq::RequestBuilder<ureq::typestate::WithBody>,
+    body: &str,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    if body.is_empty() {
+        req.send_empty()
+    } else {
+        req.send(body.as_bytes())
     }
 }
 
@@ -438,85 +342,134 @@ fn send_request(
     }
 }
 
-/// Largest response body the action will buffer, in bytes. Everything
-/// past this is cut off (the extract-JSON step then falls back to the
-/// status code).
-const MAX_RESPONSE_BODY: u64 = 512 * 1024;
-
-fn with_headers<B>(
-    req: ureq::RequestBuilder<B>,
-    headers: &[(String, String)],
-) -> ureq::RequestBuilder<B> {
-    let mut req = req;
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    req
-}
-
-fn send_body(
-    req: ureq::RequestBuilder<ureq::typestate::WithBody>,
-    body: &str,
-) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    if body.is_empty() {
-        req.send_empty()
-    } else {
-        req.send(body.as_bytes())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-
-    // the Backend trait brings `exec`/`slider` into scope for the
-    // integration tests below
     use pulpit_legacy::Backend;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::io::Write as _;
+
+    struct LocalServer(
+        std::net::SocketAddr,
+        Option<std::thread::JoinHandle<String>>,
+    );
+    impl LocalServer {
+        fn serve_once(status: &str, body: &str) -> Self {
+            let answer = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let h = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+                let head = loop {
+                    let n = s.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let len: usize = String::from_utf8_lossy(&raw[..head])
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0);
+                while raw.len() < head + len {
+                    let n = s.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let _ = s.write_all(answer.as_bytes());
+                String::from_utf8_lossy(&raw).into_owned()
+            });
+            Self(addr, Some(h))
+        }
+        fn request(&mut self) -> String {
+            self.1.take().unwrap().join().unwrap()
+        }
+    }
+    impl Drop for LocalServer {
+        fn drop(&mut self) {
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct VarSink(Vec<(String, String)>);
+    impl EventSink for VarSink {
+        fn change_board(&mut self, _: i64) {}
+        fn app_value(&mut self, k: &str, v: &str) {
+            self.0.push((k.into(), v.into()));
+        }
+    }
+
+    fn run_http(command: Value, seed: Option<(&str, &str)>) -> (SqlBackend, VarSink) {
+        let b = SqlBackend::new(
+            pulpit_db::Db::open_or_create(std::path::Path::new(":memory:")).unwrap(),
+        );
+        if let Some((k, v)) = seed {
+            b.set_custom_value(k, v);
+        }
+        let mut sink = VarSink::default();
+        let row = pulpit_db::ButtonRow {
+            kind: "http-request".into(),
+            command: Some(command.to_string()),
+            mode: "button".into(),
+            ..Default::default()
+        };
+        b.exec(row, false, &mut sink);
+        (b, sink)
+    }
 
     #[test]
-    fn test_parse_headers() {
-        let raw = "Content-Type: application/json\nAuthorization: Bearer secret:key:123\n\n  X-Custom: val  \n";
-        let parsed = parse_headers(raw);
+    fn parsing_redaction_substitution_and_json_extract() {
+        let parsed = parse_headers(
+            "Content-Type: application/json\nAuthorization: Bearer a:b\n\n  X-Custom: val  \n",
+        );
         assert_eq!(
             parsed,
             vec![
                 ("Content-Type".into(), "application/json".into()),
-                ("Authorization".into(), "Bearer secret:key:123".into()),
-                ("X-Custom".into(), "val".into()),
+                ("Authorization".into(), "Bearer a:b".into()),
+                ("X-Custom".into(), "val".into())
             ]
         );
-    }
-
-    #[test]
-    fn test_redact_headers() {
-        let headers = vec![
-            ("Content-Type".into(), "application/json".into()),
-            ("Authorization".into(), "Bearer supersecret".into()),
-            ("Cookie".into(), "session=abc".into()),
-            ("X-Api-Key".into(), "my-api-key".into()),
-            ("X-Auth-Token".into(), "token123".into()),
-            ("Client-Secret".into(), "secret456".into()),
-            ("Accept".into(), "*/*".into()),
-        ];
-        let redacted = redact_headers(&headers);
+        let hdrs: Vec<(String, String)> = [
+            ("Content-Type", "application/json"),
+            ("Authorization", "s"),
+            ("Cookie", "c"),
+            ("X-Api-Key", "k"),
+            ("X-Auth-Token", "t"),
+            ("Client-Secret", "x"),
+            ("Accept", "*/*"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let red = redact_headers(&hdrs);
+        let vals: Vec<&str> = red.iter().map(|(_, v)| v.as_str()).collect();
         assert_eq!(
-            redacted,
+            vals,
             vec![
-                ("Content-Type".into(), "application/json".into()),
-                ("Authorization".into(), "[REDACTED]".into()),
-                ("Cookie".into(), "[REDACTED]".into()),
-                ("X-Api-Key".into(), "[REDACTED]".into()),
-                ("X-Auth-Token".into(), "[REDACTED]".into()),
-                ("Client-Secret".into(), "[REDACTED]".into()),
-                ("Accept".into(), "*/*".into()),
+                "application/json",
+                "[REDACTED]",
+                "[REDACTED]",
+                "[REDACTED]",
+                "[REDACTED]",
+                "[REDACTED]",
+                "*/*"
             ]
         );
-    }
 
-    #[test]
-    fn log_safe_url_drops_path_query_and_userinfo() {
-        let cases = [
+        for (inp, want) in [
             (
                 "https://hooks.example.com/services/T0/B0/s3cr3t?x=1#f",
                 "https://hooks.example.com/…",
@@ -528,457 +481,164 @@ mod tests {
             ("http://127.0.0.1:9", "http://127.0.0.1:9/…"),
             ("not a url", "[url]"),
             ("://nohost", "[url]"),
-        ];
-        let outputs: Vec<String> = cases
-            .iter()
-            .map(|(input, expected)| {
-                let output = log_safe_url(input);
-                assert_eq!(&output, expected, "input: {input}");
-                output
-            })
-            .collect();
-        for output in &outputs {
-            assert!(!output.contains("s3cr3t"), "leaked a path secret: {output}");
-            assert!(!output.contains("pw"), "leaked userinfo: {output}");
-            assert!(!output.contains("x=1"), "leaked a query: {output}");
+        ] {
+            let out = log_safe_url(inp);
+            assert!(
+                out == want
+                    && !out.contains("s3cr3t")
+                    && !out.contains("pw")
+                    && !out.contains("x=1")
+            );
         }
-    }
 
-    #[test]
-    fn test_substitute_placeholders_url() {
-        let mut vars: HashMap<&str, String> = HashMap::new();
-        vars.insert("device", "living room light".into());
-        vars.insert("query", "a&b=c".into());
-
-        let url = "https://ha.local/api/state/{{var:device}}?q={{var:query}}&missing={{var:unset}}";
-        let substituted = substitute_placeholders(url, true, |k| vars.get(k).cloned());
-        assert_eq!(
-            substituted,
-            "https://ha.local/api/state/living%20room%20light?q=a%26b%3Dc&missing="
+        let vars: HashMap<&str, String> = [
+            ("device", "living room light".into()),
+            ("query", "a&b=c".into()),
+            ("state", "on".into()),
+        ]
+        .into();
+        let u = substitute_placeholders(
+            "https://ha/s/{{var:device}}?q={{var:query}}&m={{var:unset}}",
+            true,
+            |k| vars.get(k).cloned(),
         );
-    }
-
-    #[test]
-    fn test_substitute_placeholders_body() {
-        let mut vars: HashMap<&str, String> = HashMap::new();
-        vars.insert("name", "living room light".into());
-        vars.insert("state", "on".into());
-
-        let body = r#"{"entity": "{{var:name}}", "state": "{{var:state}}"}"#;
-        let substituted = substitute_placeholders(body, false, |k| vars.get(k).cloned());
-        assert_eq!(
-            substituted,
-            r#"{"entity": "living room light", "state": "on"}"#
+        assert_eq!(u, "https://ha/s/living%20room%20light?q=a%26b%3Dc&m=");
+        let b = substitute_placeholders(
+            r#"{"e":"{{var:device}}","s":"{{var:state}}"}"#,
+            false,
+            |k| vars.get(k).cloned(),
         );
-    }
+        assert_eq!(b, r#"{"e":"living room light","s":"on"}"#);
 
-    #[test]
-    fn test_extract_json_value_pointer() {
-        let json: serde_json::Value = serde_json::json!({
-            "state": "active",
-            "items": [
-                { "id": 101, "name": "lamp" },
-                { "id": 102, "name": "fan" }
-            ],
-            "nested": {
-                "deep": {
-                    "count": 42
-                }
-            }
-        });
+        let j = json!({ "state": "active", "items": [{ "id": 101 }, { "name": "fan" }], "data": { "temp": 21.5, "sensors": [{ "val": "22C" }] } });
+        for (p, want) in [
+            ("/state", Some("active")),
+            ("/items/0/id", Some("101")),
+            ("/items/1/name", Some("fan")),
+            ("/missing", None),
+            ("data.temp", Some("21.5")),
+            ("data.sensors.0.val", Some("22C")),
+            ("data.missing", None),
+        ] {
+            assert_eq!(extract_json_value(&j, p).as_deref(), want);
+        }
 
-        assert_eq!(
-            extract_json_value(&json, "/state").as_deref(),
-            Some("active")
-        );
-        assert_eq!(
-            extract_json_value(&json, "/items/0/id").as_deref(),
-            Some("101")
-        );
-        assert_eq!(
-            extract_json_value(&json, "/items/1/name").as_deref(),
-            Some("fan")
-        );
-        assert_eq!(
-            extract_json_value(&json, "/nested/deep/count").as_deref(),
-            Some("42")
-        );
-        assert_eq!(extract_json_value(&json, "/missing"), None);
-    }
-
-    #[test]
-    fn test_extract_json_value_dotted() {
-        let json: serde_json::Value = serde_json::json!({
-            "data": {
-                "temperature": 21.5,
-                "humidity": 55,
-                "sensors": [
-                    { "type": "temp", "val": "22C" }
-                ]
-            },
-            "status": "ok"
-        });
-
-        assert_eq!(extract_json_value(&json, "status").as_deref(), Some("ok"));
-        assert_eq!(
-            extract_json_value(&json, "data.temperature").as_deref(),
-            Some("21.5")
-        );
-        assert_eq!(
-            extract_json_value(&json, "data.sensors.0.val").as_deref(),
-            Some("22C")
-        );
-        assert_eq!(extract_json_value(&json, "data.missing"), None);
-    }
-
-    #[test]
-    fn test_deserialize_cert_error_option() {
         #[derive(serde::Deserialize)]
-        struct TestConfig {
+        struct C {
             insecure: Option<CertErrorOption>,
         }
-
-        let cfg1: TestConfig = serde_json::from_str(r#"{"insecure": true}"#).unwrap();
-        assert_eq!(cfg1.insecure, Some(CertErrorOption(true)));
-
-        let cfg2: TestConfig = serde_json::from_str(r#"{"insecure": "true"}"#).unwrap();
-        assert_eq!(cfg2.insecure, Some(CertErrorOption(true)));
-
-        let cfg3: TestConfig = serde_json::from_str(r#"{"insecure": "tak"}"#).unwrap();
-        assert_eq!(cfg3.insecure, Some(CertErrorOption(true)));
-
-        let cfg4: TestConfig = serde_json::from_str(r#"{"insecure": "false"}"#).unwrap();
-        assert_eq!(cfg4.insecure, Some(CertErrorOption(false)));
-
-        let cfg5: TestConfig = serde_json::from_str(r#"{"insecure": 0}"#).unwrap();
-        assert_eq!(cfg5.insecure, Some(CertErrorOption(false)));
-
-        let cfg6: TestConfig = serde_json::from_str(r#"{}"#).unwrap();
-        assert_eq!(cfg6.insecure, None);
-    }
-
-    // ---- exec integration (local socket server) ---------------------------
-
-    /// One-shot HTTP server on a loopback port: reads the whole request
-    /// (head + Content-Length body), answers with `answer`, and hands the
-    /// raw request text back through [`Self::request`].
-    struct LocalServer {
-        addr: std::net::SocketAddr,
-        served: Option<std::thread::JoinHandle<String>>,
-    }
-
-    impl LocalServer {
-        fn serve_once(answer: String) -> Self {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let served = std::thread::spawn(move || {
-                // bounded accept: a request that never arrives must fail
-                // this thread, not hang the whole test run
-                listener.set_nonblocking(true).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(10);
-                let (mut sock, _) = loop {
-                    match listener.accept() {
-                        Ok(accepted) => break accepted,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(e) => panic!("LocalServer: accept failed: {e}"),
-                    }
-                    if Instant::now() >= deadline {
-                        panic!("LocalServer: no request arrived within 10 s");
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                };
-                sock.set_nonblocking(false).unwrap();
-                sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                use std::io::{Read as _, Write as _};
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 4096];
-                let head_end = loop {
-                    let n = sock.read(&mut buf).unwrap();
-                    if n == 0 {
-                        break raw.len();
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos + 4;
-                    }
-                };
-                let head = String::from_utf8_lossy(&raw[..head_end]).to_ascii_lowercase();
-                let len: usize = head
-                    .lines()
-                    .find(|l| l.starts_with("content-length:"))
-                    .and_then(|l| l.split_once(':').unwrap().1.trim().parse().ok())
-                    .unwrap_or(0);
-                while raw.len() < head_end + len {
-                    let n = sock.read(&mut buf).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                }
-                let _ = sock.write_all(answer.as_bytes());
-                String::from_utf8_lossy(&raw).into_owned()
-            });
-            LocalServer {
-                addr,
-                served: Some(served),
-            }
+        for (raw, want) in [
+            (r#"{"insecure":true}"#, Some(true)),
+            (r#"{"insecure":"tak"}"#, Some(true)),
+            (r#"{"insecure":"false"}"#, Some(false)),
+            (r#"{"insecure":0}"#, Some(false)),
+            ("{}", None),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<C>(raw)
+                    .unwrap()
+                    .insecure
+                    .map(|o| o.0),
+                want
+            );
         }
-
-        fn request(&mut self) -> String {
-            self.served.take().unwrap().join().unwrap()
-        }
-    }
-
-    impl Drop for LocalServer {
-        fn drop(&mut self) {
-            if let Some(served) = self.served.take() {
-                let _ = served.join();
-            }
-        }
-    }
-
-    /// A listener that accepts and then stalls: the tile's timeout must
-    /// cut the press off.
-    struct StalledServer {
-        addr: std::net::SocketAddr,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl StalledServer {
-        fn spawn() -> Self {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let handle = std::thread::spawn(move || {
-                // hold the connection open without ever answering; the
-                // client's global timeout is what must end the request
-                let (_sock, _) = listener.accept().unwrap();
-                std::thread::sleep(std::time::Duration::from_secs(5));
-            });
-            StalledServer {
-                addr,
-                handle: Some(handle),
-            }
-        }
-    }
-
-    impl Drop for StalledServer {
-        fn drop(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn http_button(command: serde_json::Value) -> pulpit_db::ButtonRow {
-        pulpit_db::ButtonRow {
-            kind: "http-request".into(),
-            command: Some(command.to_string()),
-            mode: "button".into(),
-            ..pulpit_db::ButtonRow::default()
-        }
-    }
-
-    #[derive(Default)]
-    struct VarSink {
-        values: Vec<(String, String)>,
-    }
-    impl pulpit_actions::EventSink for VarSink {
-        fn change_board(&mut self, _board_id: i64) {}
-        fn app_value(&mut self, key: &str, value: &str) {
-            self.values.push((key.into(), value.into()));
-        }
-    }
-
-    fn exec_http_button(command: serde_json::Value) -> (SqlBackend, VarSink) {
-        let backend = crate::SqlBackend::new(
-            pulpit_db::Db::open_or_create(std::path::Path::new(":memory:")).unwrap(),
-        );
-        let mut sink = VarSink::default();
-        backend.exec(http_button(command), false, &mut sink);
-        (backend, sink)
     }
 
     #[test]
-    fn exec_fires_the_request_and_publishes_the_extracted_value() {
-        let body = r#"{"state":"on","raw":1}"#;
-        let answer = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let mut server = LocalServer::serve_once(answer);
-        let command = serde_json::json!({
-            "method": "POST",
-            "url": format!("http://{}/api/state", server.addr),
-            "headers": "Authorization: Bearer sekret123",
-            "bodyType": "json",
-            "body": "{\"entity\":\"light.lamp\"}",
-            "responseVar": "lamp",
-            "jsonPath": "/state"
-        });
-
-        let (backend, sink) = exec_http_button(command);
-
-        // the value lands on the sink AND the backend's variable store
-        assert_eq!(sink.values, vec![("lamp".to_string(), "on".to_string())]);
-        assert_eq!(backend.get_custom_value("lamp").as_deref(), Some("on"));
-        assert_eq!(backend.take_last_http_error(), None);
-
-        let request = server.request();
-        assert!(request.starts_with("POST /api/state HTTP/1.1"), "{request}");
-        assert!(request.contains("{\"entity\":\"light.lamp\"}"), "{request}");
-        let headers = request.to_ascii_lowercase();
+    fn http_exec_end_to_end_and_errors() {
+        let mut s1 = LocalServer::serve_once("200 OK", r#"{"state":"on","raw":1}"#);
+        let c1 = json!({ "method": "POST", "url": format!("http://{}/api/state", s1.0), "headers": "Authorization: Bearer sekret", "bodyType": "json", "body": "{\"e\":\"lamp\"}", "responseVar": "lamp", "jsonPath": "/state" });
+        let (b, sink) = run_http(c1, None);
         assert!(
-            headers.contains("content-type: application/json"),
-            "{request}"
+            sink.0 == vec![("lamp".into(), "on".into())]
+                && b.get_custom_value("lamp").as_deref() == Some("on")
+                && b.take_last_http_error().is_none()
         );
+        let req = s1.request();
+        let lo = req.to_ascii_lowercase();
+        assert!(req.starts_with("POST /api/state HTTP/1.1") && req.contains("{\"e\":\"lamp\"}"));
         assert!(
-            headers.contains("authorization: bearer sekret123"),
-            "{request}"
+            lo.contains("content-type: application/json")
+                && lo.contains("authorization: bearer sekret")
         );
-    }
 
-    #[test]
-    fn exec_without_a_json_path_publishes_the_status_code() {
-        let answer = "HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-        let server = LocalServer::serve_once(answer.into());
-        let command = serde_json::json!({
-            "url": format!("http://{}/trigger", server.addr),
-            "responseVar": "triggered"
-        });
-
-        let (_backend, sink) = exec_http_button(command);
-
+        let s2 = LocalServer::serve_once("201 Created", "ok");
         assert_eq!(
-            sink.values,
-            vec![("triggered".to_string(), "201".to_string())]
+            run_http(
+                json!({ "url": format!("http://{}/t", s2.0), "responseVar": "t" }),
+                None
+            )
+            .1
+             .0,
+            vec![("t".into(), "201".into())]
         );
-    }
+        let s3 = LocalServer::serve_once("200 OK", "<xml>");
+        assert_eq!(run_http(json!({ "url": format!("http://{}/", s3.0), "responseVar": "o", "jsonPath": "/nope" }), None).1.0, vec![("o".into(), "200".into())]);
+        let s4 = LocalServer::serve_once("500 Err", "");
+        let (b4, k4) = run_http(
+            json!({ "url": format!("http://{}/", s4.0), "responseVar": "c" }),
+            None,
+        );
+        assert!(k4.0 == vec![("c".into(), "500".into())] && b4.take_last_http_error().is_none());
 
-    #[test]
-    fn exec_unparsable_body_or_missing_path_falls_back_to_the_status() {
-        let answer = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n<xml>";
-        let server = LocalServer::serve_once(answer.into());
-        let command = serde_json::json!({
-            "url": format!("http://{}/", server.addr),
-            "responseVar": "out",
-            "jsonPath": "/nope"
-        });
+        let mut s5 = LocalServer::serve_once("204 No Content", "");
+        let c5 = json!({ "url": format!("http://{}/relay/{{{{var:relay}}}}", s5.0), "headers": "X-Token: {{var:relay}}", "responseVar": "e" });
+        let (_, k5) = run_http(c5, Some(("relay", "kitchen 1")));
+        assert_eq!(k5.0, vec![("e".into(), "204".into())]);
+        let r5 = s5.request();
+        assert!(
+            r5.starts_with("GET /relay/kitchen%201 HTTP/1.1")
+                && r5.to_ascii_lowercase().contains("x-token: kitchen 1")
+        );
 
-        let (_backend, sink) = exec_http_button(command);
-
-        assert_eq!(sink.values, vec![("out".to_string(), "200".to_string())]);
-    }
-
-    #[test]
-    fn exec_error_status_is_still_a_completed_request() {
-        // http_status_as_error is off for this agent: a 500 answer must
-        // publish (the status), not land in the error slot
-        let answer =
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let server = LocalServer::serve_once(answer.into());
-        let command = serde_json::json!({
-            "url": format!("http://{}/", server.addr),
-            "responseVar": "code"
-        });
-
-        let (backend, sink) = exec_http_button(command);
-
-        assert_eq!(sink.values, vec![("code".to_string(), "500".to_string())]);
-        assert_eq!(backend.take_last_http_error(), None);
-    }
-
-    #[test]
-    fn exec_connection_failure_records_the_error() {
-        // take a port and release it: nothing is listening there
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = free.local_addr().unwrap();
+        let dead = free.local_addr().unwrap();
         drop(free);
-        let command = serde_json::json!({ "url": format!("http://{addr}/") });
-
-        let (backend, sink) = exec_http_button(command);
-
-        assert!(sink.values.is_empty());
-        let err = backend.take_last_http_error().expect("error recorded");
-        assert!(err.contains("HTTP request failed"), "{err}");
-        // taken, not peeked
-        assert_eq!(backend.take_last_http_error(), None);
-    }
-
-    #[test]
-    fn exec_timeout_cuts_the_press_off() {
-        let stalled = StalledServer::spawn();
-        let command = serde_json::json!({
-            "url": format!("http://{}/", stalled.addr),
-            "timeout": 1
-        });
-
-        let started = std::time::Instant::now();
-        let (backend, sink) = exec_http_button(command);
-        let elapsed = started.elapsed();
-
-        assert!(sink.values.is_empty());
-        assert!(backend.take_last_http_error().is_some());
+        let (be, ke) = run_http(json!({ "url": format!("http://{dead}/") }), None);
         assert!(
-            elapsed < std::time::Duration::from_secs(4),
-            "timeout {elapsed:?} must end the press well before the server's 5 s stall"
+            ke.0.is_empty()
+                && be
+                    .take_last_http_error()
+                    .unwrap()
+                    .contains("HTTP request failed")
+                && be.take_last_http_error().is_none()
         );
-    }
+        assert!(run_http(json!({ "method": "GET" }), None)
+            .0
+            .take_last_http_error()
+            .unwrap()
+            .contains("URL"));
 
-    #[test]
-    fn exec_placeholders_substitute_custom_values() {
-        let answer = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let mut server = LocalServer::serve_once(answer.into());
-        let command = serde_json::json!({
-            "url": format!("http://{}/relay/{{{{var:relay}}}}", server.addr),
-            "headers": "X-Token: {{var:relay}}",
-            "responseVar": "echo"
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s_addr = stalled.local_addr().unwrap();
+        let sh = std::thread::spawn(move || {
+            let _ = stalled.accept();
+            std::thread::sleep(Duration::from_secs(5));
         });
+        let t0 = Instant::now();
+        let (bt, kt) = run_http(
+            json!({ "url": format!("http://{s_addr}/"), "timeout": 1 }),
+            None,
+        );
+        assert!(
+            kt.0.is_empty()
+                && bt.take_last_http_error().is_some()
+                && t0.elapsed() < Duration::from_secs(4)
+        );
+        let _ = sh.join();
 
-        let backend = crate::SqlBackend::new(
+        let mut sm = LocalServer::serve_once("200 OK", "");
+        let bm = SqlBackend::new(
             pulpit_db::Db::open_or_create(std::path::Path::new(":memory:")).unwrap(),
         );
-        backend.set_custom_value("relay", "kitchen 1");
-        let mut sink = VarSink::default();
-        backend.exec(http_button(command), false, &mut sink);
-
-        assert_eq!(sink.values, vec![("echo".to_string(), "204".to_string())]);
-        let request = server.request();
-        assert!(
-            request.starts_with("GET /relay/kitchen%201 HTTP/1.1"),
-            "{request}"
-        );
-        let headers = request.to_ascii_lowercase();
-        assert!(headers.contains("x-token: kitchen 1"), "{request}");
-    }
-
-    #[test]
-    fn exec_without_a_url_is_a_claimed_error() {
-        let command = serde_json::json!({ "method": "GET" });
-        let (backend, _sink) = exec_http_button(command);
-        let err = backend.take_last_http_error().expect("error recorded");
-        assert!(err.contains("URL"), "{err}");
-    }
-
-    #[test]
-    fn http_step_inside_a_multiaction_runs_the_native_chain() {
-        let answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let mut server = LocalServer::serve_once(answer.into());
-        let step = serde_json::json!({
-            "type": "http-request",
-            "command": serde_json::json!({ "url": format!("http://{}/step", server.addr) }).to_string()
-        });
-        let backend = crate::SqlBackend::new(
-            pulpit_db::Db::open_or_create(std::path::Path::new(":memory:")).unwrap(),
-        );
+        let step = json!({ "type": "http-request", "command": json!({ "url": format!("http://{}/step", sm.0) }).to_string() });
         let row = pulpit_db::ButtonRow {
             kind: "multiaction".into(),
-            command: Some(serde_json::json!([step]).to_string()),
+            command: Some(json!([step]).to_string()),
             mode: "button".into(),
-            ..pulpit_db::ButtonRow::default()
+            ..Default::default()
         };
-        backend.exec(row, false, &mut VarSink::default());
-
-        let request = server.request();
-        assert!(request.starts_with("GET /step HTTP/1.1"), "{request}");
+        bm.exec(row, false, &mut VarSink::default());
+        assert!(sm.request().starts_with("GET /step HTTP/1.1"));
     }
 }

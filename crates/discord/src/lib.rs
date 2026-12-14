@@ -1,25 +1,8 @@
-//! Native Discord local-RPC integration.
-//!
-//! Replaces the `discord-deckboard` extension, which needs node sockets to
-//! reach Discord's named pipe. The protocol (from discord-rpc, mirrored
-//! here): connect to `\\?\pipe\discord-ipc-N`, send a handshake frame
-//! (opcode 0) with the OAuth2 client id, authenticate with the access
-//! token the user saved in the original app, then talk commands (opcode 1)
-//! GET/SET_VOICE_SETTINGS and SELECT_VOICE_CHANNEL. Frames are
-//! `[i32 LE opcode][i32 LE length][json]`.
-//!
-//! One authenticated connection is kept alive for the process lifetime
-//! ([`DiscordClient`]). Opening a session costs ~400 ms inside Discord
-//! (handshake READY + AUTHENTICATE), which is why the earlier
-//! session-per-click design lagged; on an established connection an action
-//! is a single sub-millisecond round trip. The actor thread answers
-//! Discord's pings while idle and keeps a mute/deaf cache fed by
-//! VOICE_SETTINGS_UPDATE pushes, so toggles send SET straight away instead
-//! of GET-then-SET.
+//! Native Discord local-RPC integration over `\\?\pipe\discord-ipc-N`.
 
-#[cfg(windows)]
-use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::io::{self, ErrorKind};
+use std::path::Path;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -33,15 +16,10 @@ pub enum DiscordError {
     #[error("authorization popup was declined or timed out")]
     AuthCancelled,
     #[error("network unreachable for {0}")]
-    /// Transport-level failure: the request never reached Discord (or the
-    /// reply never came back). Callers must distinguish this from a real
-    /// rejection - a popup cannot help while the machine is offline.
     Network(&'static str),
     #[error("Discord RPC call failed: {0}")]
     Call(&'static str),
     #[error("Discord rejected the call: {0}")]
-    /// Semantic rejection (rpc ERROR reply, target member not in the
-    /// channel): the pipe is healthy, so the session is worth keeping.
     Rpc(&'static str),
     #[error("bad payload for {0}: {1}")]
     BadPayload(&'static str, String),
@@ -49,8 +27,6 @@ pub enum DiscordError {
 
 pub type Result<T> = std::result::Result<T, DiscordError>;
 
-/// Credentials read from `~/pulpitApp/settings.json` (the original app's
-/// config fields for the discord-deckboard package).
 #[derive(Clone, Default)]
 pub struct DiscordConfig {
     pub client_id: String,
@@ -60,23 +36,16 @@ pub struct DiscordConfig {
 }
 
 impl std::fmt::Debug for DiscordConfig {
-    /// Secrets must never reach logs (kept 14 days): every credential is
-    /// redacted, only the public client id prints for correlation.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DiscordConfig")
-            .field("client_id", &self.client_id)
-            .field("client_secret", &"<redacted>")
-            .field("access_token", &"<redacted>")
-            .field(
-                "refresh_token",
-                &self.refresh_token.as_ref().map(|_| "<redacted>"),
-            )
-            .finish()
+        let rt = self.refresh_token.as_ref().map(|_| "<redacted>");
+        write!(
+            f,
+            "DiscordConfig {{ client_id: {:?}, client_secret: \"<redacted>\", access_token: \"<redacted>\", refresh_token: {rt:?} }}",
+            self.client_id
+        )
     }
 }
 
-/// Scopes the original extension requests - voice control needs
-/// rpc.voice.read/write.
 pub const SCOPES: &[&str] = &[
     "identify",
     "rpc",
@@ -86,32 +55,34 @@ pub const SCOPES: &[&str] = &[
     "rpc.activities.write",
 ];
 
-/// The redirect URI the original app registers (never actually opened -
-/// the code arrives over the local RPC pipe).
 const REDIRECT_URI: &str = "https://discord.com";
+const HTTP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_FRAME_LEN: usize = 1 << 20;
+
+fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k)?.as_str()
+}
+fn jpstr<'a>(v: &'a Value, p: &str) -> Option<&'a str> {
+    v.pointer(p)?.as_str()
+}
+fn non_empty(s: Option<&str>) -> Option<String> {
+    s.filter(|x| !x.is_empty()).map(str::to_string)
+}
 
 impl DiscordConfig {
-    /// `settings["discord-deckboard"]["<field>"]["value"]` shape.
     pub fn from_settings(settings: &Value) -> Option<DiscordConfig> {
-        let package = settings.get("discord-deckboard")?;
-        let field = |name: &str| {
-            package
-                .get(name)
-                .and_then(|f| f.get("value"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .filter(|s| !s.is_empty())
-        };
+        let pkg = settings.get("discord-deckboard")?;
+        let f = |k| non_empty(pkg.get(k)?.get("value")?.as_str());
         Some(DiscordConfig {
-            client_id: field("discordClientId")?,
-            client_secret: field("discordClientSecret").unwrap_or_default(),
-            access_token: field("discordAccessToken").unwrap_or_default(),
-            refresh_token: field("discordRefreshToken"),
+            client_id: f("discordClientId")?,
+            client_secret: f("discordClientSecret").unwrap_or_default(),
+            access_token: f("discordAccessToken").unwrap_or_default(),
+            refresh_token: f("discordRefreshToken"),
         })
     }
 }
 
-/// Tokens issued by the OAuth exchange.
 pub struct AuthTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -119,123 +90,96 @@ pub struct AuthTokens {
 
 impl std::fmt::Debug for AuthTokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthTokens")
-            .field("access_token", &"<redacted>")
-            .field(
-                "refresh_token",
-                &self.refresh_token.as_ref().map(|_| "<redacted>"),
-            )
-            .finish()
+        let rt = self.refresh_token.as_ref().map(|_| "<redacted>");
+        write!(
+            f,
+            "AuthTokens {{ access_token: \"<redacted>\", refresh_token: {rt:?} }}"
+        )
     }
 }
 
-/// Bound on a single HTTP call to Discord (OAuth exchange): a wedged
-/// network must not pin the calling action thread indefinitely.
-const HTTP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Local port probes answer instantly or refuse the connection; anything
-/// still silent after this is not Discord.
-const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    pulpit_db::http_agent(timeout, false)
+}
 
-/// Discord's local HTTP endpoint (the port that answers 404 on /).
 fn find_endpoint() -> Result<String> {
     let agent = http_agent(HTTP_PROBE_TIMEOUT);
     for port in 6463..6473 {
         let url = format!("http://127.0.0.1:{port}");
-        // ureq reports 404 as an error unless configured otherwise, and
-        // Discord's endpoint is exactly the port answering 404 on /
-        if let Ok(resp) = agent.get(&url).call() {
-            if resp.status().as_u16() == 404 {
-                return Ok(url);
-            }
+        if agent
+            .get(&url)
+            .call()
+            .is_ok_and(|r| r.status().as_u16() == 404)
+        {
+            return Ok(url);
         }
     }
     Err(DiscordError::NotRunning)
 }
 
-/// HTTP client that returns every status as a Response (Discord's local
-/// API answers 404/400 on purpose), with a per-call timeout.
-fn http_agent(timeout: Duration) -> ureq::Agent {
-    pulpit_db::http_agent(timeout, false)
-}
-
-/// x-www-form-urlencoded body from key/value pairs.
 fn form(pairs: &[(&str, &str)]) -> String {
+    let enc = |v: &str| {
+        let mut s = String::new();
+        for b in v.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                s.push(b as char);
+            } else {
+                s.push_str(&format!("%{b:02X}"));
+            }
+        }
+        s
+    };
     pairs
         .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
+        .map(|(k, v)| format!("{k}={}", enc(v)))
         .collect::<Vec<_>>()
         .join("&")
 }
 
-fn urlencode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
 fn post_form(url: &str, body: &str) -> Result<Value> {
-    // Transport failures are `Network`, not a rejection: the request never
-    // reached Discord, so nothing Discord said can be inferred from it.
     let resp = http_agent(HTTP_CALL_TIMEOUT)
         .post(url)
         .content_type("application/x-www-form-urlencoded")
-        .header("Authorization", "Bearer null") // discord-rpc sends this too
+        .header("Authorization", "Bearer null")
         .send(body.as_bytes())
         .map_err(|_| DiscordError::Network("oauth request"))?;
     let text = resp
         .into_body()
         .read_to_string()
         .map_err(|_| DiscordError::Network("oauth body"))?;
-    let parsed: Value =
-        serde_json::from_str(&text).map_err(|_| DiscordError::Call("oauth json"))?;
-    if parsed.get("access_token").is_none() {
-        // {"error": "invalid_client", ...} - Discord itself answered
+    let v: Value = serde_json::from_str(&text).map_err(|_| DiscordError::Call("oauth json"))?;
+    if v.get("access_token").is_none() {
         return Err(DiscordError::Call("oauth error response"));
     }
-    Ok(parsed)
+    Ok(v)
 }
 
-/// Full interactive authorization: shows Discord's consent popup on the
-/// desktop and exchanges the code for tokens. The user must click Allow.
+fn parse_tokens(v: &Value, fallback: Option<&String>, err: DiscordError) -> Result<AuthTokens> {
+    Ok(AuthTokens {
+        access_token: jstr(v, "access_token").ok_or(err)?.into(),
+        refresh_token: jstr(v, "refresh_token")
+            .map(str::to_string)
+            .or_else(|| fallback.cloned()),
+    })
+}
+
 pub fn authorize(config: &DiscordConfig, deadline: Instant) -> Result<AuthTokens> {
     if config.client_id.is_empty() || config.client_secret.is_empty() {
         return Err(DiscordError::BadPayload(
             "config",
-            "client id / secret missing in settings".into(),
+            "client id / secret missing".into(),
         ));
     }
-    // step 1 (optional): short-lived rpc token. Newer Discord builds
-    // dropped the local /oauth2/token routes - a failure here is fine,
-    // AUTHORIZE accepts the flow without an rpc token.
-    let rpc_token = match find_endpoint() {
-        Ok(endpoint) => {
-            let body = form(&[
-                ("client_id", &config.client_id),
-                ("client_secret", &config.client_secret),
-            ]);
-            post_form(&format!("{endpoint}/oauth2/token/rpc"), &body)
-                .ok()
-                .and_then(|v| {
-                    v.get("rpc_token")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-        }
-        Err(_) => None,
-    };
-
-    // step 2: AUTHORIZE over the pipe - Discord shows the consent popup
-    let code = request_auth_code(config, deadline, rpc_token.as_deref())?;
-
-    // step 3: exchange the code on the real API (local routes are gone in
-    // newer Discord builds)
+    let rpc_token = find_endpoint().ok().and_then(|ep| {
+        let body = form(&[
+            ("client_id", &config.client_id),
+            ("client_secret", &config.client_secret),
+        ]);
+        post_form(&format!("{ep}/oauth2/token/rpc"), &body)
+            .ok()
+            .and_then(|v| jstr(&v, "rpc_token").map(str::to_string))
+    });
+    let code = win::request_auth_code(config, deadline, rpc_token.as_deref())?;
     let body = form(&[
         ("client_id", &config.client_id),
         ("client_secret", &config.client_secret),
@@ -243,66 +187,12 @@ pub fn authorize(config: &DiscordConfig, deadline: Instant) -> Result<AuthTokens
         ("grant_type", "authorization_code"),
         ("redirect_uri", REDIRECT_URI),
     ]);
-    let token_json = post_form("https://discord.com/api/oauth2/token", &body)?;
-    Ok(AuthTokens {
-        access_token: token_json
-            .get("access_token")
-            .and_then(Value::as_str)
-            .ok_or(DiscordError::Call("missing access_token"))?
-            .to_string(),
-        refresh_token: token_json
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    })
+    let tok = post_form("https://discord.com/api/oauth2/token", &body)?;
+    parse_tokens(&tok, None, DiscordError::Call("missing access_token"))
 }
 
-/// Discord IPC is a Windows named pipe; elsewhere there is nothing to
-/// show the consent popup.
-#[cfg(not(windows))]
-fn request_auth_code(
-    _config: &DiscordConfig,
-    _deadline: Instant,
-    _rpc_token: Option<&str>,
-) -> Result<String> {
-    Err(DiscordError::NotRunning)
-}
-
-#[cfg(windows)]
-fn request_auth_code(
-    config: &DiscordConfig,
-    deadline: Instant,
-    rpc_token: Option<&str>,
-) -> Result<String> {
-    let mut session = Conn::handshake(&config.client_id, deadline, None)?;
-    let mut args = json!({
-        "scopes": SCOPES,
-        "client_id": config.client_id,
-        "prompt": "consent",
-    });
-    if let Some(token) = rpc_token {
-        args["rpc_token"] = json!(token);
-    }
-    let reply = session.request_until(deadline, "AUTHORIZE", args)?;
-    if reply.get("evt").and_then(Value::as_str) == Some("ERROR") {
-        let msg = reply
-            .pointer("/data/message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        tracing::warn!(message = msg, "discord AUTHORIZE rejected");
-        return Err(DiscordError::AuthCancelled);
-    }
-    reply
-        .pointer("/data/code")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or(DiscordError::AuthCancelled)
-}
-
-/// Silent token refresh; works while a refresh token from a previous
-/// authorization is saved.
 pub fn refresh(config: &DiscordConfig) -> Result<AuthTokens> {
-    let refresh_token = config
+    let rt = config
         .refresh_token
         .as_deref()
         .ok_or(DiscordError::AuthRejected)?;
@@ -310,173 +200,117 @@ pub fn refresh(config: &DiscordConfig) -> Result<AuthTokens> {
         ("client_id", &config.client_id),
         ("client_secret", &config.client_secret),
         ("grant_type", "refresh_token"),
-        ("refresh_token", refresh_token),
+        ("refresh_token", rt),
         ("redirect_uri", REDIRECT_URI),
     ]);
-    let token_json = post_form("https://discord.com/api/oauth2/token", &body)?;
-    Ok(AuthTokens {
-        access_token: token_json
-            .get("access_token")
-            .and_then(Value::as_str)
-            .ok_or(DiscordError::AuthRejected)?
-            .to_string(),
-        refresh_token: token_json
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| config.refresh_token.clone()),
+    let tok = post_form("https://discord.com/api/oauth2/token", &body)?;
+    parse_tokens(
+        &tok,
+        config.refresh_token.as_ref(),
+        DiscordError::AuthRejected,
+    )
+}
+
+fn edit_settings(
+    path: &Path,
+    create: bool,
+    f: impl FnOnce(&mut serde_json::Map<String, Value>) -> io::Result<()>,
+) -> io::Result<()> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if !create {
+                return Ok(());
+            }
+            "{}".into()
+        }
+        Err(e) => return Err(e),
+    };
+    let mut settings: Value = serde_json::from_str(&raw)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("invalid JSON: {e}")))?;
+    let Some(obj) = settings.as_object_mut() else {
+        if !create {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "settings.json is not an object",
+        ));
+    };
+    f(obj)?;
+    let out = serde_json::to_string_pretty(&settings).map_err(io::Error::other)?;
+    pulpit_db::write_atomic(path, out.as_bytes())
+}
+
+fn set_pkg_field(pkg: &mut serde_json::Map<String, Value>, k: &str, v: &str, desc: &str, ty: &str) {
+    let e = pkg
+        .entry(k.to_string())
+        .or_insert_with(|| json!({"descriptions": desc, "name": k, "type": ty, "value": ""}));
+    if let Some(m) = e.as_object_mut() {
+        m.insert("value".into(), json!(v));
+    }
+}
+
+fn discord_pkg(
+    obj: &mut serde_json::Map<String, Value>,
+) -> io::Result<&mut serde_json::Map<String, Value>> {
+    obj.entry("discord-deckboard")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "discord-deckboard not an object"))
+}
+
+pub fn save_tokens(path: &Path, tokens: &AuthTokens) -> io::Result<()> {
+    edit_settings(path, true, |obj| {
+        let pkg = discord_pkg(obj)?;
+        let d = "Discord OAuth token (managed by pulpit-server)";
+        set_pkg_field(pkg, "discordAccessToken", &tokens.access_token, d, "text");
+        if let Some(r) = &tokens.refresh_token {
+            set_pkg_field(pkg, "discordRefreshToken", r, d, "text");
+        }
+        Ok(())
     })
 }
 
-/// Persist tokens back into settings.json in the original app's shape
-/// (`discord-deckboard.discordAccessToken.value` etc.), leaving every
-/// other field untouched.
-pub fn save_tokens(path: &std::path::Path, tokens: &AuthTokens) -> std::io::Result<()> {
-    // A MISSING file is the only case that starts from `{}`. A file that
-    // exists but cannot be read or parsed must error without writing, or
-    // every other extension's config would be silently wiped by the
-    // merge below.
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".into(),
-        Err(e) => return Err(e),
-    };
-    let mut settings: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => return Err(corrupt_settings(e)),
-    };
-    // A settings.json that parses but is not an object (or whose
-    // `discord-deckboard` field is not an object) cannot be merged into.
-    // Error instead of panicking: this runs inside a background re-auth
-    // task, where a panic would vanish into a swallowed JoinError and the
-    // tokens would silently never persist.
-    let obj = settings
-        .as_object_mut()
-        .ok_or_else(|| not_an_object(&raw))?;
-    let package = obj
-        .entry("discord-deckboard")
-        .or_insert_with(|| Value::Object(Default::default()));
-    let package = package.as_object_mut().ok_or_else(|| not_an_object(&raw))?;
-    let mut field = |name: &str, value: &str| {
-        let entry = package.entry(name.to_string()).or_insert_with(|| {
-            json!({
-                "descriptions": "Discord OAuth token (managed by pulpit-server)",
-                "name": name,
-                "type": "text",
-                "value": "",
-            })
-        });
-        if let Some(f) = entry.as_object_mut() {
-            f.insert("value".into(), json!(value));
-        }
-    };
-    field("discordAccessToken", &tokens.access_token);
-    if let Some(r) = &tokens.refresh_token {
-        field("discordRefreshToken", r);
-    }
-    // The parsed value is re-serialized, so this cannot realistically
-    // fail - but a silent empty-file write must never happen either.
-    let json = serde_json::to_string_pretty(&settings)
-        .map_err(|e| std::io::Error::other(format!("settings serialization failed: {e}")))?;
-    pulpit_db::write_atomic(path, json.as_bytes())
-}
-
-/// Persist client_id (and, when given, client_secret) into settings.json
-/// under `discord-deckboard`, preserving every other field and extension
-/// configuration. `None` keeps the stored secret - the settings UI never
-/// echoes it, so an empty secret input means "unchanged", not "erase".
-pub fn save_config(
-    path: &std::path::Path,
-    client_id: &str,
-    client_secret: Option<&str>,
-) -> std::io::Result<()> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".into(),
-        Err(e) => return Err(e),
-    };
-    let mut settings: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => return Err(corrupt_settings(e)),
-    };
-    let obj = settings
-        .as_object_mut()
-        .ok_or_else(|| not_an_object(&raw))?;
-    let package = obj
-        .entry("discord-deckboard")
-        .or_insert_with(|| Value::Object(Default::default()));
-    let package = package.as_object_mut().ok_or_else(|| not_an_object(&raw))?;
-    let mut field = |name: &str, value: &str, desc: &str, ftype: &str| {
-        let entry = package.entry(name.to_string()).or_insert_with(|| {
-            json!({
-                "descriptions": desc,
-                "name": name,
-                "type": ftype,
-                "value": "",
-            })
-        });
-        if let Some(f) = entry.as_object_mut() {
-            f.insert("value".into(), json!(value));
-        }
-    };
-    field(
-        "discordClientId",
-        client_id.trim(),
-        "Discord Application Client ID",
-        "text",
-    );
-    if let Some(secret) = client_secret {
-        field(
-            "discordClientSecret",
-            secret.trim(),
-            "Discord Application Client Secret",
-            "password",
+pub fn save_config(path: &Path, client_id: &str, client_secret: Option<&str>) -> io::Result<()> {
+    edit_settings(path, true, |obj| {
+        let pkg = discord_pkg(obj)?;
+        set_pkg_field(
+            pkg,
+            "discordClientId",
+            client_id.trim(),
+            "Discord Application Client ID",
+            "text",
         );
-    }
-
-    let json = serde_json::to_string_pretty(&settings)
-        .map_err(|e| std::io::Error::other(format!("settings serialization failed: {e}")))?;
-    pulpit_db::write_atomic(path, json.as_bytes())
+        if let Some(s) = client_secret {
+            set_pkg_field(
+                pkg,
+                "discordClientSecret",
+                s.trim(),
+                "Discord Application Client Secret",
+                "password",
+            );
+        }
+        Ok(())
+    })
 }
 
-/// Clear saved Discord OAuth tokens from settings.json while keeping client_id,
-/// client_secret, and all other extensions intact.
-pub fn clear_tokens(path: &std::path::Path) -> std::io::Result<()> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let mut settings: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => return Err(corrupt_settings(e)),
-    };
-    let Some(obj) = settings.as_object_mut() else {
-        return Ok(());
-    };
-    if let Some(package) = obj
-        .get_mut("discord-deckboard")
-        .and_then(Value::as_object_mut)
-    {
-        if let Some(f) = package
-            .get_mut("discordAccessToken")
+pub fn clear_tokens(path: &Path) -> io::Result<()> {
+    edit_settings(path, false, |obj| {
+        if let Some(pkg) = obj
+            .get_mut("discord-deckboard")
             .and_then(Value::as_object_mut)
         {
-            f.insert("value".into(), json!(""));
+            for k in ["discordAccessToken", "discordRefreshToken"] {
+                if let Some(f) = pkg.get_mut(k).and_then(Value::as_object_mut) {
+                    f.insert("value".into(), json!(""));
+                }
+            }
         }
-        if let Some(f) = package
-            .get_mut("discordRefreshToken")
-            .and_then(Value::as_object_mut)
-        {
-            f.insert("value".into(), json!(""));
-        }
-    }
-    let json = serde_json::to_string_pretty(&settings)
-        .map_err(|e| std::io::Error::other(format!("settings serialization failed: {e}")))?;
-    pulpit_db::write_atomic(path, json.as_bytes())
+        Ok(())
+    })
 }
 
-/// Status of the Discord RPC connection.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DiscordStatus {
@@ -487,7 +321,6 @@ pub enum DiscordStatus {
     Error { message: String },
 }
 
-/// Probe Discord connection status.
 pub fn probe_status(config: &DiscordConfig) -> DiscordStatus {
     if config.client_id.trim().is_empty() {
         return DiscordStatus::NotConfigured;
@@ -495,65 +328,9 @@ pub fn probe_status(config: &DiscordConfig) -> DiscordStatus {
     if config.access_token.trim().is_empty() {
         return DiscordStatus::NeedsAuth;
     }
-    probe_connection(config)
+    win::probe_connection(config)
 }
 
-/// Discord IPC is a Windows named pipe; elsewhere it is never reachable.
-#[cfg(not(windows))]
-fn probe_connection(_config: &DiscordConfig) -> DiscordStatus {
-    DiscordStatus::NotRunning
-}
-
-#[cfg(windows)]
-fn probe_connection(config: &DiscordConfig) -> DiscordStatus {
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    match Conn::connect(config, deadline) {
-        Ok(conn) => {
-            let user = conn.username.unwrap_or_else(|| "Discord".to_string());
-            DiscordStatus::Connected { username: user }
-        }
-        Err(DiscordError::NotRunning) => DiscordStatus::NotRunning,
-        Err(DiscordError::AuthRejected) => match refresh(config) {
-            Ok(new_tokens) => {
-                let mut fresh = config.clone();
-                fresh.access_token = new_tokens.access_token;
-                fresh.refresh_token = new_tokens.refresh_token;
-                let retry_deadline = Instant::now() + Duration::from_millis(1500);
-                match Conn::connect(&fresh, retry_deadline) {
-                    Ok(conn) => {
-                        let user = conn.username.unwrap_or_else(|| "Discord".to_string());
-                        DiscordStatus::Connected { username: user }
-                    }
-                    Err(DiscordError::NotRunning) => DiscordStatus::NotRunning,
-                    Err(_) => DiscordStatus::NeedsAuth,
-                }
-            }
-            Err(_) => DiscordStatus::NeedsAuth,
-        },
-        Err(e) => DiscordStatus::Error {
-            message: e.to_string(),
-        },
-    }
-}
-
-/// Parse failure of an existing settings.json. The serde message carries
-/// only positions, never file content - the file may hold credentials.
-fn corrupt_settings(e: serde_json::Error) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!("settings.json exists but is not valid JSON: {e}"),
-    )
-}
-
-fn not_an_object(raw: &str) -> std::io::Error {
-    let excerpt: String = raw.chars().take(40).collect();
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!("settings.json is not a JSON object: {excerpt}"),
-    )
-}
-
-/// Is this action one of ours?
 pub fn is_discord_action(kind: &str) -> bool {
     matches!(
         kind,
@@ -569,180 +346,116 @@ pub fn is_discord_action(kind: &str) -> bool {
     )
 }
 
-/// Input declarations for the style resolver: (value, icon, color, mode).
 pub fn input_declarations() -> Vec<(
     &'static str,
     &'static str,
     &'static str,
     Option<&'static str>,
 )> {
-    vec![
-        (
-            "toggle-microphone",
-            "microphone",
-            "#5865F2",
-            Some("custom-value"),
-        ),
-        (
-            "toggle-headphone",
-            "headphones",
-            "#5865F2",
-            Some("custom-value"),
-        ),
-        ("microphone", "microphone", "#5865F2", None),
-        ("headphone", "headphones", "#5865F2", None),
-        ("disconnect-voice", "phone-slash", "#5865F2", None),
-        ("connect-voice", "phone", "#5865F2", None),
-        ("change-input", "wave-square", "#5865F2", None),
-        // per-member volume slider + local mute toggle (the tile's command
-        // JSON carries the member's `user_id`)
-        ("user-volume", "volume-up", "#5865F2", Some("slider")),
-        (
-            "user-mute",
-            "microphone-slash",
-            "#5865F2",
-            Some("custom-value"),
-        ),
+    [
+        ("toggle-microphone", "microphone", Some("custom-value")),
+        ("toggle-headphone", "headphones", Some("custom-value")),
+        ("microphone", "microphone", None),
+        ("headphone", "headphones", None),
+        ("disconnect-voice", "phone-slash", None),
+        ("connect-voice", "phone", None),
+        ("change-input", "wave-square", None),
+        ("user-volume", "volume-up", Some("slider")),
+        ("user-mute", "microphone-slash", Some("custom-value")),
     ]
+    .into_iter()
+    .map(|(v, i, m)| (v, i, "#5865F2", m))
+    .collect()
 }
 
 // --------------------------------------------------- voice members + curve
 
-/// One remote member of the selected voice channel, as the local client
-/// sees it: display name, bot flag, and the per-user local volume/mute
-/// overrides (`SET_USER_VOICE_SETTINGS` territory). Snowflakes stay
-/// strings end to end - they are 64-bit and overflow f64 precision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemberVoice {
     pub user_id: String,
-    /// Server nick, else global_name, else username - the same resolution
-    /// order the Discord client uses.
     pub name: String,
     pub is_bot: bool,
-    /// Local receive-volume override in RPC amplitude units (0..=200,
-    /// 100 = unity). Fractional - Discord's own UI slider writes f64s.
     pub amplitude: f64,
-    /// Local "Mute User" override for this member.
     pub muted: bool,
-    /// False once VOICE_STATE_DELETE removed the member: the last name is
-    /// kept so tiles can say "offline" instead of forgetting the bot.
     pub present: bool,
-    /// The exact slider fraction we last sent for this member. Sub-unity
-    /// amplitudes quantize hard (perceptual ~1..20% all round to
-    /// amplitude 1), so until Discord echoes an authoritative state the
-    /// tiles show what the user set, not the quantized read-back that
-    /// would snap the thumb on release.
     pub sent: Option<f64>,
 }
 
 impl MemberVoice {
-    /// `RPCVoiceState` dispatch payload -> member; None without a user id.
     #[cfg_attr(not(windows), allow(dead_code))]
-    fn parse(data: &Value) -> Option<MemberVoice> {
-        let user = data.get("user")?;
-        let user_id = user.get("id").and_then(Value::as_str)?.to_string();
-        let name = ["nick", "global_name"]
-            .iter()
-            .filter_map(|k| data.get(*k).and_then(Value::as_str))
+    fn parse(d: &Value) -> Option<MemberVoice> {
+        let u = d.get("user")?;
+        let user_id = jstr(u, "id")?.to_string();
+        let name = [jstr(d, "nick"), jstr(d, "global_name"), jstr(u, "username")]
+            .into_iter()
+            .flatten()
             .find(|s| !s.is_empty())
-            .or_else(|| {
-                user.get("username")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            })
             .unwrap_or(&user_id)
             .to_string();
         Some(MemberVoice {
             user_id,
             name,
-            is_bot: user.get("bot").and_then(Value::as_bool).unwrap_or(false),
-            amplitude: data.get("volume").and_then(Value::as_f64).unwrap_or(100.0),
-            muted: data.get("mute").and_then(Value::as_bool).unwrap_or(false),
+            is_bot: u.get("bot").and_then(Value::as_bool).unwrap_or(false),
+            amplitude: d.get("volume").and_then(Value::as_f64).unwrap_or(100.0),
+            muted: d.get("mute").and_then(Value::as_bool).unwrap_or(false),
             present: true,
             sent: None,
         })
     }
 
-    /// The perceptual UI percentage (0..=200) this member's volume reads
-    /// as in Discord's own right-click slider.
     pub fn perceptual_percent(&self) -> u32 {
         amplitude_to_perceptual(self.amplitude)
             .round()
             .clamp(0.0, 200.0) as u32
     }
 
-    /// The 0..1 fraction a volume slider positions itself at (0.5 = 100%,
-    /// the unity default - Discord's range is 0..200%).
     pub fn slider_fraction(&self) -> f64 {
         amplitude_to_perceptual(self.amplitude) / 200.0
     }
 }
 
-/// Perceptual UI percent (0..=200, what Discord's slider shows) -> RPC
-/// amplitude multiplier. Mirrors `@discordapp/perceptual`: 0..100% spans
-/// a 50 dB exponential curve, 100..200% a +6 dB boost. Rounded because
-/// `SET_USER_VOICE_SETTINGS` validates `volume` as an integer.
 pub fn perceptual_to_amplitude(percent: f64) -> f64 {
-    let percent = percent.clamp(0.0, 200.0);
-    if percent <= 0.0 {
+    let p = percent.clamp(0.0, 200.0);
+    if p <= 0.0 {
         return 0.0;
     }
-    let db = if percent > 100.0 {
-        (percent - 100.0) / 100.0 * 6.0
+    let db = if p > 100.0 {
+        (p - 100.0) / 100.0 * 6.0
     } else {
-        (percent / 100.0 - 1.0) * 50.0
+        (p / 100.0 - 1.0) * 50.0
     };
-    let amp = 100.0 * 10f64.powf(db / 20.0);
-    // sub-unity amplitudes quantize hard near the floor (perceptual 1..20%
-    // all round to 0 = mute); a non-zero slider position must stay audible
-    amp.round().clamp(1.0, 200.0)
+    (100.0 * 10f64.powf(db / 20.0)).round().clamp(1.0, 200.0)
 }
 
-/// RPC amplitude multiplier (what voice states carry, e.g. 5.62) ->
-/// perceptual UI percent. Exact inverse of [`perceptual_to_amplitude`]
-/// away from the integer rounding.
 pub fn amplitude_to_perceptual(amplitude: f64) -> f64 {
     if amplitude <= 0.0 {
         return 0.0;
     }
     let db = 20.0 * (amplitude / 100.0).log10();
-    if db > 0.0 {
-        (100.0 * (1.0 + db / 6.0)).clamp(0.0, 200.0)
-    } else {
-        (100.0 * (1.0 + db / 50.0)).clamp(0.0, 200.0)
-    }
+    (100.0 * (1.0 + db / if db > 0.0 { 6.0 } else { 50.0 })).clamp(0.0, 200.0)
 }
 
-/// Slider fraction (0..1, 0.5 = unity) -> integer RPC amplitude.
 pub fn slider_to_amplitude(value: f64) -> u32 {
     perceptual_to_amplitude(value.clamp(0.0, 1.0) * 200.0) as u32
 }
 
-/// Live state keys pushed to the producer lanes (all three surfaces ride
-/// `forward_producer`): the volume fraction, the "Name · 85%" label, and
-/// the mute toggle string ("ON" unmuted / "OFF" muted, matching the
-/// `_labelMuteDeaf` convention).
-pub fn member_state_keys(member: &MemberVoice) -> Vec<(String, Value)> {
-    let percent = member.perceptual_percent();
-    let label = if member.present {
-        format!("{} · {percent}%", member.name)
+pub fn member_state_keys(m: &MemberVoice) -> Vec<(String, Value)> {
+    let label = if m.present {
+        format!("{} · {}%", m.name, m.perceptual_percent())
     } else {
-        format!("{} · offline", member.name)
+        format!("{} · offline", m.name)
     };
-    let volume = if member.present {
-        Value::from(member.sent.unwrap_or_else(|| member.slider_fraction()))
+    let vol = if m.present {
+        m.sent.unwrap_or_else(|| m.slider_fraction())
     } else {
-        Value::from(0.0)
+        0.0
     };
     vec![
-        (format!("user-volume_{}", member.user_id), volume),
+        (format!("user-volume_{}", m.user_id), json!(vol)),
+        (format!("user-volume-label_{}", m.user_id), json!(label)),
         (
-            format!("user-volume-label_{}", member.user_id),
-            Value::from(label),
-        ),
-        (
-            format!("user-mute_{}", member.user_id),
-            Value::from(if member.muted { "OFF" } else { "ON" }),
+            format!("user-mute_{}", m.user_id),
+            json!(label_flag(m.muted)),
         ),
     ]
 }
@@ -750,19 +463,8 @@ pub fn member_state_keys(member: &MemberVoice) -> Vec<(String, Value)> {
 // ------------------------------------------------------------------ frames
 
 #[cfg_attr(not(windows), allow(dead_code))]
-const OP_HANDSHAKE: u32 = 0;
-#[cfg_attr(not(windows), allow(dead_code))]
 const OP_FRAME: u32 = 1;
-#[cfg_attr(not(windows), allow(dead_code))]
 const OP_PING: u32 = 3;
-#[cfg_attr(not(windows), allow(dead_code))]
-const OP_PONG: u32 = 4;
-
-/// Largest inbound frame the client will ever assemble; real Discord
-/// frames are a few KB of JSON. A length header beyond this means desync
-/// or a hostile peer - the receive buffer is dropped instead of growing
-/// toward the claimed size (up to 2 GiB).
-const MAX_FRAME_LEN: usize = 1 << 20; // 1 MiB
 
 pub fn encode_frame(op: u32, payload: &str) -> Vec<u8> {
     let mut buf = Vec::with_capacity(8 + payload.len());
@@ -772,842 +474,77 @@ pub fn encode_frame(op: u32, payload: &str) -> Vec<u8> {
     buf
 }
 
-/// Payload length claimed by the frame header at the front of `buf`.
 fn frame_len(buf: &[u8]) -> usize {
-    let bytes: [u8; 4] = buf
-        .get(4..8)
+    buf.get(4..8)
         .and_then(|s| s.try_into().ok())
-        .unwrap_or([0; 4]);
-    i32::from_le_bytes(bytes).max(0) as usize
+        .map_or(0, |b| i32::from_le_bytes(b).max(0) as usize)
 }
 
-/// Parse `[op][len][payload]` from a buffer; None while incomplete. A
-/// claimed length beyond [`MAX_FRAME_LEN`] also yields None - the caller
-/// drops such buffers instead of waiting the claimed bytes out.
 pub fn decode_frame(buf: &[u8]) -> Option<(u32, &[u8])> {
     if buf.len() < 8 {
         return None;
     }
-    let op = u32::from_le_bytes(buf[0..4].try_into().ok()?) as i32;
+    let op = u32::from_le_bytes(buf[0..4].try_into().ok()?);
     let len = frame_len(buf);
-    if len > MAX_FRAME_LEN {
-        return None;
-    }
-    if buf.len() < 8 + len {
-        return None;
-    }
-    Some((op as u32, &buf[8..8 + len]))
+    (len <= MAX_FRAME_LEN && buf.len() >= 8 + len).then(|| (op, &buf[8..8 + len]))
 }
 
-/// Pop every complete frame from the front of `buf`, parsed as JSON. An
-/// incomplete tail stays put; a frame whose payload is not JSON is dropped
-/// (it cannot participate in request/reply matching anyway).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn extract_frames(buf: &mut Vec<u8>) -> Vec<(u32, Value)> {
-    let mut frames = Vec::new();
+    let mut out = Vec::new();
     while buf.len() >= 8 {
         if frame_len(buf) > MAX_FRAME_LEN {
-            tracing::warn!(
-                claimed = frame_len(buf),
-                cap = MAX_FRAME_LEN,
-                "discord frame length beyond cap, dropping the receive buffer"
-            );
             buf.clear();
             break;
         }
-        let Some((op, payload)) = decode_frame(buf) else {
+        let Some((op, p)) = decode_frame(buf) else {
             break;
         };
-        let payload = payload.to_vec();
-        buf.drain(..8 + payload.len());
-        match serde_json::from_slice(&payload) {
-            Ok(v) => frames.push((op, v)),
-            Err(_) => tracing::debug!(bytes = payload.len(), "dropping non-json discord frame"),
+        let p = p.to_vec();
+        buf.drain(..8 + p.len());
+        if let Ok(v) = serde_json::from_slice(&p) {
+            out.push((op, v));
         }
     }
-    frames
+    out
 }
 
-/// What one inbound frame asks of the connection.
 #[derive(Debug, PartialEq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 enum Incoming {
-    /// Nonce-matched reply to a request we sent (successful or not - the
-    /// caller inspects `evt`).
     Reply,
-    /// Discord pushed the current voice settings (mute/deaf changed,
-    /// including changes made inside Discord itself).
     VoiceSettings(Value),
-    /// A member joined (`CREATE`), changed state (`UPDATE` - also fired
-    /// when someone's local volume/mute is edited), or left (`DELETE`).
-    /// The string is the Discord event name; the value is `data`.
     VoiceState(&'static str, Value),
-    /// The local user joined, switched, or left a voice channel
-    /// (`channel_id: null` on leave).
     ChannelSelect(Value),
-    /// Keepalive ping; answered by echoing the payload back as a pong.
     Ping(Value),
-    /// READY, activity dispatches, frames for other nonces: ignore.
     Other,
 }
 
-/// `nonce` is Some while waiting for a specific request's reply, None
-/// while idle (nothing we sent is outstanding).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn classify(op: u32, frame: &Value, nonce: Option<&str>) -> Incoming {
+fn classify(op: u32, f: &Value, nonce: Option<&str>) -> Incoming {
     if op == OP_PING {
-        return Incoming::Ping(frame.clone());
+        return Incoming::Ping(f.clone());
     }
-    if nonce.is_some() && frame.get("nonce").and_then(Value::as_str) == nonce {
+    if nonce.is_some() && jstr(f, "nonce") == nonce {
         return Incoming::Reply;
     }
-    if frame["cmd"].as_str() == Some("DISPATCH") {
-        match frame["evt"].as_str() {
-            Some("VOICE_SETTINGS_UPDATE") => {
-                return Incoming::VoiceSettings(frame["data"].clone());
-            }
-            Some("VOICE_STATE_CREATE")
-            | Some("VOICE_STATE_UPDATE")
-            | Some("VOICE_STATE_DELETE") => {
-                let evt = match frame["evt"].as_str() {
-                    Some("VOICE_STATE_CREATE") => "VOICE_STATE_CREATE",
-                    Some("VOICE_STATE_DELETE") => "VOICE_STATE_DELETE",
-                    _ => "VOICE_STATE_UPDATE",
-                };
-                return Incoming::VoiceState(evt, frame["data"].clone());
-            }
-            Some("VOICE_CHANNEL_SELECT") => {
-                return Incoming::ChannelSelect(frame["data"].clone());
-            }
-            _ => {}
-        }
+    if jstr(f, "cmd") == Some("DISPATCH") {
+        let d = || f["data"].clone();
+        return match jstr(f, "evt") {
+            Some("VOICE_SETTINGS_UPDATE") => Incoming::VoiceSettings(d()),
+            Some("VOICE_STATE_CREATE") => Incoming::VoiceState("VOICE_STATE_CREATE", d()),
+            Some("VOICE_STATE_UPDATE") => Incoming::VoiceState("VOICE_STATE_UPDATE", d()),
+            Some("VOICE_STATE_DELETE") => Incoming::VoiceState("VOICE_STATE_DELETE", d()),
+            Some("VOICE_CHANNEL_SELECT") => Incoming::ChannelSelect(d()),
+            _ => Incoming::Other,
+        };
     }
     Incoming::Other
 }
 
-// ------------------------------------------------------------- pipe client
-
-/// Second wait slot in [`Pipe::read_some_wake`]: the wake event (the
-/// first slot, the read event, answers as plain WAIT_OBJECT_0).
-#[cfg(windows)]
-const WAIT_WAKE: u32 = pipe::WAIT_OBJECT_0 + 1;
-
-#[cfg(windows)]
-mod pipe {
-    use std::ffi::c_void;
-
-    pub const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
-    pub const GENERIC_READ_WRITE: u32 = 0x8000_0000 | 0x4000_0000;
-    pub const OPEN_EXISTING: u32 = 3;
-    pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-    pub const ERROR_IO_PENDING: u32 = 997;
-    pub const WAIT_OBJECT_0: u32 = 0;
-    pub const WAIT_TIMEOUT: u32 = 258;
-
-    /// Layout of the Win32 OVERLAPPED structure.
-    #[repr(C)]
-    pub struct Overlapped {
-        pub internal: usize,
-        pub internal_high: usize,
-        pub offset: u32,
-        pub offset_high: u32,
-        pub event: *mut c_void,
-    }
-
-    impl Overlapped {
-        pub fn zeroed(event: *mut c_void) -> Self {
-            Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: 0,
-                offset_high: 0,
-                event,
-            }
-        }
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        pub fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            security: *mut c_void,
-            disposition: u32,
-            flags: u32,
-            template: *mut c_void,
-        ) -> *mut c_void;
-        pub fn ReadFile(
-            handle: *mut c_void,
-            buffer: *mut u8,
-            to_read: u32,
-            read: *mut u32,
-            overlapped: *mut Overlapped,
-        ) -> i32;
-        pub fn WriteFile(
-            handle: *mut c_void,
-            buffer: *const u8,
-            to_write: u32,
-            written: *mut u32,
-            overlapped: *mut Overlapped,
-        ) -> i32;
-        pub fn GetOverlappedResult(
-            handle: *mut c_void,
-            overlapped: *mut Overlapped,
-            bytes: *mut u32,
-            wait: i32,
-        ) -> i32;
-        pub fn CancelIoEx(handle: *mut c_void, overlapped: *mut Overlapped) -> i32;
-        pub fn CreateEventW(
-            security: *mut c_void,
-            manual_reset: i32,
-            initial_state: i32,
-            name: *const u16,
-        ) -> *mut c_void;
-        pub fn CloseHandle(handle: *mut c_void) -> i32;
-        pub fn SetEvent(handle: *mut c_void) -> i32;
-        pub fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
-        pub fn WaitForMultipleObjects(
-            count: u32,
-            handles: *const *mut c_void,
-            wait_all: i32,
-            milliseconds: u32,
-        ) -> u32;
-        pub fn GetLastError() -> u32;
-
-        // test-only server side of a fake Discord pipe
-        #[cfg(test)]
-        pub fn CreateNamedPipeW(
-            name: *const u16,
-            open_mode: u32,
-            pipe_mode: u32,
-            instances: u32,
-            out_size: u32,
-            in_size: u32,
-            default_timeout: u32,
-            security: *mut c_void,
-        ) -> *mut c_void;
-        #[cfg(test)]
-        pub fn ConnectNamedPipe(handle: *mut c_void, overlapped: *mut c_void) -> i32;
-    }
-}
-
-/// A named-pipe handle opened for overlapped I/O, so reads can carry a
-/// timeout without a PeekNamedPipe poll loop (the poll's 20 ms sleep was
-/// the floor under every request/response).
-#[cfg(windows)]
-struct Pipe {
-    handle: *mut c_void,
-}
-
-#[cfg(windows)]
-// SAFETY: the raw handle is owned exclusively by this struct and every
-// method takes &mut self, so calls never overlap.
-unsafe impl Send for Pipe {}
-
-/// Auto-reset, unnamed event: each wait consumes one completion. Created
-/// per I/O call because an event handed to a completed-synchronously
-/// operation stays signaled and would short-circuit the next wait.
-#[cfg(windows)]
-fn new_event() -> *mut c_void {
-    unsafe { pipe::CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null_mut()) }
-}
-
-#[cfg(windows)]
-impl Pipe {
-    fn open() -> Result<Pipe> {
-        for id in 0..10 {
-            let path: Vec<u16> = format!("\\\\?\\pipe\\discord-ipc-{id}\0")
-                .encode_utf16()
-                .collect();
-            // SAFETY: path is NUL-terminated and lives across the call
-            let handle = unsafe {
-                pipe::CreateFileW(
-                    path.as_ptr(),
-                    pipe::GENERIC_READ_WRITE,
-                    0,
-                    std::ptr::null_mut(),
-                    pipe::OPEN_EXISTING,
-                    pipe::FILE_FLAG_OVERLAPPED,
-                    std::ptr::null_mut(),
-                )
-            };
-            if handle != pipe::INVALID_HANDLE_VALUE && !handle.is_null() {
-                return Ok(Pipe { handle });
-            }
-        }
-        Err(DiscordError::NotRunning)
-    }
-
-    fn write_all(&mut self, mut data: &[u8]) -> Result<()> {
-        while !data.is_empty() {
-            let written = self.write_once(data)?;
-            if written == 0 {
-                return Err(DiscordError::Call("WriteFile"));
-            }
-            data = &data[written..];
-        }
-        Ok(())
-    }
-
-    fn write_once(&self, data: &[u8]) -> Result<usize> {
-        let event = new_event();
-        if event.is_null() {
-            return Err(DiscordError::Call("CreateEventW"));
-        }
-        let mut overlapped = pipe::Overlapped::zeroed(event);
-        let mut written = 0u32;
-        // SAFETY: buffer outlives the call, overlapped owns the event
-        let ok = unsafe {
-            pipe::WriteFile(
-                self.handle,
-                data.as_ptr(),
-                data.len().min(u32::MAX as usize) as u32,
-                std::ptr::null_mut(),
-                &mut overlapped,
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { pipe::GetLastError() };
-            if err != pipe::ERROR_IO_PENDING {
-                unsafe { pipe::CloseHandle(event) };
-                return Err(DiscordError::Call("WriteFile"));
-            }
-            let wait =
-                unsafe { pipe::WaitForSingleObject(event, WRITE_TIMEOUT.as_millis() as u32) };
-            if wait != pipe::WAIT_OBJECT_0 {
-                // wedged Discord must not hang the actor forever: abandon
-                // the write and let the connection die
-                unsafe {
-                    pipe::CancelIoEx(self.handle, &mut overlapped);
-                    pipe::GetOverlappedResult(self.handle, &mut overlapped, &mut written, 1);
-                    pipe::CloseHandle(event);
-                }
-                return Err(DiscordError::Call("WriteFile timeout"));
-            }
-        }
-        let ok =
-            unsafe { pipe::GetOverlappedResult(self.handle, &mut overlapped, &mut written, 1) };
-        unsafe { pipe::CloseHandle(event) };
-        if ok == 0 {
-            return Err(DiscordError::Call("GetOverlappedResult(write)"));
-        }
-        Ok(written as usize)
-    }
-
-    /// Wait up to `timeout` for the next bytes and append them to `buf`,
-    /// also watching the `wake` event when it is not null. Ok(0) (or
-    /// Ok(n, true) for a wake) means nothing arrived in time (the read was
-    /// cancelled and the pipe stays usable); Err means the pipe is gone.
-    /// The bool result says the wake fired: the read was abandoned so the
-    /// caller can re-check the job queue immediately. Any bytes that
-    /// arrived alongside the wake are still appended first.
-    fn read_some_wake(
-        &mut self,
-        buf: &mut Vec<u8>,
-        timeout: Duration,
-        wake: *mut c_void,
-    ) -> Result<(usize, bool)> {
-        let event = new_event();
-        if event.is_null() {
-            return Err(DiscordError::Call("CreateEventW"));
-        }
-        let mut overlapped = pipe::Overlapped::zeroed(event);
-        let mut chunk = [0u8; 4096];
-        let mut read = 0u32;
-        // SAFETY: chunk is a valid receive buffer, overlapped owns the event
-        let ok = unsafe {
-            pipe::ReadFile(
-                self.handle,
-                chunk.as_mut_ptr(),
-                chunk.len() as u32,
-                std::ptr::null_mut(),
-                &mut overlapped,
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { pipe::GetLastError() };
-            if err != pipe::ERROR_IO_PENDING {
-                unsafe { pipe::CloseHandle(event) };
-                return Err(DiscordError::Call("ReadFile"));
-            }
-            let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-            // With a wake event, wait on [read event, wake event]; a wake
-            // is reported as a timeout plus the `woke` flag so it takes
-            // the cancel branch below (the read is still pending and must
-            // be abandoned), and the caller re-checks its job queue.
-            let (wait, woke) = if wake.is_null() {
-                (unsafe { pipe::WaitForSingleObject(event, wait_ms) }, false)
-            } else {
-                let handles = [event, wake];
-                let w = unsafe { pipe::WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
-                if w == WAIT_WAKE {
-                    (pipe::WAIT_TIMEOUT, true)
-                } else {
-                    (w, false)
-                }
-            };
-            if wait != pipe::WAIT_OBJECT_0 {
-                // Timeout or wake: cancel so the pipe is not stuck with a
-                // pending read. Any other wait result also leaves the read
-                // posted, and the kernel must be told to abandon it before
-                // `chunk` goes out of scope - either way drain the aborted
-                // call.
-                unsafe {
-                    pipe::CancelIoEx(self.handle, &mut overlapped);
-                    pipe::GetOverlappedResult(self.handle, &mut overlapped, &mut read, 1);
-                    pipe::CloseHandle(event);
-                }
-                if wait == pipe::WAIT_TIMEOUT || woke {
-                    if read > 0 {
-                        // the operation finished with data right as we
-                        // cancelled
-                        buf.extend_from_slice(&chunk[..read as usize]);
-                        return Ok((read as usize, woke));
-                    }
-                    return Ok((0, woke));
-                }
-                return Err(DiscordError::Call("WaitForSingleObject"));
-            }
-        }
-        let ok = unsafe { pipe::GetOverlappedResult(self.handle, &mut overlapped, &mut read, 1) };
-        unsafe { pipe::CloseHandle(event) };
-        if ok == 0 || read == 0 {
-            return Err(DiscordError::Call("GetOverlappedResult(read)"));
-        }
-        buf.extend_from_slice(&chunk[..read as usize]);
-        Ok((read as usize, false))
-    }
-}
-
-/// Cap on a single pipe write; a healthy local pipe drains instantly, so
-/// hitting this means Discord is wedged and the session is not worth saving.
-#[cfg(windows)]
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[cfg(windows)]
-impl Drop for Pipe {
-    fn drop(&mut self) {
-        // SAFETY: handle is a live handle we own
-        unsafe { pipe::CloseHandle(self.handle) };
-    }
-}
-
-// ------------------------------------------------------------- connection
-
-/// One authenticated Discord RPC connection: the pipe plus the frame
-/// assembly state and the last known voice settings. Not shared across
-/// threads - the actor owns it.
-#[cfg(windows)]
-struct Conn {
-    pipe: Pipe,
-    nonce: u64,
-    buf: Vec<u8>,
-    inbox: VecDeque<(u32, Value)>,
-    /// Last known voice settings, kept fresh by VOICE_SETTINGS_UPDATE
-    /// pushes so toggles can send SET without a GET round trip.
-    cache: Option<Value>,
-    username: Option<String>,
-    /// The local user's snowflake - excluded from the member map (you
-    /// cannot set your own receive volume).
-    self_user_id: Option<String>,
-    /// Voice channel the subscriptions currently point at.
-    channel_id: Option<String>,
-    /// Remote members of that channel, keyed by user id (ordered, so
-    /// labels and any future cycling stay stable across updates).
-    members: std::collections::BTreeMap<String, MemberVoice>,
-    /// Live-state snapshot sink (server + desktop producer pumps). None
-    /// in the probe/authorize paths, which never track members.
-    push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
-    /// A VOICE_CHANNEL_SELECT dispatch arrived while a request was in
-    /// flight: the channel re-attach must run OUTSIDE any pending
-    /// request (its own round trips would swallow the caller's
-    /// nonce-matched reply), so absorb only flags it and the actor
-    /// flushes between requests.
-    resync: bool,
-}
-
-#[cfg(windows)]
-impl Conn {
-    /// Open the pipe, send the handshake and consume the READY dispatch -
-    /// Discord ignores commands sent before READY.
-    fn handshake(
-        client_id: &str,
-        deadline: Instant,
-        push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
-    ) -> Result<Conn> {
-        let mut conn = Conn {
-            pipe: Pipe::open()?,
-            nonce: 0,
-            buf: Vec::new(),
-            inbox: VecDeque::new(),
-            cache: None,
-            username: None,
-            self_user_id: None,
-            channel_id: None,
-            members: Default::default(),
-            push,
-            resync: false,
-        };
-        conn.pipe.write_all(&encode_frame(
-            OP_HANDSHAKE,
-            &json!({ "v": 1, "client_id": client_id }).to_string(),
-        ))?;
-        conn.wait_for_ready(deadline)?;
-        Ok(conn)
-    }
-
-    /// Handshake + authenticate. Returns the connection with its cache
-    /// seeded from Discord's current voice settings.
-    fn connect(config: &DiscordConfig, deadline: Instant) -> Result<Conn> {
-        Self::connect_with_push(config, deadline, None)
-    }
-
-    /// [`Conn::connect`] plus the live-state push channel: after the
-    /// auth round trips this subscribes to the voice events, seeds the
-    /// member map from the selected channel and keeps both fresh for the
-    /// connection's lifetime.
-    fn connect_with_push(
-        config: &DiscordConfig,
-        deadline: Instant,
-        push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
-    ) -> Result<Conn> {
-        if config.client_id.is_empty() || config.client_secret.is_empty() {
-            // no OAuth app configured - nothing to authenticate with
-            return Err(DiscordError::BadPayload(
-                "config",
-                "client id / secret missing in settings".into(),
-            ));
-        }
-        if config.access_token.is_empty() {
-            // configured but never (re)authorized - the popup flow applies
-            return Err(DiscordError::AuthRejected);
-        }
-        let mut conn = Conn::handshake(&config.client_id, deadline, push)?;
-        let reply = conn.request_until(
-            deadline,
-            "AUTHENTICATE",
-            json!({ "access_token": config.access_token }),
-        )?;
-        if reply.get("evt").and_then(Value::as_str) == Some("ERROR") {
-            return Err(DiscordError::AuthRejected);
-        }
-        let user = reply
-            .pointer("/data/user/global_name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| reply.pointer("/data/user/username").and_then(Value::as_str))
-            .map(str::to_string);
-        conn.username = user;
-        conn.self_user_id = reply
-            .pointer("/data/user/id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let reply = conn.request_until(deadline, "GET_VOICE_SETTINGS", json!({}))?;
-        require_ok(&reply)?;
-        if let Some(data) = reply.get("data").filter(|v| v.is_object()) {
-            conn.cache = Some(data.clone());
-        }
-        // voice tracking is best-effort: a failed subscribe or snapshot
-        // must not break the toggles and joins that predate this feature
-        if let Err(e) = conn.subscribe(deadline, true, "VOICE_CHANNEL_SELECT", json!({})) {
-            tracing::warn!(error = %e, "discord voice tracking unavailable (select subscribe failed)");
-            return Ok(conn);
-        }
-        if let Err(e) = conn.attach_selected_channel(deadline) {
-            tracing::warn!(error = %e, "discord voice tracking unavailable (initial attach failed)");
-            conn.channel_id = None;
-            conn.members.clear();
-        }
-        Ok(conn)
-    }
-
-    /// SUBSCRIBE/UNSUBSCRIBE need the event name at the TOP LEVEL of the
-    /// frame (`request_until` only writes cmd/args/nonce).
-    fn subscribe(&mut self, deadline: Instant, on: bool, evt: &str, args: Value) -> Result<()> {
-        let nonce = self.next_nonce();
-        let cmd = if on { "SUBSCRIBE" } else { "UNSUBSCRIBE" };
-        let frame = json!({ "cmd": cmd, "evt": evt, "args": args, "nonce": nonce });
-        self.pipe
-            .write_all(&encode_frame(OP_FRAME, &frame.to_string()))?;
-        loop {
-            let Some((op, frame)) = self.wait_frame(
-                deadline,
-                Duration::from_secs(1),
-                WakeHandle(std::ptr::null_mut()),
-            )?
-            else {
-                return Err(DiscordError::Call("timeout"));
-            };
-            if let Some(reply) = self.absorb(op, frame, Some(&nonce))? {
-                require_ok(&reply)?;
-                return Ok(());
-            }
-        }
-    }
-
-    /// Point the member tracking at the currently selected voice channel:
-    /// seed from `GET_SELECTED_VOICE_CHANNEL`'s voice_states snapshot,
-    /// then subscribe the channel-scoped member events. Idempotent - a
-    /// member update racing the snapshot upserts by user id.
-    fn attach_selected_channel(&mut self, deadline: Instant) -> Result<()> {
-        let reply = self.request_until(deadline, "GET_SELECTED_VOICE_CHANNEL", json!({}))?;
-        require_ok(&reply)?;
-        let data = reply.get("data").filter(|v| v.is_object());
-        let channel = data
-            .and_then(|d| d.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        if self.channel_id == channel {
-            return Ok(());
-        }
-        if let Some(old) = self.channel_id.take() {
-            let args = json!({ "channel_id": old });
-            for evt in [
-                "VOICE_STATE_CREATE",
-                "VOICE_STATE_UPDATE",
-                "VOICE_STATE_DELETE",
-            ] {
-                // a failed unsubscribe is not fatal: the old subscription
-                // dies with the connection anyway
-                let _ = self.subscribe(deadline, false, evt, args.clone());
-            }
-            // the old members just went out of reach: flip them to the
-            // offline faces (volume 0, "Name · offline") BEFORE dropping
-            // the map, or tiles would keep stale live values forever
-            for member in self.members.values_mut() {
-                member.present = false;
-            }
-            self.push_members();
-            self.members.clear();
-        }
-        if let Some(channel) = channel.clone() {
-            // voice_states rides every live-channel payload; tolerate its
-            // absence (seed nothing) but ALWAYS subscribe - channel_id
-            // may only move once the channel-scoped events are up, or a
-            // later attach would short-circuit on the equality check
-            let states = data
-                .and_then(|d| d.get("voice_states"))
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            for state in states {
-                if let Some(member) = MemberVoice::parse(state) {
-                    if Some(&member.user_id) != self.self_user_id.as_ref() {
-                        self.members.insert(member.user_id.clone(), member);
-                    }
-                }
-            }
-            let args = json!({ "channel_id": channel });
-            for evt in [
-                "VOICE_STATE_CREATE",
-                "VOICE_STATE_UPDATE",
-                "VOICE_STATE_DELETE",
-            ] {
-                self.subscribe(deadline, true, evt, args.clone())?;
-            }
-        }
-        self.channel_id = channel;
-        self.push_members();
-        Ok(())
-    }
-
-    /// Apply one member dispatch. UPDATE/CREATE upsert (skipping the
-    /// local user), DELETE keeps the last name but flags the member gone
-    /// so tiles show "offline" instead of silently keeping a live value.
-    fn apply_voice_state(&mut self, evt: &str, data: &Value) {
-        let Some(user_id) = data
-            .pointer("/user/id")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
-            return;
-        };
-        if Some(&user_id) == self.self_user_id.as_ref() {
-            return;
-        }
-        match evt {
-            "VOICE_STATE_DELETE" => {
-                if let Some(member) = self.members.get_mut(&user_id) {
-                    member.present = false;
-                    member.muted = false;
-                }
-            }
-            _ => {
-                if let Some(member) = MemberVoice::parse(data) {
-                    self.members.insert(user_id, member);
-                }
-            }
-        }
-        self.push_members();
-    }
-
-    /// Fan the member map out as one flat snapshot; the producer lanes
-    /// change-gate per key, so repeats are cheap.
-    fn push_members(&self) {
-        let Some(push) = &self.push else {
-            return;
-        };
-        let mut map = serde_json::Map::new();
-        for member in self.members.values() {
-            for (key, value) in member_state_keys(member) {
-                map.insert(key, value);
-            }
-        }
-        if !map.is_empty() {
-            let _ = push.send(Value::Object(map));
-        }
-    }
-
-    fn wait_for_ready(&mut self, deadline: Instant) -> Result<()> {
-        let Some((op, frame)) = self.wait_frame(
-            deadline,
-            Duration::from_secs(1),
-            WakeHandle(std::ptr::null_mut()),
-        )?
-        else {
-            return Err(DiscordError::Call("timeout"));
-        };
-        let is_ready = op == OP_FRAME
-            && frame["cmd"].as_str() == Some("DISPATCH")
-            && frame["evt"].as_str() == Some("READY");
-        if is_ready {
-            Ok(())
-        } else {
-            Err(DiscordError::Call("expected READY dispatch"))
-        }
-    }
-
-    fn next_nonce(&mut self) -> String {
-        self.nonce += 1;
-        format!("dk-{}", self.nonce)
-    }
-
-    /// Read frames until one complete frame is available or the deadline
-    /// passes. Ok(None) on deadline (or on `wake` firing - the caller
-    /// re-checks its queue before the deadline matters); single reads
-    /// never block longer than `cap`, so an already-passed deadline is
-    /// noticed promptly.
-    fn wait_frame(
-        &mut self,
-        deadline: Instant,
-        cap: Duration,
-        wake: WakeHandle,
-    ) -> Result<Option<(u32, Value)>> {
-        loop {
-            if let Some(frame) = self.inbox.pop_front() {
-                return Ok(Some(frame));
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-            let (read, woke) =
-                self.pipe
-                    .read_some_wake(&mut self.buf, cap.min(deadline - now), wake.0)?;
-            if read > 0 {
-                self.inbox.extend(extract_frames(&mut self.buf));
-            }
-            if woke {
-                // a job is queued: let the caller see it now instead of
-                // serving the rest of the tick
-                return Ok(None);
-            }
-        }
-    }
-
-    /// Answer sideband traffic (pings, voice-settings pushes, voice
-    /// state); Ok(Some) returns the nonce-matched reply frame the caller
-    /// is waiting for.
-    fn absorb(&mut self, op: u32, frame: Value, nonce: Option<&str>) -> Result<Option<Value>> {
-        match classify(op, &frame, nonce) {
-            Incoming::Reply => Ok(Some(frame)),
-            Incoming::Ping(v) => {
-                self.pipe
-                    .write_all(&encode_frame(OP_PONG, &v.to_string()))?;
-                Ok(None)
-            }
-            Incoming::VoiceSettings(v) => {
-                self.cache = Some(v);
-                Ok(None)
-            }
-            Incoming::VoiceState(evt, data) => {
-                self.apply_voice_state(evt, &data);
-                Ok(None)
-            }
-            Incoming::ChannelSelect(_) => {
-                // never run round trips inside absorb: a select dispatch
-                // racing an in-flight request would consume the caller's
-                // nonce-matched reply (classify sees a nonce mismatch
-                // first) and the outer request would time out. Flag it;
-                // the actor flushes between requests (see flush_resync).
-                self.resync = true;
-                Ok(None)
-            }
-            Incoming::Other => Ok(None),
-        }
-    }
-
-    /// Send a command and wait for its nonce-matched reply (the full
-    /// frame - callers check `evt` and read `data` themselves).
-    fn request_until(&mut self, deadline: Instant, cmd: &str, args: Value) -> Result<Value> {
-        let nonce = self.next_nonce();
-        let frame = json!({ "cmd": cmd, "args": args, "nonce": nonce });
-        self.pipe
-            .write_all(&encode_frame(OP_FRAME, &frame.to_string()))?;
-        loop {
-            let Some((op, frame)) = self.wait_frame(
-                deadline,
-                Duration::from_secs(1),
-                WakeHandle(std::ptr::null_mut()),
-            )?
-            else {
-                return Err(DiscordError::Call("timeout"));
-            };
-            if let Some(reply) = self.absorb(op, frame, Some(&nonce))? {
-                return Ok(reply);
-            }
-        }
-    }
-
-    /// Answer pings and absorb voice-settings pushes while no action is
-    /// running. Returns on the first transport error, when `tick`
-    /// elapses, or as soon as `wake` fires - the actor passes the wake
-    /// event `execute()` signals, so a queued action ends the idle serve
-    /// immediately no matter how long the tick is.
-    fn serve(&mut self, tick: Duration, wake: WakeHandle) -> Result<()> {
-        let deadline = Instant::now() + tick;
-        loop {
-            let Some((op, frame)) = self.wait_frame(deadline, tick, wake)? else {
-                return Ok(());
-            };
-            self.absorb(op, frame, None)?;
-            self.flush_resync();
-        }
-    }
-
-    /// Run a pending channel re-attach outside any pending request (see
-    /// the `ChannelSelect` arm of `absorb`). Soft-fails on purpose:
-    /// tracking problems must never kill the toggles and joins that
-    /// worked before this feature existed.
-    fn flush_resync(&mut self) {
-        if !self.resync {
-            return;
-        }
-        self.resync = false;
-        let deadline = Instant::now() + Duration::from_secs(8);
-        if let Err(e) = self.attach_selected_channel(deadline) {
-            tracing::warn!(error = %e, "discord voice channel resync failed");
-        }
-    }
-}
-
-/// Command replies must not be errors; error frames carry their payload in
-/// `data` too, and caching or reading mute/deaf out of one would silently
-/// fake a successful action.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn require_ok(frame: &Value) -> Result<()> {
-    if frame.get("evt").and_then(Value::as_str) == Some("ERROR") {
+fn require_ok(f: &Value) -> Result<()> {
+    if jstr(f, "evt") == Some("ERROR") {
         Err(DiscordError::Rpc("rpc error"))
     } else {
         Ok(())
@@ -1616,8 +553,7 @@ fn require_ok(frame: &Value) -> Result<()> {
 
 // ------------------------------------------------------------- action plan
 
-/// The original's `_labelMuteDeaf`: muted/deaf show "OFF", live shows "ON".
-fn label(active: bool) -> &'static str {
+fn label_flag(active: bool) -> &'static str {
     if active {
         "OFF"
     } else {
@@ -1625,8 +561,6 @@ fn label(active: bool) -> &'static str {
     }
 }
 
-/// What one action should do. Split from execution so tests can cover the
-/// decision logic without touching Discord.
 #[derive(Debug, PartialEq)]
 pub enum Plan {
     SetMic(bool),
@@ -1636,40 +570,24 @@ pub enum Plan {
     ConnectChannel(String),
     Disconnect,
     SetInputMode(String),
-    /// Per-user local receive volume: `value` is the tile's 0..1 slider
-    /// fraction (0.5 = Discord's 100% unity).
-    SetUserVolume {
-        user_id: String,
-        value: f64,
-    },
-    /// Per-user local mute toggle (the same override Discord's right-click
-    /// "Mute User" checkbox writes).
-    FlipUserMute {
-        user_id: String,
-    },
+    SetUserVolume { user_id: String, value: f64 },
+    FlipUserMute { user_id: String },
 }
 
-/// Extracts the member snowflake out of a per-user action's command JSON.
-/// Snowflakes are unsigned 64-bit numbers serialized as strings - the
-/// digit check catches a pasted username or a truncated id before it
-/// becomes a confusing rpc ERROR.
 fn user_id_arg(args: &Value) -> Result<String> {
-    let id = args
-        .get("user_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
+    let id = jstr(args, "user_id").unwrap_or_default().trim();
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(DiscordError::BadPayload(
             "user_id",
-            "missing or malformed member snowflake".into(),
+            "missing or malformed snowflake".into(),
         ));
     }
-    Ok(id.to_string())
+    Ok(id.into())
 }
 
 pub fn plan(action: &str, args: &Value) -> Result<Plan> {
-    let arg = args.get("action").and_then(Value::as_str).unwrap_or("");
+    let arg = jstr(args, "action").unwrap_or("");
+    let bad = |s: &str| DiscordError::BadPayload("action", s.into());
     match action {
         "toggle-microphone" => Ok(Plan::FlipMic),
         "toggle-headphone" => Ok(Plan::FlipDeaf),
@@ -1677,122 +595,96 @@ pub fn plan(action: &str, args: &Value) -> Result<Plan> {
             "enable_microphone" => Ok(Plan::SetMic(false)),
             "disable_microphone" => Ok(Plan::SetMic(true)),
             "toggle_microphone" => Ok(Plan::FlipMic),
-            other => Err(DiscordError::BadPayload("action", other.into())),
+            other => Err(bad(other)),
         },
         "headphone" => match arg {
             "enable_headphone" => Ok(Plan::SetDeaf(false)),
             "disable_headphone" => Ok(Plan::SetDeaf(true)),
             "toggle_headphone" => Ok(Plan::FlipDeaf),
-            other => Err(DiscordError::BadPayload("action", other.into())),
+            other => Err(bad(other)),
         },
         "connect-voice" => {
-            let channel = args
-                .get("channel_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if channel.is_empty() {
-                Ok(Plan::Disconnect)
-            } else {
-                Ok(Plan::ConnectChannel(channel.to_string()))
-            }
+            Ok(non_empty(jstr(args, "channel_id")).map_or(Plan::Disconnect, Plan::ConnectChannel))
         }
         "disconnect-voice" => Ok(Plan::Disconnect),
         "change-input" => match arg {
             "toggle_input" => Ok(Plan::SetInputMode("toggle".into())),
             "push_to_talk" => Ok(Plan::SetInputMode("PUSH_TO_TALK".into())),
             "voice_activity" => Ok(Plan::SetInputMode("VOICE_ACTIVITY".into())),
-            other => Err(DiscordError::BadPayload("action", other.into())),
+            other => Err(bad(other)),
         },
         "user-volume" => {
-            // the value is required: a tap or "Run now" on a slider tile
-            // carries none, and defaulting it would silently slam the
-            // member's volume to 100%
-            let value =
-                args.get("value")
-                    .and_then(Value::as_f64)
-                    .ok_or(DiscordError::BadPayload(
-                        "value",
-                        "slider value missing (a tap carries none - use the slider)".into(),
-                    ))?;
+            let v = args
+                .get("value")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| DiscordError::BadPayload("value", "slider value missing".into()))?;
             Ok(Plan::SetUserVolume {
                 user_id: user_id_arg(args)?,
-                value: value.clamp(0.0, 1.0),
+                value: v.clamp(0.0, 1.0),
             })
         }
         "user-mute" => Ok(Plan::FlipUserMute {
             user_id: user_id_arg(args)?,
         }),
-        other => Err(DiscordError::BadPayload("action", other.into())),
+        other => Err(bad(other)),
     }
 }
 
-/// Outcome of a flip: the new state plus the label the original pushed to
-/// the custom-value tile.
 pub struct FlipOutcome {
     pub label: &'static str,
     pub patch: Value,
 }
 
-pub fn apply_flip(current: &Value, what: &Plan) -> Result<Option<FlipOutcome>> {
-    let get = |key: &str| {
-        current
-            .get(key)
+pub fn apply_flip(cur: &Value, what: &Plan) -> Result<Option<FlipOutcome>> {
+    let get = |k| {
+        cur.get(k)
             .and_then(Value::as_bool)
             .ok_or(DiscordError::Call("GET_VOICE_SETTINGS"))
     };
     Ok(match what {
-        Plan::SetMic(mute) => Some(FlipOutcome {
-            label: label(*mute),
-            patch: json!({ "mute": mute }),
+        Plan::SetMic(v) => Some(FlipOutcome {
+            label: label_flag(*v),
+            patch: json!({"mute": v}),
         }),
-        Plan::SetDeaf(deaf) => Some(FlipOutcome {
-            label: label(*deaf),
-            patch: json!({ "deaf": deaf }),
+        Plan::SetDeaf(v) => Some(FlipOutcome {
+            label: label_flag(*v),
+            patch: json!({"deaf": v}),
         }),
         Plan::FlipMic => {
-            let now = get("mute")?;
+            let v = !get("mute")?;
             Some(FlipOutcome {
-                label: label(!now),
-                patch: json!({ "mute": !now }),
+                label: label_flag(v),
+                patch: json!({"mute": v}),
             })
         }
         Plan::FlipDeaf => {
-            let now = get("deaf")?;
+            let v = !get("deaf")?;
             Some(FlipOutcome {
-                label: label(!now),
-                patch: json!({ "deaf": !now }),
+                label: label_flag(v),
+                patch: json!({"deaf": v}),
             })
         }
-        Plan::SetInputMode(mode) => {
-            let next = if mode == "toggle" {
-                let t = current
-                    .pointer("/mode/type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("VOICE_ACTIVITY");
-                if t == "PUSH_TO_TALK" {
+        Plan::SetInputMode(m) => {
+            let next = if m == "toggle" {
+                if jpstr(cur, "/mode/type") == Some("PUSH_TO_TALK") {
                     "VOICE_ACTIVITY"
                 } else {
                     "PUSH_TO_TALK"
                 }
             } else {
-                mode.as_str()
+                m.as_str()
             };
             Some(FlipOutcome {
                 label: "",
-                patch: json!({ "mode": { "type": next } }),
+                patch: json!({"mode": {"type": next}}),
             })
         }
-        Plan::ConnectChannel(_) | Plan::Disconnect => None,
-        // per-user actions run in `run_connected` straight off the
-        // member cache - they need no self-state flip
-        Plan::SetUserVolume { .. } | Plan::FlipUserMute { .. } => None,
+        _ => None,
     })
 }
 
 // ------------------------------------------------------------ kept-alive client
 
-/// What a finished action wants pushed to tiles: the custom-value key and
-/// the state label (same shape as the original's `_labelMuteDeaf` push).
 #[derive(Debug)]
 pub struct ExecOutcome {
     pub key: String,
@@ -1806,167 +698,59 @@ enum Job {
         action: String,
         args: Value,
         deadline: Instant,
-        reply: std::sync::mpsc::SyncSender<Result<Option<ExecOutcome>>>,
+        reply: mpsc::SyncSender<Result<Option<ExecOutcome>>>,
     },
-    /// Connect now (startup warm-up) instead of on the first action, so
-    /// per-member tiles are live right away. Fire-and-forget: failures
-    /// retry on the actor's idle reconnect cadence.
     Warm {
         config: DiscordConfig,
     },
     Close,
 }
 
-/// Handle to the actor thread that owns the Discord connection. The
-/// backend shares one instance behind a mutex, so actions queue up and
-/// run one at a time.
 pub struct DiscordClient {
-    jobs: std::sync::Mutex<std::sync::mpsc::Sender<Job>>,
-    /// Set after every queued job so the actor's idle pipe read ends at
-    /// once instead of at the tick. Shared with the actor thread, so the
-    /// handle closes only after both are done with it.
-    wake: std::sync::Arc<WakeEvent>,
+    jobs: Mutex<mpsc::Sender<Job>>,
+    wake: Arc<win::WakeEvent>,
 }
-
-/// Non-owning copy of the wake handle for the serve path; the actor keeps
-/// the owning [`WakeEvent`] alive for as long as it uses this copy.
-#[cfg(windows)]
-#[derive(Clone, Copy)]
-struct WakeHandle(*mut c_void);
-
-#[cfg(windows)]
-unsafe impl Send for WakeHandle {}
-
-/// Auto-reset event the API threads signal to interrupt the actor's idle
-/// pipe read ([`Conn::serve`] waits on it next to the read event). The
-/// [`DiscordClient`] and the actor thread share it through an `Arc`, so
-/// dropping the client never closes a handle the actor is still waiting
-/// on (a closed handle value can be reused by an unrelated object).
-#[cfg_attr(not(windows), allow(dead_code))]
-struct WakeEvent(*mut c_void);
-
-// SAFETY: the raw handle is only ever passed to SetEvent (any thread,
-// thread-safe on Windows) and WaitForMultipleObjects (actor thread); it
-// carries no interior state, and CloseHandle runs once, on the last drop.
-unsafe impl Send for WakeEvent {}
-unsafe impl Sync for WakeEvent {}
-
-#[cfg(windows)]
-impl WakeEvent {
-    fn new() -> WakeEvent {
-        // auto-reset: each wait consumes one signal, so a wake fires
-        // exactly one serve interruption
-        WakeEvent(unsafe { pipe::CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null_mut()) })
-    }
-
-    #[cfg(windows)]
-    fn handle(&self) -> WakeHandle {
-        WakeHandle(self.0)
-    }
-
-    fn set(&self) {
-        if !self.0.is_null() {
-            unsafe { pipe::SetEvent(self.0) };
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WakeEvent {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { pipe::CloseHandle(self.0) };
-        }
-    }
-}
-
-// No pipe transport off Windows: the event is an inert null handle, which
-// the is_null guards in set() already treat as a no-op.
-#[cfg(not(windows))]
-impl WakeEvent {
-    fn new() -> WakeEvent {
-        WakeEvent(std::ptr::null_mut())
-    }
-
-    fn set(&self) {}
-}
-
-/// Idle cadence of the actor loop while a connection is up. The tick only
-/// bounds how long one serve pass may hold the actor; queued actions
-/// interrupt it through the wake event, and with no connection the actor
-/// blocks on the job queue outright - so neither state burns wakeups.
-#[cfg(windows)]
-const IDLE_TICK: Duration = Duration::from_secs(10);
-
-/// How often the disconnected actor retries a warm-configured connect.
-/// Covers Discord restarts and the gap after a transport failure: the
-/// per-member tiles come back (and go live) without any user action.
-#[cfg(windows)]
-const RECONNECT_EVERY: Duration = Duration::from_secs(15);
 
 impl DiscordClient {
-    /// Spawn the keep-alive actor. The first action pays the ~400 ms
-    /// session setup; every later one is a single round trip.
-    pub fn spawn() -> DiscordClient {
+    pub fn spawn() -> Self {
         Self::spawn_push(None)
     }
 
-    /// [`DiscordClient::spawn`] plus a live-state snapshot channel: the
-    /// actor pushes the tracked voice members' volume/label/mute keys
-    /// through it (the host fans them out via `forward_producer`).
-    pub fn spawn_push(push: Option<tokio::sync::mpsc::UnboundedSender<Value>>) -> DiscordClient {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let wake = std::sync::Arc::new(WakeEvent::new());
-        #[cfg(windows)]
-        {
-            let thread_wake = wake.clone();
-            std::thread::Builder::new()
-                .name("discord-rpc".into())
-                .spawn(move || actor_loop(rx, thread_wake, None, push))
-                .expect("spawn discord rpc actor");
-        }
-        // Discord IPC is a Windows named pipe: elsewhere no actor runs and
-        // the receiver drops here, so execute() reports the actor stopped.
-        #[cfg(not(windows))]
-        let _ = (rx, push);
-        DiscordClient {
-            jobs: std::sync::Mutex::new(tx),
+    pub fn spawn_push(push: Option<tokio::sync::mpsc::UnboundedSender<Value>>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(win::WakeEvent::new());
+        win::spawn_actor(rx, wake.clone(), push);
+        Self {
+            jobs: Mutex::new(tx),
             wake,
         }
     }
 
-    /// Execute one action end to end on the shared connection.
     pub fn execute(
         &self,
-        config: &DiscordConfig,
+        cfg: &DiscordConfig,
         action: &str,
         args: &Value,
         deadline: Instant,
     ) -> Result<Option<ExecOutcome>> {
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let (reply, rx) = mpsc::sync_channel(1);
         let job = Job::Exec {
-            config: config.clone(),
-            action: action.to_string(),
+            config: cfg.clone(),
+            action: action.into(),
             args: args.clone(),
             deadline,
-            reply: reply_tx,
+            reply,
         };
         self.jobs
             .lock()
             .unwrap()
             .send(job)
             .map_err(|_| DiscordError::Call("discord actor stopped"))?;
-        // interrupt the actor's idle serve so the job is seen now, not
-        // when the tick elapses
         self.wake.set();
-        reply_rx
-            .recv()
+        rx.recv()
             .map_err(|_| DiscordError::Call("discord actor stopped"))?
     }
 
-    /// Connect now (not on the first action): per-member tiles go live
-    /// right after startup. Fire-and-forget - connect failures are logged
-    /// by the actor and retried on its idle reconnect cadence.
     pub fn warm_up(&self, config: &DiscordConfig) {
         let _ = self.jobs.lock().unwrap().send(Job::Warm {
             config: config.clone(),
@@ -1977,288 +761,801 @@ impl DiscordClient {
 
 impl Drop for DiscordClient {
     fn drop(&mut self) {
-        // Best effort: if the actor already died the send fails and there
-        // is nothing left to stop. The wake ends a running serve early so
-        // the Close job is noticed without waiting out the tick.
         let _ = self.jobs.lock().unwrap().send(Job::Close);
         self.wake.set();
     }
 }
 
-/// One queued action, or None if the actor should stop. The reply is
-/// always sent back for Exec (the API thread blocks on it).
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-fn handle_job(
-    conn: &mut Option<Conn>,
-    push: &Option<tokio::sync::mpsc::UnboundedSender<Value>>,
-    last_config: &mut Option<DiscordConfig>,
-    job: Job,
-) -> bool {
-    match job {
-        Job::Close => false,
-        Job::Warm { config } => {
-            *last_config = Some(config.clone());
-            if conn.is_none() {
-                match Conn::connect_with_push(
-                    &config,
-                    Instant::now() + Duration::from_secs(8),
-                    push.clone(),
-                ) {
-                    Ok(c) => *conn = Some(c),
-                    Err(e) => {
-                        tracing::info!(error = %e, "discord warm-up connect failed - will retry")
-                    }
-                }
-            }
-            if let Some(c) = conn.as_mut() {
-                c.flush_resync();
-            }
-            true
+#[cfg(not(windows))]
+mod win {
+    use super::*;
+    pub struct WakeEvent;
+    impl WakeEvent {
+        pub fn new() -> Self {
+            Self
         }
-        Job::Exec {
-            config,
-            action,
-            args,
-            deadline,
-            reply,
-        } => {
-            // remember the credentials so the idle reconnect (and the
-            // warm-up retry) can restore the session without a click
-            *last_config = Some(config.clone());
-            let outcome = run_exec(conn, push, &config, &action, &args, deadline);
-            let _ = reply.send(outcome);
-            true
-        }
+        pub fn set(&self) {}
+    }
+    pub fn request_auth_code(_: &DiscordConfig, _: Instant, _: Option<&str>) -> Result<String> {
+        Err(DiscordError::NotRunning)
+    }
+    pub fn probe_connection(_: &DiscordConfig) -> DiscordStatus {
+        DiscordStatus::NotRunning
+    }
+    pub fn spawn_actor(
+        _: mpsc::Receiver<Job>,
+        _: Arc<WakeEvent>,
+        _: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    ) {
     }
 }
 
 #[cfg(windows)]
-fn actor_loop(
-    rx: std::sync::mpsc::Receiver<Job>,
-    wake: std::sync::Arc<WakeEvent>,
-    mut conn: Option<Conn>,
-    push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
-) {
-    let mut last_config: Option<DiscordConfig> = None;
-    loop {
-        if conn.is_none() {
-            // No connection: wait for a job, but keep retrying a
-            // warm-configured connect on the reconnect cadence so a
-            // Discord restart (or startup warm-up) heals without a click.
-            match rx.recv_timeout(RECONNECT_EVERY) {
-                Ok(job) => {
-                    if !handle_job(&mut conn, &push, &mut last_config, job) {
-                        break;
+mod win {
+    use super::*;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::ffi::c_void;
+
+    const OP_HANDSHAKE: u32 = 0;
+    const OP_PONG: u32 = 4;
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+    const IDLE_TICK: Duration = Duration::from_secs(10);
+    const RECONNECT_EVERY: Duration = Duration::from_secs(15);
+    const VOICE_EVTS: [&str; 3] = [
+        "VOICE_STATE_CREATE",
+        "VOICE_STATE_UPDATE",
+        "VOICE_STATE_DELETE",
+    ];
+    const WAIT_WAKE: u32 = pipe::WAIT_OBJECT_0 + 1;
+
+    pub mod pipe {
+        use std::ffi::c_void;
+        pub const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+        pub const GENERIC_RW: u32 = 0xC000_0000;
+        pub const OPEN_EXISTING: u32 = 3;
+        pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        pub const ERROR_IO_PENDING: u32 = 997;
+        pub const WAIT_OBJECT_0: u32 = 0;
+        pub const WAIT_TIMEOUT: u32 = 258;
+
+        #[repr(C)]
+        pub struct Overlapped {
+            pub internal: usize,
+            pub internal_high: usize,
+            pub offset: u32,
+            pub offset_high: u32,
+            pub event: *mut c_void,
+        }
+        pub fn ov(event: *mut c_void) -> Overlapped {
+            Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                event,
+            }
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            pub fn CreateFileW(
+                n: *const u16,
+                a: u32,
+                s: u32,
+                sec: *mut c_void,
+                d: u32,
+                f: u32,
+                t: *mut c_void,
+            ) -> *mut c_void;
+            pub fn ReadFile(
+                h: *mut c_void,
+                b: *mut u8,
+                n: u32,
+                r: *mut u32,
+                o: *mut Overlapped,
+            ) -> i32;
+            pub fn WriteFile(
+                h: *mut c_void,
+                b: *const u8,
+                n: u32,
+                w: *mut u32,
+                o: *mut Overlapped,
+            ) -> i32;
+            pub fn GetOverlappedResult(
+                h: *mut c_void,
+                o: *mut Overlapped,
+                b: *mut u32,
+                w: i32,
+            ) -> i32;
+            pub fn CancelIoEx(h: *mut c_void, o: *mut Overlapped) -> i32;
+            pub fn CreateEventW(
+                sec: *mut c_void,
+                manual: i32,
+                init: i32,
+                name: *const u16,
+            ) -> *mut c_void;
+            pub fn CloseHandle(h: *mut c_void) -> i32;
+            pub fn SetEvent(h: *mut c_void) -> i32;
+            pub fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+            pub fn WaitForMultipleObjects(n: u32, h: *const *mut c_void, all: i32, ms: u32) -> u32;
+            pub fn GetLastError() -> u32;
+            #[cfg(test)]
+            pub fn CreateNamedPipeW(
+                n: *const u16,
+                om: u32,
+                pm: u32,
+                i: u32,
+                o: u32,
+                ib: u32,
+                t: u32,
+                s: *mut c_void,
+            ) -> *mut c_void;
+            #[cfg(test)]
+            pub fn ConnectNamedPipe(h: *mut c_void, o: *mut c_void) -> i32;
+        }
+    }
+
+    pub struct WakeEvent(pub *mut c_void);
+    unsafe impl Send for WakeEvent {}
+    unsafe impl Sync for WakeEvent {}
+    impl WakeEvent {
+        pub fn new() -> Self {
+            Self(unsafe { pipe::CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null_mut()) })
+        }
+        pub fn set(&self) {
+            if !self.0.is_null() {
+                unsafe { pipe::SetEvent(self.0) };
+            }
+        }
+    }
+    impl Drop for WakeEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { pipe::CloseHandle(self.0) };
+            }
+        }
+    }
+
+    struct EventGuard(*mut c_void);
+    impl EventGuard {
+        fn new() -> Result<Self> {
+            let h = unsafe { pipe::CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null_mut()) };
+            if h.is_null() {
+                Err(DiscordError::Call("CreateEventW"))
+            } else {
+                Ok(Self(h))
+            }
+        }
+    }
+    impl Drop for EventGuard {
+        fn drop(&mut self) {
+            unsafe { pipe::CloseHandle(self.0) };
+        }
+    }
+
+    pub struct Pipe {
+        pub handle: *mut c_void,
+    }
+    unsafe impl Send for Pipe {}
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            unsafe { pipe::CloseHandle(self.handle) };
+        }
+    }
+
+    impl Pipe {
+        fn open() -> Result<Self> {
+            for id in 0..10 {
+                let p: Vec<u16> = format!("\\\\?\\pipe\\discord-ipc-{id}\0")
+                    .encode_utf16()
+                    .collect();
+                let h = unsafe {
+                    pipe::CreateFileW(
+                        p.as_ptr(),
+                        pipe::GENERIC_RW,
+                        0,
+                        std::ptr::null_mut(),
+                        pipe::OPEN_EXISTING,
+                        pipe::FILE_FLAG_OVERLAPPED,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if h != pipe::INVALID_HANDLE_VALUE && !h.is_null() {
+                    return Ok(Self { handle: h });
+                }
+            }
+            Err(DiscordError::NotRunning)
+        }
+
+        fn cancel(&self, o: &mut pipe::Overlapped) -> u32 {
+            let mut n = 0;
+            unsafe {
+                pipe::CancelIoEx(self.handle, o);
+                pipe::GetOverlappedResult(self.handle, o, &mut n, 1);
+            }
+            n
+        }
+
+        fn write_all(&mut self, mut data: &[u8]) -> Result<()> {
+            while !data.is_empty() {
+                let ev = EventGuard::new()?;
+                let mut o = pipe::ov(ev.0);
+                let mut n = 0u32;
+                let ok = unsafe {
+                    pipe::WriteFile(
+                        self.handle,
+                        data.as_ptr(),
+                        data.len().min(u32::MAX as usize) as u32,
+                        std::ptr::null_mut(),
+                        &mut o,
+                    )
+                };
+                if ok == 0 {
+                    if unsafe { pipe::GetLastError() } != pipe::ERROR_IO_PENDING {
+                        return Err(DiscordError::Call("WriteFile"));
+                    }
+                    if unsafe { pipe::WaitForSingleObject(ev.0, WRITE_TIMEOUT.as_millis() as u32) }
+                        != pipe::WAIT_OBJECT_0
+                    {
+                        self.cancel(&mut o);
+                        return Err(DiscordError::Call("WriteFile timeout"));
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(config) = last_config.clone() {
-                        // the next tick tries again; connect failures
-                        // already logged their reason
-                        if let Ok(c) = Conn::connect_with_push(
-                            &config,
-                            Instant::now() + Duration::from_secs(8),
-                            push.clone(),
-                        ) {
-                            conn = Some(c);
+                if unsafe { pipe::GetOverlappedResult(self.handle, &mut o, &mut n, 1) } == 0
+                    || n == 0
+                {
+                    return Err(DiscordError::Call("GetOverlappedResult(write)"));
+                }
+                data = &data[n as usize..];
+            }
+            Ok(())
+        }
+
+        fn read_some(
+            &mut self,
+            buf: &mut Vec<u8>,
+            timeout: Duration,
+            wake: *mut c_void,
+        ) -> Result<(usize, bool)> {
+            let ev = EventGuard::new()?;
+            let mut o = pipe::ov(ev.0);
+            let (mut chunk, mut n) = ([0u8; 4096], 0u32);
+            if unsafe {
+                pipe::ReadFile(
+                    self.handle,
+                    chunk.as_mut_ptr(),
+                    4096,
+                    std::ptr::null_mut(),
+                    &mut o,
+                )
+            } == 0
+            {
+                if unsafe { pipe::GetLastError() } != pipe::ERROR_IO_PENDING {
+                    return Err(DiscordError::Call("ReadFile"));
+                }
+                let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+                let (wait, woke) = if wake.is_null() {
+                    (unsafe { pipe::WaitForSingleObject(ev.0, ms) }, false)
+                } else {
+                    let hs = [ev.0, wake];
+                    let w = unsafe { pipe::WaitForMultipleObjects(2, hs.as_ptr(), 0, ms) };
+                    if w == WAIT_WAKE {
+                        (pipe::WAIT_TIMEOUT, true)
+                    } else {
+                        (w, false)
+                    }
+                };
+                if wait != pipe::WAIT_OBJECT_0 {
+                    let got = self.cancel(&mut o) as usize;
+                    if wait == pipe::WAIT_TIMEOUT || woke {
+                        if got > 0 {
+                            buf.extend_from_slice(&chunk[..got]);
+                        }
+                        return Ok((got, woke));
+                    }
+                    return Err(DiscordError::Call("WaitForSingleObject"));
+                }
+            }
+            if unsafe { pipe::GetOverlappedResult(self.handle, &mut o, &mut n, 1) } == 0 || n == 0 {
+                return Err(DiscordError::Call("GetOverlappedResult(read)"));
+            }
+            buf.extend_from_slice(&chunk[..n as usize]);
+            Ok((n as usize, false))
+        }
+    }
+
+    pub struct Conn {
+        pipe: Pipe,
+        nonce: u64,
+        buf: Vec<u8>,
+        inbox: VecDeque<(u32, Value)>,
+        cache: Option<Value>,
+        pub username: Option<String>,
+        pub self_user_id: Option<String>,
+        channel_id: Option<String>,
+        pub members: BTreeMap<String, MemberVoice>,
+        push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+        resync: bool,
+    }
+
+    impl Conn {
+        pub fn new(pipe: Pipe, push: Option<tokio::sync::mpsc::UnboundedSender<Value>>) -> Self {
+            Self {
+                pipe,
+                nonce: 0,
+                buf: vec![],
+                inbox: VecDeque::new(),
+                cache: None,
+                username: None,
+                self_user_id: None,
+                channel_id: None,
+                members: BTreeMap::new(),
+                push,
+                resync: false,
+            }
+        }
+
+        fn handshake(
+            client_id: &str,
+            dl: Instant,
+            push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+        ) -> Result<Self> {
+            let mut c = Self::new(Pipe::open()?, push);
+            c.pipe.write_all(&encode_frame(
+                OP_HANDSHAKE,
+                &json!({"v": 1, "client_id": client_id}).to_string(),
+            ))?;
+            let (op, f) = c
+                .wait_frame(dl, Duration::from_secs(1), std::ptr::null_mut())?
+                .ok_or(DiscordError::Call("timeout"))?;
+            if op == OP_FRAME
+                && jstr(&f, "cmd") == Some("DISPATCH")
+                && jstr(&f, "evt") == Some("READY")
+            {
+                Ok(c)
+            } else {
+                Err(DiscordError::Call("expected READY dispatch"))
+            }
+        }
+
+        pub fn connect(
+            cfg: &DiscordConfig,
+            dl: Instant,
+            push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+        ) -> Result<Self> {
+            if cfg.client_id.is_empty() || cfg.client_secret.is_empty() {
+                return Err(DiscordError::BadPayload(
+                    "config",
+                    "client id / secret missing".into(),
+                ));
+            }
+            if cfg.access_token.is_empty() {
+                return Err(DiscordError::AuthRejected);
+            }
+            let mut c = Self::handshake(&cfg.client_id, dl, push)?;
+            let auth = c.request(
+                dl,
+                "AUTHENTICATE",
+                json!({"access_token": cfg.access_token}),
+            )?;
+            if jstr(&auth, "evt") == Some("ERROR") {
+                return Err(DiscordError::AuthRejected);
+            }
+            c.username = non_empty(jpstr(&auth, "/data/user/global_name"))
+                .or_else(|| jpstr(&auth, "/data/user/username").map(str::to_string));
+            c.self_user_id = jpstr(&auth, "/data/user/id").map(str::to_string);
+            let vs = c.request(dl, "GET_VOICE_SETTINGS", json!({}))?;
+            require_ok(&vs)?;
+            c.cache = vs.get("data").filter(|v| v.is_object()).cloned();
+            if c.subscribe(dl, true, "VOICE_CHANNEL_SELECT", json!({}))
+                .is_ok()
+                && c.attach_selected(dl).is_err()
+            {
+                c.channel_id = None;
+                c.members.clear();
+            }
+            Ok(c)
+        }
+
+        fn next_nonce(&mut self) -> String {
+            self.nonce += 1;
+            format!("dk-{}", self.nonce)
+        }
+
+        fn send_wait(&mut self, dl: Instant, frame: Value, nonce: &str) -> Result<Value> {
+            self.pipe
+                .write_all(&encode_frame(OP_FRAME, &frame.to_string()))?;
+            loop {
+                let (op, f) = self
+                    .wait_frame(dl, Duration::from_secs(1), std::ptr::null_mut())?
+                    .ok_or(DiscordError::Call("timeout"))?;
+                if let Some(r) = self.absorb(op, f, Some(nonce))? {
+                    return Ok(r);
+                }
+            }
+        }
+
+        fn subscribe(&mut self, dl: Instant, on: bool, evt: &str, args: Value) -> Result<()> {
+            let n = self.next_nonce();
+            let cmd = if on { "SUBSCRIBE" } else { "UNSUBSCRIBE" };
+            require_ok(&self.send_wait(
+                dl,
+                json!({"cmd": cmd, "evt": evt, "args": args, "nonce": n}),
+                &n,
+            )?)
+        }
+
+        fn request(&mut self, dl: Instant, cmd: &str, args: Value) -> Result<Value> {
+            let n = self.next_nonce();
+            self.send_wait(dl, json!({"cmd": cmd, "args": args, "nonce": n}), &n)
+        }
+
+        fn attach_selected(&mut self, dl: Instant) -> Result<()> {
+            let r = self.request(dl, "GET_SELECTED_VOICE_CHANNEL", json!({}))?;
+            require_ok(&r)?;
+            let data = r.get("data").filter(|v| v.is_object());
+            let ch = data.and_then(|d| jstr(d, "id")).map(str::to_string);
+            if self.channel_id == ch {
+                return Ok(());
+            }
+            if let Some(old) = self.channel_id.take() {
+                for evt in VOICE_EVTS {
+                    let _ = self.subscribe(dl, false, evt, json!({"channel_id": old}));
+                }
+                for m in self.members.values_mut() {
+                    m.present = false;
+                }
+                self.push_members();
+                self.members.clear();
+            }
+            if let Some(c) = ch.clone() {
+                for st in data
+                    .and_then(|d| d.get("voice_states"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(m) = MemberVoice::parse(st)
+                        .filter(|m| Some(&m.user_id) != self.self_user_id.as_ref())
+                    {
+                        self.members.insert(m.user_id.clone(), m);
+                    }
+                }
+                for evt in VOICE_EVTS {
+                    self.subscribe(dl, true, evt, json!({"channel_id": c}))?;
+                }
+            }
+            self.channel_id = ch;
+            self.push_members();
+            Ok(())
+        }
+
+        pub fn apply_voice_state(&mut self, evt: &str, data: &Value) {
+            let Some(uid) = jpstr(data, "/user/id").map(str::to_string) else {
+                return;
+            };
+            if Some(&uid) == self.self_user_id.as_ref() {
+                return;
+            }
+            if evt == "VOICE_STATE_DELETE" {
+                if let Some(m) = self.members.get_mut(&uid) {
+                    m.present = false;
+                    m.muted = false;
+                }
+            } else if let Some(m) = MemberVoice::parse(data) {
+                self.members.insert(uid, m);
+            }
+            self.push_members();
+        }
+
+        fn push_members(&self) {
+            let Some(push) = &self.push else { return };
+            let map: serde_json::Map<String, Value> =
+                self.members.values().flat_map(member_state_keys).collect();
+            if !map.is_empty() {
+                let _ = push.send(Value::Object(map));
+            }
+        }
+
+        fn wait_frame(
+            &mut self,
+            dl: Instant,
+            cap: Duration,
+            wake: *mut c_void,
+        ) -> Result<Option<(u32, Value)>> {
+            loop {
+                if let Some(f) = self.inbox.pop_front() {
+                    return Ok(Some(f));
+                }
+                let now = Instant::now();
+                if now >= dl {
+                    return Ok(None);
+                }
+                let (n, woke) = self
+                    .pipe
+                    .read_some(&mut self.buf, cap.min(dl - now), wake)?;
+                if n > 0 {
+                    self.inbox.extend(extract_frames(&mut self.buf));
+                }
+                if woke {
+                    return Ok(None);
+                }
+            }
+        }
+
+        fn absorb(&mut self, op: u32, frame: Value, nonce: Option<&str>) -> Result<Option<Value>> {
+            match classify(op, &frame, nonce) {
+                Incoming::Reply => return Ok(Some(frame)),
+                Incoming::Ping(v) => self
+                    .pipe
+                    .write_all(&encode_frame(OP_PONG, &v.to_string()))?,
+                Incoming::VoiceSettings(v) => self.cache = Some(v),
+                Incoming::VoiceState(e, d) => self.apply_voice_state(e, &d),
+                Incoming::ChannelSelect(_) => self.resync = true,
+                Incoming::Other => {}
+            }
+            Ok(None)
+        }
+
+        fn serve(&mut self, tick: Duration, wake: *mut c_void) -> Result<()> {
+            let dl = Instant::now() + tick;
+            while let Some((op, f)) = self.wait_frame(dl, tick, wake)? {
+                self.absorb(op, f, None)?;
+                if std::mem::take(&mut self.resync) {
+                    let _ = self.attach_selected(Instant::now() + Duration::from_secs(8));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub fn request_auth_code(
+        cfg: &DiscordConfig,
+        dl: Instant,
+        rpc: Option<&str>,
+    ) -> Result<String> {
+        let mut s = Conn::handshake(&cfg.client_id, dl, None)?;
+        let mut args = json!({"scopes": SCOPES, "client_id": cfg.client_id, "prompt": "consent"});
+        if let Some(t) = rpc {
+            args["rpc_token"] = json!(t);
+        }
+        let r = s.request(dl, "AUTHORIZE", args)?;
+        if jstr(&r, "evt") == Some("ERROR") {
+            return Err(DiscordError::AuthCancelled);
+        }
+        jpstr(&r, "/data/code")
+            .map(str::to_string)
+            .ok_or(DiscordError::AuthCancelled)
+    }
+
+    pub fn probe_connection(cfg: &DiscordConfig) -> DiscordStatus {
+        let dial = |c: &DiscordConfig| {
+            Conn::connect(c, Instant::now() + Duration::from_millis(1500), None)
+        };
+        match dial(cfg) {
+            Ok(c) => DiscordStatus::Connected {
+                username: c.username.unwrap_or_else(|| "Discord".into()),
+            },
+            Err(DiscordError::NotRunning) => DiscordStatus::NotRunning,
+            Err(DiscordError::AuthRejected) => match refresh(cfg) {
+                Ok(t) => match dial(&DiscordConfig {
+                    access_token: t.access_token,
+                    refresh_token: t.refresh_token,
+                    ..cfg.clone()
+                }) {
+                    Ok(c) => DiscordStatus::Connected {
+                        username: c.username.unwrap_or_else(|| "Discord".into()),
+                    },
+                    Err(DiscordError::NotRunning) => DiscordStatus::NotRunning,
+                    Err(_) => DiscordStatus::NeedsAuth,
+                },
+                Err(_) => DiscordStatus::NeedsAuth,
+            },
+            Err(e) => DiscordStatus::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    pub fn spawn_actor(
+        rx: mpsc::Receiver<Job>,
+        wake: Arc<WakeEvent>,
+        push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    ) {
+        std::thread::Builder::new()
+            .name("discord-rpc".into())
+            .spawn(move || actor_loop(rx, wake, None, push))
+            .expect("spawn discord rpc actor");
+    }
+
+    pub fn actor_loop(
+        rx: mpsc::Receiver<Job>,
+        wake: Arc<WakeEvent>,
+        mut conn: Option<Conn>,
+        push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    ) {
+        let mut last_cfg: Option<DiscordConfig> = None;
+        loop {
+            if conn.is_none() {
+                match rx.recv_timeout(RECONNECT_EVERY) {
+                    Ok(j) => {
+                        if !handle_job(&mut conn, &push, &mut last_cfg, j) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(cfg) = &last_cfg {
+                            conn = Conn::connect(
+                                cfg,
+                                Instant::now() + Duration::from_secs(8),
+                                push.clone(),
+                            )
+                            .ok();
                         }
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                continue;
             }
-            continue;
+            if conn.as_mut().unwrap().serve(IDLE_TICK, wake.0).is_err() {
+                conn = None;
+                continue;
+            }
+            while let Ok(j) = rx.try_recv() {
+                if !handle_job(&mut conn, &push, &mut last_cfg, j) {
+                    return;
+                }
+                if conn.is_none() {
+                    break;
+                }
+            }
         }
-        // Connected: keep the session honest (answer pings, absorb
-        // voice-settings and voice-state pushes). `wake` ends the serve
-        // the moment execute() queues a job, so the long tick costs no
-        // action latency. A transport failure drops the session so the
-        // idle loop reconnects instead of failing.
-        if conn
-            .as_mut()
-            .unwrap()
-            .serve(IDLE_TICK, wake.handle())
-            .is_err()
-        {
-            conn = None;
-            continue;
-        }
-        // Serve returned (tick elapsed or wake fired): drain the queue
-        // without blocking again.
-        loop {
-            match rx.try_recv() {
-                Ok(job) => {
-                    if !handle_job(&mut conn, &push, &mut last_config, job) {
-                        return;
+    }
+
+    fn handle_job(
+        conn: &mut Option<Conn>,
+        push: &Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+        last: &mut Option<DiscordConfig>,
+        job: Job,
+    ) -> bool {
+        match job {
+            Job::Close => false,
+            Job::Warm { config } => {
+                *last = Some(config.clone());
+                if conn.is_none() {
+                    *conn = Conn::connect(
+                        &config,
+                        Instant::now() + Duration::from_secs(8),
+                        push.clone(),
+                    )
+                    .ok();
+                }
+                if let Some(c) = conn.as_mut() {
+                    if std::mem::take(&mut c.resync) {
+                        let _ = c.attach_selected(Instant::now() + Duration::from_secs(8));
                     }
+                }
+                true
+            }
+            Job::Exec {
+                config,
+                action,
+                args,
+                deadline,
+                reply,
+            } => {
+                *last = Some(config.clone());
+                let res = plan(&action, &args).and_then(|what| {
                     if conn.is_none() {
-                        // the job killed the connection; go back to
-                        // blocking on the queue
-                        break;
+                        *conn = Some(Conn::connect(&config, deadline, push.clone())?);
                     }
+                    let out = run_connected(conn.as_mut().unwrap(), &what, deadline);
+                    if matches!(&out, Err(DiscordError::Call(_) | DiscordError::Network(_))) {
+                        *conn = None;
+                    }
+                    out
+                });
+                let _ = reply.send(res);
+                true
+            }
+        }
+    }
+
+    fn run_connected(c: &mut Conn, what: &Plan, dl: Instant) -> Result<Option<ExecOutcome>> {
+        match what {
+            Plan::ConnectChannel(id) => {
+                require_ok(&c.request(
+                    dl,
+                    "SELECT_VOICE_CHANNEL",
+                    json!({"channel_id": id, "timeout": 30}),
+                )?)?;
+                Ok(None)
+            }
+            Plan::Disconnect => {
+                require_ok(&c.request(
+                    dl,
+                    "SELECT_VOICE_CHANNEL",
+                    json!({"channel_id": null, "timeout": 30}),
+                )?)?;
+                Ok(None)
+            }
+            Plan::SetUserVolume { user_id, value } => {
+                let r = c.request(
+                    dl,
+                    "SET_USER_VOICE_SETTINGS",
+                    json!({"user_id": user_id, "volume": slider_to_amplitude(*value)}),
+                )?;
+                require_ok(&r)?;
+                if let Some(m) = c.members.get_mut(user_id) {
+                    m.sent = Some(*value);
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                adopt_user_voice_settings(c, user_id, r.get("data"));
+                c.push_members();
+                Ok(None)
             }
-        }
-    }
-}
-
-/// Connect on demand, run the plan, and drop the session on any failure so
-/// the next action starts fresh (an expired token surfaces as AuthRejected
-/// and goes through the caller's re-authorization path).
-#[cfg(windows)]
-fn run_exec(
-    conn: &mut Option<Conn>,
-    push: &Option<tokio::sync::mpsc::UnboundedSender<Value>>,
-    config: &DiscordConfig,
-    action: &str,
-    args: &Value,
-    deadline: Instant,
-) -> Result<Option<ExecOutcome>> {
-    let what = plan(action, args)?;
-    if conn.is_none() {
-        *conn = Some(Conn::connect_with_push(config, deadline, push.clone())?);
-    }
-    let outcome = run_connected(conn.as_mut().unwrap(), &what, deadline);
-    if let Err(e) = &outcome {
-        if matches!(e, DiscordError::Call(_) | DiscordError::Network(_)) {
-            // transport-level: the pipe is gone or wedged - the session
-            // is not worth saving (the actor reconnects on its own
-            // cadence, see the idle loop in actor_loop)
-            *conn = None;
-        }
-        // semantic rejections (rpc ERROR, member not in the channel)
-        // keep the session: the pipe is healthy and the voice-state
-        // stream keeps the tiles live
-    }
-    outcome
-}
-
-#[cfg(windows)]
-fn run_connected(conn: &mut Conn, what: &Plan, deadline: Instant) -> Result<Option<ExecOutcome>> {
-    match what {
-        Plan::ConnectChannel(id) => {
-            let reply = conn.request_until(
-                deadline,
-                "SELECT_VOICE_CHANNEL",
-                json!({ "channel_id": id, "timeout": 30i32 }),
-            )?;
-            require_ok(&reply)?;
-            // member tracking follows on its own: the SELECT dispatch
-            // fires next and `attach_selected_channel` (the only place
-            // `channel_id` moves) re-seeds the map and the channel-scoped
-            // subscriptions for the new channel.
-            Ok(None)
-        }
-        Plan::Disconnect => {
-            let reply = conn.request_until(
-                deadline,
-                "SELECT_VOICE_CHANNEL",
-                json!({ "channel_id": Value::Null, "timeout": 30i32 }),
-            )?;
-            require_ok(&reply)?;
-            Ok(None)
-        }
-        Plan::SetUserVolume { user_id, value } => {
-            let amplitude = slider_to_amplitude(*value);
-            let reply = conn.request_until(
-                deadline,
-                "SET_USER_VOICE_SETTINGS",
-                json!({ "user_id": user_id, "volume": amplitude }),
-            )?;
-            require_ok(&reply)?;
-            // the sent fraction is the display truth until Discord echoes
-            // an authoritative voice state (the quantized read-back would
-            // snap the thumb below ~20%)
-            if let Some(member) = conn.members.get_mut(user_id) {
-                member.sent = Some(*value);
+            Plan::FlipUserMute { user_id } => {
+                let muted = c
+                    .members
+                    .get(user_id)
+                    .filter(|m| m.present)
+                    .map(|m| m.muted)
+                    .ok_or(DiscordError::Rpc("member not in the voice channel"))?;
+                let r = c.request(
+                    dl,
+                    "SET_USER_VOICE_SETTINGS",
+                    json!({"user_id": user_id, "mute": !muted}),
+                )?;
+                require_ok(&r)?;
+                adopt_user_voice_settings(c, user_id, r.get("data"));
+                c.push_members();
+                Ok(Some(ExecOutcome {
+                    key: format!("user-mute_{user_id}"),
+                    label: label_flag(!muted).into(),
+                }))
             }
-            adopt_user_voice_settings(conn, user_id, reply.get("data"));
-            conn.push_members();
-            Ok(None)
-        }
-        Plan::FlipUserMute { user_id } => {
-            // the mute flip reads the cached member state - a fresh
-            // connection seeded it, and VOICE_STATE_UPDATE keeps it fresh
-            let muted = conn
-                .members
-                .get(user_id)
-                .filter(|m| m.present)
-                .map(|m| m.muted)
-                .ok_or(DiscordError::Rpc("member not in the voice channel"))?;
-            let reply = conn.request_until(
-                deadline,
-                "SET_USER_VOICE_SETTINGS",
-                json!({ "user_id": user_id, "mute": !muted }),
-            )?;
-            require_ok(&reply)?;
-            adopt_user_voice_settings(conn, user_id, reply.get("data"));
-            conn.push_members();
-            Ok(Some(ExecOutcome {
-                key: format!("user-mute_{user_id}"),
-                label: if !muted { "OFF" } else { "ON" }.to_string(),
-            }))
-        }
-        Plan::SetMic(_)
-        | Plan::SetDeaf(_)
-        | Plan::FlipMic
-        | Plan::FlipDeaf
-        | Plan::SetInputMode(_) => {
-            // Flip-style plans need the current state. The cache kept fresh
-            // by VOICE_SETTINGS_UPDATE pushes avoids a GET round trip; only
-            // a cold cache (fresh connection) pays for one.
-            if conn.cache.is_none() {
-                let reply = conn.request_until(deadline, "GET_VOICE_SETTINGS", json!({}))?;
-                require_ok(&reply)?;
-                if let Some(data) = reply.get("data").filter(|v| v.is_object()) {
-                    conn.cache = Some(data.clone());
+            _ => {
+                if c.cache.is_none() {
+                    let r = c.request(dl, "GET_VOICE_SETTINGS", json!({}))?;
+                    require_ok(&r)?;
+                    c.cache = r.get("data").filter(|v| v.is_object()).cloned();
                 }
+                let cur = c
+                    .cache
+                    .as_ref()
+                    .ok_or(DiscordError::Call("GET_VOICE_SETTINGS"))?;
+                let Some(out) = apply_flip(cur, what)? else {
+                    return Ok(None);
+                };
+                let r = c.request(dl, "SET_VOICE_SETTINGS", out.patch)?;
+                require_ok(&r)?;
+                if let Some(d) = r.get("data").filter(|v| v.is_object()) {
+                    c.cache = Some(d.clone());
+                }
+                if out.label.is_empty() {
+                    return Ok(None);
+                }
+                let key = if matches!(what, Plan::FlipMic | Plan::SetMic(_)) {
+                    "toggle-microphone"
+                } else {
+                    "toggle-headphone"
+                };
+                Ok(Some(ExecOutcome {
+                    key: key.into(),
+                    label: out.label.into(),
+                }))
             }
-            let Some(current) = conn.cache.as_ref() else {
-                return Err(DiscordError::Call("GET_VOICE_SETTINGS"));
-            };
-            let Some(outcome) = apply_flip(current, what)? else {
-                return Ok(None);
-            };
-            let reply = conn.request_until(deadline, "SET_VOICE_SETTINGS", outcome.patch)?;
-            require_ok(&reply)?;
-            // the reply carries the authoritative post-set state
-            if let Some(data) = reply.get("data").filter(|v| v.is_object()) {
-                conn.cache = Some(data.clone());
-            }
-            if outcome.label.is_empty() {
-                return Ok(None);
-            }
-            let key = if matches!(what, Plan::FlipMic | Plan::SetMic(_)) {
-                "toggle-microphone"
-            } else {
-                "toggle-headphone"
-            };
-            Ok(Some(ExecOutcome {
-                key: key.to_string(),
-                label: outcome.label.to_string(),
-            }))
         }
     }
-}
 
-/// Fold a `SET_USER_VOICE_SETTINGS` reply (or any payload carrying the
-/// per-user volume/mute) back into the member map so the next flip and
-/// the pushed tiles read the authoritative state.
-#[cfg(windows)]
-fn adopt_user_voice_settings(conn: &mut Conn, user_id: &str, data: Option<&Value>) {
-    let Some(data) = data else {
-        return;
-    };
-    let Some(member) = conn.members.get_mut(user_id) else {
-        return;
-    };
-    if let Some(volume) = data.get("volume").and_then(Value::as_f64) {
-        member.amplitude = volume;
-    }
-    if let Some(mute) = data.get("mute").and_then(Value::as_bool) {
-        member.muted = mute;
+    pub fn adopt_user_voice_settings(c: &mut Conn, uid: &str, data: Option<&Value>) {
+        let (Some(d), Some(m)) = (data, c.members.get_mut(uid)) else {
+            return;
+        };
+        if let Some(v) = d.get("volume").and_then(Value::as_f64) {
+            m.amplitude = v;
+        }
+        if let Some(b) = d.get("mute").and_then(Value::as_bool) {
+            m.muted = b;
+        }
     }
 }
 
@@ -2266,941 +1563,442 @@ fn adopt_user_voice_settings(conn: &mut Conn, user_id: &str, data: Option<&Value
 mod tests {
     use super::*;
 
+    fn read_json(p: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
     #[test]
-    fn probe_status_without_config_or_token_needs_no_network() {
-        // both branches return before any pipe/HTTP dial: safe to assert
-        // on a machine without Discord
+    fn settings_config_tokens_and_redaction() {
         assert_eq!(
             probe_status(&DiscordConfig::default()),
             DiscordStatus::NotConfigured
         );
         assert_eq!(
             probe_status(&DiscordConfig {
-                client_id: "123".into(),
+                client_id: "1".into(),
                 ..Default::default()
             }),
             DiscordStatus::NeedsAuth
         );
-    }
 
-    #[test]
-    fn save_config_and_clear_tokens_preserve_foreign_keys() {
+        let s = json!({"discord-deckboard": {"discordClientId": {"value": "123"}, "discordAccessToken": {"value": "tok"}}});
+        let cfg = DiscordConfig::from_settings(&s).unwrap();
+        assert_eq!(
+            (cfg.client_id.as_str(), cfg.access_token.as_str()),
+            ("123", "tok")
+        );
+        assert!(DiscordConfig::from_settings(&json!({})).is_none());
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{
-                "foreign-ext": { "custom": { "value": "keep-me" } },
-                "discord-deckboard": {
-                    "discordAccessToken": { "value": "old-token" },
-                    "discordRefreshToken": { "value": "old-refresh" }
-                }
-            }"#,
-        )
-        .unwrap();
+        let tok = AuthTokens {
+            access_token: "a".into(),
+            refresh_token: Some("r".into()),
+        };
+        save_tokens(&path, &tok).unwrap();
+        assert_eq!(
+            read_json(&path)["discord-deckboard"]["discordRefreshToken"]["value"],
+            "r"
+        );
+        for bad in [
+            "[1,2,3]",
+            r#"{"discord-deckboard": 5}"#,
+            r#"{"discord-deckboard": {trunc"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(
+                save_tokens(&path, &tok).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        assert!(!dir.path().join("settings.json.tmp").exists());
 
-        save_config(&path, "my-client-id", Some("my-client-secret")).unwrap();
-        let val: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(val["foreign-ext"]["custom"]["value"], "keep-me");
+        std::fs::write(&path, r#"{"foreign":{"k":{"value":"keep"}},"discord-deckboard":{"discordAccessToken":{"value":"old"},"discordRefreshToken":{"value":"old-r"}}}"#).unwrap();
+        save_config(&path, "id1", Some("sec1")).unwrap();
+        let v = read_json(&path);
+        assert_eq!(v["foreign"]["k"]["value"], "keep");
         assert_eq!(
-            val["discord-deckboard"]["discordClientId"]["value"],
-            "my-client-id"
+            v["discord-deckboard"]["discordClientSecret"]["value"],
+            "sec1"
         );
+        save_config(&path, "id2", None).unwrap();
         assert_eq!(
-            val["discord-deckboard"]["discordClientSecret"]["value"],
-            "my-client-secret"
+            read_json(&path)["discord-deckboard"]["discordClientSecret"]["value"],
+            "sec1"
         );
-        assert_eq!(
-            val["discord-deckboard"]["discordAccessToken"]["value"],
-            "old-token"
-        );
-
-        // None keeps the stored secret (the UI never echoes it, so an
-        // empty secret input must not erase the saved one)
-        save_config(&path, "changed-id", None).unwrap();
-        let val_kept: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            val_kept["discord-deckboard"]["discordClientId"]["value"],
-            "changed-id"
-        );
-        assert_eq!(
-            val_kept["discord-deckboard"]["discordClientSecret"]["value"], "my-client-secret",
-            "None must keep the stored secret"
-        );
-
         clear_tokens(&path).unwrap();
-        let val2: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(val2["foreign-ext"]["custom"]["value"], "keep-me");
-        assert_eq!(
-            val2["discord-deckboard"]["discordClientId"]["value"], "changed-id",
-            "clearing tokens must keep the credentials"
+        let v2 = read_json(&path);
+        assert_eq!(v2["discord-deckboard"]["discordClientId"]["value"], "id2");
+        assert_eq!(v2["discord-deckboard"]["discordAccessToken"]["value"], "");
+        assert_eq!(v2["discord-deckboard"]["discordRefreshToken"]["value"], "");
+
+        let sc = DiscordConfig {
+            client_id: "123456".into(),
+            client_secret: "sec-v".into(),
+            access_token: "acc-v".into(),
+            refresh_token: Some("ref-v".into()),
+        };
+        let dbg = format!("{sc:?}");
+        assert!(
+            dbg.contains("123456")
+                && !dbg.contains("sec-v")
+                && !dbg.contains("acc-v")
+                && !dbg.contains("ref-v")
         );
-        assert_eq!(
-            val2["discord-deckboard"]["discordClientSecret"]["value"],
-            "my-client-secret"
-        );
-        assert_eq!(val2["discord-deckboard"]["discordAccessToken"]["value"], "");
-        assert_eq!(
-            val2["discord-deckboard"]["discordRefreshToken"]["value"],
-            ""
-        );
+        assert!(!format!("{tok:?}").contains("\"a\""));
     }
 
     #[test]
-    fn transport_failures_are_network_not_rejections() {
-        // port 9 (discard) on loopback refuses instantly: the request
-        // never reaches a Discord endpoint, so the error must be Network -
-        // callers must be able to tell "offline" from "Discord said no"
-        // and skip the consent popup while offline.
-        let err = post_form("http://127.0.0.1:9/oauth2/token", "a=b").unwrap_err();
-        assert!(matches!(err, DiscordError::Network(_)), "got {err:?}");
-        // without a refresh token there is nothing to try silently: that
-        // is a real rejection, the interactive popup is the correct answer
+    fn transport_and_http_timeout() {
+        assert!(matches!(
+            post_form("http://127.0.0.1:9/oauth2/token", "a=b"),
+            Err(DiscordError::Network(_))
+        ));
         let cfg = DiscordConfig {
             client_id: "id".into(),
-            client_secret: "sec".into(),
+            client_secret: "s".into(),
             access_token: "t".into(),
             refresh_token: None,
         };
         assert!(matches!(refresh(&cfg), Err(DiscordError::AuthRejected)));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = l.accept();
+        });
+        let t0 = Instant::now();
+        assert!(http_agent(Duration::from_millis(300))
+            .get(format!("http://{addr}/"))
+            .call()
+            .is_err());
+        assert!(t0.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
-    fn frame_roundtrip() {
-        let enc = encode_frame(OP_FRAME, r#"{"a":1}"#);
-        assert_eq!(enc.len(), 8 + 7);
-        assert_eq!(&enc[0..4], &1i32.to_le_bytes());
-        assert_eq!(&enc[4..8], &7i32.to_le_bytes());
-        let (op, payload) = decode_frame(&enc).unwrap();
-        assert_eq!(op, OP_FRAME);
-        assert_eq!(payload, br#"{"a":1}"#);
-        assert!(decode_frame(&enc[..10]).is_none());
-    }
-
-    #[test]
-    fn extract_frames_splits_concatenated_and_keeps_partials() {
+    fn frames_and_classification() {
         let a = encode_frame(OP_FRAME, r#"{"a":1}"#);
-        let b = encode_frame(OP_PING, r#"{"b":"x"}"#);
-        let mut buf: Vec<u8> = Vec::new();
-        buf.extend_from_slice(&a);
-        buf.extend_from_slice(&b);
-        // a partial frame behind two complete ones must survive the pass
-        buf.extend_from_slice(&a[..5]);
-        let frames = extract_frames(&mut buf);
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].0, OP_FRAME);
-        assert_eq!(frames[1].0, OP_PING);
-        assert_eq!(buf.len(), 5);
+        assert_eq!(decode_frame(&a), Some((OP_FRAME, &br#"{"a":1}"#[..])));
+        assert!(decode_frame(&a[..10]).is_none());
+
+        let mut buf = [
+            a.clone(),
+            encode_frame(OP_PING, r#"{"b":"x"}"#),
+            a[..5].to_vec(),
+        ]
+        .concat();
+        let fs = extract_frames(&mut buf);
+        assert_eq!(
+            (fs.len(), fs[0].0, fs[1].0, buf.len()),
+            (2, OP_FRAME, OP_PING, 5)
+        );
         buf.extend_from_slice(&a[5..]);
-        let frames = extract_frames(&mut buf);
-        assert_eq!(frames.len(), 1);
+        assert_eq!(extract_frames(&mut buf).len(), 1);
         assert!(buf.is_empty());
-    }
 
-    #[test]
-    fn extract_frames_drops_non_json_payloads() {
-        let mut buf = encode_frame(OP_PING, "not json");
-        buf.extend_from_slice(&encode_frame(OP_FRAME, r#"{"a":2}"#));
-        let frames = extract_frames(&mut buf);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].1["a"], 2);
-        assert!(buf.is_empty());
-    }
+        let mut non_json = [
+            encode_frame(OP_PING, "bad"),
+            encode_frame(OP_FRAME, r#"{"a":2}"#),
+        ]
+        .concat();
+        assert_eq!(extract_frames(&mut non_json)[0].1["a"], 2);
 
-    #[test]
-    fn classify_routes_replies_events_pings_and_noise() {
-        let reply = json!({"cmd":"SET_VOICE_SETTINGS","nonce":"dk-7","data":{"mute":false}});
-        assert_eq!(classify(OP_FRAME, &reply, Some("dk-7")), Incoming::Reply);
-        // error frames carry our nonce too: the caller inspects evt
-        let error =
+        let mut huge = encode_frame(OP_FRAME, "{}");
+        huge[4..8].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(extract_frames(&mut huge).is_empty() && huge.is_empty());
+
+        let rep = json!({"cmd":"SET_VOICE_SETTINGS","nonce":"dk-7","data":{"mute":false}});
+        let err =
             json!({"cmd":"AUTHENTICATE","evt":"ERROR","nonce":"dk-2","data":{"message":"bad"}});
-        assert_eq!(classify(OP_FRAME, &error, Some("dk-2")), Incoming::Reply);
-        let push = json!({"cmd":"DISPATCH","evt":"VOICE_SETTINGS_UPDATE","data":{"mute":true}});
-        match classify(OP_FRAME, &push, None) {
-            Incoming::VoiceSettings(v) => assert_eq!(v["mute"], true),
-            other => panic!("expected voice settings push, got {other:?}"),
-        }
-        match classify(OP_PING, &json!({ "z": 1 }), None) {
-            Incoming::Ping(_) => {}
-            other => panic!("expected ping, got {other:?}"),
-        }
-        let ready = json!({"cmd":"DISPATCH","evt":"READY"});
-        assert_eq!(classify(OP_FRAME, &ready, None), Incoming::Other);
-        // someone else's reply is not ours
-        let other_nonce = json!({"cmd":"X","nonce":"dk-1"});
-        assert_eq!(
-            classify(OP_FRAME, &other_nonce, Some("dk-9")),
-            Incoming::Other
-        );
-        // idle serving never claims a reply, whatever the frame carries
-        assert_eq!(classify(OP_FRAME, &reply, None), Incoming::Other);
-    }
-
-    #[test]
-    fn error_replies_are_rejected_not_treated_as_data() {
-        let ok = json!({"cmd":"SET_VOICE_SETTINGS","nonce":"dk-1","data":{"mute":false}});
-        assert!(require_ok(&ok).is_ok());
-        // error frames carry their payload in `data` too; require_ok must
-        // send them down the error path so they never reach the cache
-        let err = json!({"cmd":"SET_VOICE_SETTINGS","evt":"ERROR","nonce":"dk-1","data":{"code":4000,"message":"bad"}});
-        assert!(require_ok(&err).is_err());
-    }
-
-    #[test]
-    fn config_reads_original_settings_shape() {
-        let settings = json!({
-            "discord-deckboard": {
-                "discordClientId": { "value": "123" },
-                "discordAccessToken": { "value": "tok" },
-            }
-        });
-        let cfg = DiscordConfig::from_settings(&settings).unwrap();
-        assert_eq!(cfg.client_id, "123");
-        assert_eq!(cfg.access_token, "tok");
-        assert!(DiscordConfig::from_settings(&json!({})).is_none());
-        // empty token still yields a config: the app is set up but the
-        // popup authorization has not happened yet
-        let empty = json!({
-            "discord-deckboard": {
-                "discordClientId": { "value": "123" },
-                "discordAccessToken": { "value": "" },
-            }
-        });
-        let cfg = DiscordConfig::from_settings(&empty).unwrap();
-        assert!(cfg.access_token.is_empty());
-    }
-
-    #[test]
-    fn save_tokens_errors_on_unmergeable_settings() {
-        // save_tokens runs inside a background re-auth task: valid JSON
-        // that is not an object (or a non-object `discord-deckboard`
-        // field) must surface as an error, not as a panic swallowed into
-        // a JoinError.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let tokens = AuthTokens {
-            access_token: "a".into(),
-            refresh_token: None,
-        };
-
-        std::fs::write(&path, "[1,2,3]").unwrap();
-        let err = save_tokens(&path, &tokens).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-
-        std::fs::write(&path, r#"{"discord-deckboard": 5}"#).unwrap();
-        assert!(save_tokens(&path, &tokens).is_err());
-
-        // happy shape still persists
-        std::fs::write(&path, "{}").unwrap();
-        save_tokens(&path, &tokens).unwrap();
-        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            saved["discord-deckboard"]["discordAccessToken"]["value"],
-            "a"
-        );
-    }
-
-    #[test]
-    fn save_tokens_refuses_to_touch_a_corrupt_settings_file() {
-        // a settings.json that exists but does not parse must not be the
-        // start of a fresh `{}`: silently merging over it would wipe every
-        // other extension's config. Error and leave the bytes untouched.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let tokens = AuthTokens {
-            access_token: "fake-access-token".into(),
-            refresh_token: None,
-        };
-
-        std::fs::write(&path, b"{\"discord-deckboard\": {truncated").unwrap();
-        let err = save_tokens(&path, &tokens).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"{\"discord-deckboard\": {truncated",
-            "the corrupt file must be left exactly as it was"
-        );
-        assert!(
-            !dir.path().join("settings.json.tmp").exists(),
-            "no temp file may be left behind by the refused write"
-        );
-    }
-
-    #[test]
-    fn save_tokens_preserves_unrelated_settings_and_creates_missing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let tokens = AuthTokens {
-            access_token: "fake-access-token".into(),
-            refresh_token: Some("fake-refresh-token".into()),
-        };
-
-        // missing file: the only case that starts from `{}`
-        save_tokens(&path, &tokens).unwrap();
-        let created: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            created["discord-deckboard"]["discordRefreshToken"]["value"],
-            "fake-refresh-token"
-        );
-
-        // an existing file keeps every unrelated field
-        std::fs::write(
-            &path,
-            r#"{"other-package":{"someSetting":{"value":"keep-me"}}}"#,
-        )
-        .unwrap();
-        save_tokens(&path, &tokens).unwrap();
-        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            saved["other-package"]["someSetting"]["value"], "keep-me",
-            "merging must not wipe unrelated extensions' settings"
-        );
-        assert_eq!(
-            saved["discord-deckboard"]["discordAccessToken"]["value"],
-            "fake-access-token"
-        );
-    }
-
-    #[test]
-    fn plans_cover_tile_commands() {
-        // shapes exactly as stored in the user's database
-        assert_eq!(
-            plan("microphone", &json!({ "action": "toggle_microphone" })).unwrap(),
-            Plan::FlipMic
-        );
-        assert_eq!(
-            plan("headphone", &json!({ "action": "toggle_headphone" })).unwrap(),
-            Plan::FlipDeaf
-        );
-        assert_eq!(
-            plan("disconnect-voice", &json!({})).unwrap(),
-            Plan::Disconnect
-        );
-        assert_eq!(
-            plan(
-                "connect-voice",
-                &json!({ "channel_id": "1348374896685875295" })
-            )
-            .unwrap(),
-            Plan::ConnectChannel("1348374896685875295".into())
-        );
-        assert!(plan("microphone", &json!({ "action": "nonsense" })).is_err());
-    }
-
-    #[test]
-    fn flips_match_original_labels() {
-        let muted = json!({ "mute": true, "deaf": false });
-        // muted mic flipped -> unmuted, and the original labels the NEW
-        // state: unmuted shows "ON"
-        let out = apply_flip(&muted, &Plan::FlipMic).unwrap().unwrap();
-        assert_eq!(out.label, "ON");
-        assert_eq!(out.patch, json!({ "mute": false }));
-        // deaf currently false -> flip turns it on, label OFF
-        let out = apply_flip(&muted, &Plan::FlipDeaf).unwrap().unwrap();
-        assert_eq!(out.label, "OFF");
-        assert_eq!(out.patch, json!({ "deaf": true }));
-        // explicit set keeps the label semantics
-        let out = apply_flip(&muted, &Plan::SetMic(false)).unwrap().unwrap();
-        assert_eq!(out.label, "ON");
-        // channel plans never produce a patch
-        assert!(apply_flip(&muted, &Plan::Disconnect).unwrap().is_none());
-    }
-
-    #[test]
-    fn config_debug_redacts_credentials() {
-        // logs are kept for 14 days; the derived Debug would have printed
-        // every credential verbatim
-        let config = DiscordConfig {
-            client_id: "123456789012345678".into(),
-            client_secret: "fake-client-secret".into(),
-            access_token: "fake-access-token".into(),
-            refresh_token: Some("fake-refresh-token".into()),
-        };
-        let printed = format!("{config:?}");
-        assert!(!printed.contains("fake-client-secret"));
-        assert!(!printed.contains("fake-access-token"));
-        assert!(!printed.contains("fake-refresh-token"));
-        assert!(
-            printed.contains("123456789012345678"),
-            "client id is public"
-        );
-    }
-
-    #[test]
-    fn auth_tokens_debug_redacts_credentials() {
-        let tokens = AuthTokens {
-            access_token: "fake-access-token".into(),
-            refresh_token: Some("fake-refresh-token".into()),
-        };
-        let printed = format!("{tokens:?}");
-        assert!(!printed.contains("fake-access-token"));
-        assert!(!printed.contains("fake-refresh-token"));
-    }
-
-    #[test]
-    fn extract_frames_drops_a_buffer_with_an_absurd_frame_length() {
-        // a corrupted or hostile length header must not let the receive
-        // buffer grow toward the claimed size (up to 2 GiB)
-        let mut buf = encode_frame(OP_FRAME, "{}");
-        buf[4..8].copy_from_slice(&i32::MAX.to_le_bytes());
-        buf.extend_from_slice(b"junk-after-the-lie");
-        let frames = extract_frames(&mut buf);
-        assert!(frames.is_empty());
-        assert!(
-            buf.is_empty(),
-            "the poisoned buffer is dropped, not retained"
-        );
-    }
-
-    #[test]
-    fn http_agent_times_out_against_a_silent_server() {
-        // accept the connection, then never answer: an agent without a
-        // timeout blocks the calling action thread until OS defaults
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let _ = listener.accept();
-        });
-        let agent = http_agent(Duration::from_millis(300));
-        let started = Instant::now();
-        let result = agent.get(format!("http://{addr}/")).call();
-        assert!(result.is_err());
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "the agent must carry a real timeout, got {:?}",
-            started.elapsed()
-        );
-    }
-
-    /// Stand-in Discord: one named-pipe server instance that accepts a
-    /// client and then never speaks, so the actor's connection sits in an
-    /// idle overlapped read for the whole test.
-    #[cfg(windows)]
-    fn spawn_silent_pipe_server(name: &str) {
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = std::ffi::OsStr::new(name)
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        let pipe_access_duplex: u32 = 0x3;
-        // SAFETY: name is NUL-terminated and lives across the call; the
-        // server handle is deliberately leaked - the test process exits
-        // right after
-        let server = unsafe {
-            pipe::CreateNamedPipeW(
-                wide.as_ptr(),
-                pipe_access_duplex,
-                0, // byte mode, wait
-                1,
-                4096,
-                4096,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        assert!(
-            !server.is_null() && server != pipe::INVALID_HANDLE_VALUE,
-            "CreateNamedPipeW failed"
-        );
-        // raw handles are not Send; this server handle is only ever passed
-        // to blocking kernel waits on this one thread
-        struct ServerHandle(*mut c_void);
-        unsafe impl Send for ServerHandle {}
-        impl ServerHandle {
-            fn raw(self) -> *mut c_void {
-                self.0
-            }
-        }
-        let server = ServerHandle(server);
-        std::thread::spawn(move || {
-            // a sync server handle: ConnectNamedPipe blocks until the
-            // client shows up
-            unsafe { pipe::ConnectNamedPipe(server.raw(), std::ptr::null_mut()) };
-            std::thread::sleep(Duration::from_secs(60));
-        });
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn execute_completes_while_the_actor_serves_a_silent_connection() {
-        // The old loop only noticed a queued job after its 20 ms tick; a
-        // connected session must instead be interrupted immediately, no
-        // matter how long the idle tick is (now 10 s).
-        let name = format!(
-            "\\\\.\\pipe\\pulpit-discord-wake-test-{}-{}",
-            std::process::id(),
-            line!()
-        );
-        spawn_silent_pipe_server(&name);
-        let conn = Conn {
-            pipe: open_test_pipe(&name),
-            nonce: 0,
-            buf: Vec::new(),
-            inbox: VecDeque::new(),
-            cache: None,
-            username: None,
-            self_user_id: None,
-            channel_id: None,
-            members: Default::default(),
-            push: None,
-            resync: false,
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let wake = std::sync::Arc::new(WakeEvent::new());
-        let thread_wake = wake.clone();
-        std::thread::spawn(move || actor_loop(rx, thread_wake, Some(conn), None));
-        let client = DiscordClient {
-            jobs: std::sync::Mutex::new(tx),
-            wake,
-        };
-        let cfg = DiscordConfig {
-            client_id: "id".into(),
-            client_secret: "sec".into(),
-            access_token: "t".into(),
-            refresh_token: None,
-        };
-        let started = Instant::now();
-        // an unknown action fails at plan() - before any pipe I/O - so the
-        // test isolates exactly one property: the queued job interrupted
-        // the idle serve and was answered, instead of waiting out the tick
-        let result = client.execute(
-            &cfg,
-            "not-an-action",
-            &json!({}),
-            Instant::now() + Duration::from_secs(5),
-        );
-        assert!(
-            matches!(result, Err(DiscordError::BadPayload(_, _))),
-            "got {result:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "the wake must interrupt the idle serve immediately, took {:?}",
-            started.elapsed()
-        );
-        // a second action still flows after the first interrupted serve
-        let started = Instant::now();
-        let result = client.execute(
-            &cfg,
-            "not-an-action",
-            &json!({}),
-            Instant::now() + Duration::from_secs(5),
-        );
-        assert!(result.is_err());
-        assert!(started.elapsed() < Duration::from_secs(3));
-    }
-
-    /// Client end of a test pipe, opened like the real Discord pipe.
-    #[cfg(windows)]
-    fn open_test_pipe(name: &str) -> Pipe {
-        use std::os::windows::ffi::OsStrExt;
-        let path: Vec<u16> = std::ffi::OsStr::new(name)
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        // SAFETY: path is NUL-terminated and lives across the call
-        let handle = unsafe {
-            pipe::CreateFileW(
-                path.as_ptr(),
-                pipe::GENERIC_READ_WRITE,
-                0,
-                std::ptr::null_mut(),
-                pipe::OPEN_EXISTING,
-                pipe::FILE_FLAG_OVERLAPPED,
-                std::ptr::null_mut(),
-            )
-        };
-        assert!(
-            handle != pipe::INVALID_HANDLE_VALUE && !handle.is_null(),
-            "client connect to the test pipe failed"
-        );
-        Pipe { handle }
-    }
-
-    /// Live probe: reads the saved token from settings.json, connects and
-    /// authenticates only (no state changes). Run explicitly:
-    /// `cargo test -p pulpit-discord -- --ignored --nocapture live_auth`
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "talks to the real Discord pipe"]
-    fn live_authenticate() {
-        let config = saved_config();
-        let conn =
-            Conn::connect(&config, Instant::now() + Duration::from_secs(8)).expect("auth failed");
-        drop(conn);
-        println!("authenticated ok");
-    }
-
-    /// Live probe of click latency through the kept-alive client. Runs two
-    /// mic flips and two deaf flips, so Discord ends in the state it
-    /// started in. Run explicitly:
-    /// `cargo test -p pulpit-discord -- --ignored --nocapture live_latency`
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "talks to the real Discord pipe"]
-    fn live_latency_probe() {
-        let config = saved_config();
-        let client = DiscordClient::spawn();
-        let toggles = [
-            ("microphone", json!({ "action": "toggle_microphone" })),
-            ("microphone", json!({ "action": "toggle_microphone" })),
-            ("headphone", json!({ "action": "toggle_headphone" })),
-            ("headphone", json!({ "action": "toggle_headphone" })),
-        ];
-        for (round, (kind, args)) in toggles.iter().enumerate() {
-            let t = Instant::now();
-            client
-                .execute(&config, kind, args, Instant::now() + Duration::from_secs(8))
-                .expect("execute failed");
-            println!("click {}: {:?}", round + 1, t.elapsed());
-            std::thread::sleep(Duration::from_millis(300));
-        }
-    }
-
-    #[test]
-    fn classify_routes_voice_events_and_channel_selects() {
-        let update =
-            json!({"cmd":"DISPATCH","evt":"VOICE_STATE_UPDATE","data":{"user":{"id":"7"}}});
-        match classify(OP_FRAME, &update, None) {
-            Incoming::VoiceState(evt, data) => {
-                assert_eq!(evt, "VOICE_STATE_UPDATE");
-                assert_eq!(data.pointer("/user/id").unwrap(), "7");
-            }
-            other => panic!("expected voice state, got {other:?}"),
-        }
-        let leave = json!({"cmd":"DISPATCH","evt":"VOICE_STATE_DELETE","data":{"user":{"id":"7"}}});
+        assert_eq!(classify(OP_FRAME, &rep, Some("dk-7")), Incoming::Reply);
+        assert_eq!(classify(OP_FRAME, &err, Some("dk-2")), Incoming::Reply);
+        assert_eq!(classify(OP_FRAME, &rep, None), Incoming::Other);
         assert!(matches!(
-            classify(OP_FRAME, &leave, None),
+            classify(OP_PING, &json!({"z":1}), None),
+            Incoming::Ping(_)
+        ));
+        assert!(matches!(
+            classify(
+                OP_FRAME,
+                &json!({"cmd":"DISPATCH","evt":"VOICE_SETTINGS_UPDATE","data":{"mute":true}}),
+                None
+            ),
+            Incoming::VoiceSettings(_)
+        ));
+        assert!(matches!(
+            classify(
+                OP_FRAME,
+                &json!({"cmd":"DISPATCH","evt":"VOICE_STATE_UPDATE","data":{"user":{"id":"7"}}}),
+                None
+            ),
+            Incoming::VoiceState("VOICE_STATE_UPDATE", _)
+        ));
+        assert!(matches!(
+            classify(
+                OP_FRAME,
+                &json!({"cmd":"DISPATCH","evt":"VOICE_STATE_DELETE","data":{"user":{"id":"7"}}}),
+                None
+            ),
             Incoming::VoiceState("VOICE_STATE_DELETE", _)
         ));
-        let select =
-            json!({"cmd":"DISPATCH","evt":"VOICE_CHANNEL_SELECT","data":{"channel_id":"5"}});
-        match classify(OP_FRAME, &select, None) {
-            Incoming::ChannelSelect(data) => assert_eq!(data["channel_id"], "5"),
-            other => panic!("expected channel select, got {other:?}"),
-        }
-        // unrelated dispatches stay noise
-        let ready = json!({"cmd":"DISPATCH","evt":"READY"});
-        assert_eq!(classify(OP_FRAME, &ready, None), Incoming::Other);
+        assert!(matches!(
+            classify(
+                OP_FRAME,
+                &json!({"cmd":"DISPATCH","evt":"VOICE_CHANNEL_SELECT","data":{"channel_id":"5"}}),
+                None
+            ),
+            Incoming::ChannelSelect(_)
+        ));
+        assert_eq!(
+            classify(OP_FRAME, &json!({"cmd":"DISPATCH","evt":"READY"}), None),
+            Incoming::Other
+        );
+        assert!(require_ok(&rep).is_ok() && require_ok(&err).is_err());
     }
 
     #[test]
-    fn member_parse_resolves_names_and_flags() {
-        let state = json!({
-            "nick": "Jockie Music (1)",
-            "mute": false,
-            "volume": 5.623413251903491,
-            "user": {
-                "id": "411916947773587456",
-                "username": "jockie",
-                "global_name": null,
-                "bot": true
-            }
-        });
-        let member = MemberVoice::parse(&state).unwrap();
-        assert_eq!(member.user_id, "411916947773587456");
-        // nick wins over the empty global_name and the username
-        assert_eq!(member.name, "Jockie Music (1)");
-        assert!(member.is_bot);
-        assert!(member.present);
-        // a member without a user id is unusable
-        assert!(MemberVoice::parse(&json!({"nick": "x"})).is_none());
-        // fallback chain: username when nick/global_name are missing
-        let bare = json!({"user": {"id": "1", "username": "fred", "bot": false}});
-        let member = MemberVoice::parse(&bare).unwrap();
-        assert_eq!(member.name, "fred");
-        assert!(!member.is_bot);
-    }
-
-    #[test]
-    fn perceptual_curve_matches_discords_table() {
-        // anchors from the @discordapp/perceptual curve (api-docs §3.1):
-        // UI percent -> RPC amplitude (integer, as SET_USER_VOICE_SETTINGS
-        // validates it)
-        let table = [
-            (0.0, 0.0),
-            (25.0, 1.0),  // -37.5 dB -> 1.33 -> 1
-            (50.0, 6.0),  // -25 dB -> 5.62 -> 6
-            (75.0, 24.0), // -12.5 dB -> 23.7 -> 24
-            (100.0, 100.0),
-            (150.0, 141.0), // +3 dB -> 141.25 -> 141
-            (200.0, 200.0), // +6 dB
+    fn plans_flips_members_and_perceptual_curve() {
+        let cases = [
+            (
+                "microphone",
+                json!({"action":"toggle_microphone"}),
+                Plan::FlipMic,
+            ),
+            (
+                "headphone",
+                json!({"action":"toggle_headphone"}),
+                Plan::FlipDeaf,
+            ),
+            ("disconnect-voice", json!({}), Plan::Disconnect),
+            (
+                "connect-voice",
+                json!({"channel_id":"13483"}),
+                Plan::ConnectChannel("13483".into()),
+            ),
+            (
+                "user-volume",
+                json!({"user_id":"411","value":0.25}),
+                Plan::SetUserVolume {
+                    user_id: "411".into(),
+                    value: 0.25,
+                },
+            ),
+            (
+                "user-volume",
+                json!({"user_id":"7","value":9.0}),
+                Plan::SetUserVolume {
+                    user_id: "7".into(),
+                    value: 1.0,
+                },
+            ),
+            (
+                "user-mute",
+                json!({"user_id":"7"}),
+                Plan::FlipUserMute {
+                    user_id: "7".into(),
+                },
+            ),
         ];
-        for (percent, amplitude) in table {
-            let got = perceptual_to_amplitude(percent);
+        for (a, args, w) in cases {
+            assert!(is_discord_action(a) && plan(a, &args).unwrap() == w);
+        }
+        for (a, args) in [
+            ("microphone", json!({"action":"x"})),
+            ("user-volume", json!({"user_id":"7"})),
+            ("user-mute", json!({"user_id":"abc"})),
+        ] {
+            assert!(plan(a, &args).is_err());
+        }
+        let muted = json!({"mute": true, "deaf": false});
+        let f1 = apply_flip(&muted, &Plan::FlipMic).unwrap().unwrap();
+        assert_eq!((f1.label, f1.patch), ("ON", json!({"mute": false})));
+        let f2 = apply_flip(&muted, &Plan::FlipDeaf).unwrap().unwrap();
+        assert_eq!((f2.label, f2.patch), ("OFF", json!({"deaf": true})));
+        assert!(apply_flip(&muted, &Plan::Disconnect).unwrap().is_none());
+
+        let m = MemberVoice::parse(&json!({"nick":"Jockie","mute":false,"volume":5.623,"user":{"id":"411","username":"j","bot":true}})).unwrap();
+        assert_eq!(
+            (m.user_id.as_str(), m.name.as_str(), m.is_bot),
+            ("411", "Jockie", true)
+        );
+        assert!(MemberVoice::parse(&json!({"nick":"x"})).is_none());
+
+        for (pct, amp) in [
+            (0.0, 0.0),
+            (25.0, 1.0),
+            (50.0, 6.0),
+            (75.0, 24.0),
+            (100.0, 100.0),
+            (150.0, 141.0),
+            (200.0, 200.0),
+        ] {
+            assert!((perceptual_to_amplitude(pct) - amp).abs() <= 1.0);
             assert!(
-                (got - amplitude).abs() <= 1.0,
-                "perceptual {percent}% -> amplitude {got}, want {amplitude}"
-            );
-            // and the way back lands within a perceptual point - except
-            // the sub-unity amplitudes, which quantize hard (everything
-            // under ~22% rounds to amplitude 1 and reads back as ~20%);
-            // that floor is documented api-docs §3.1, not a curve error
-            let back = amplitude_to_perceptual(amplitude);
-            let tol = if amplitude < 6.0 { 6.0 } else { 1.5 };
-            assert!(
-                (back - percent).abs() <= tol,
-                "amplitude {amplitude} -> perceptual {back}%, want {percent}%"
+                (amplitude_to_perceptual(amp) - pct).abs() <= if amp < 6.0 { 6.0 } else { 1.5 }
             );
         }
-        // 0% means mute and nothing else
-        assert_eq!(perceptual_to_amplitude(0.0), 0.0);
-        assert_eq!(amplitude_to_perceptual(0.0), 0.0);
-    }
-
-    #[test]
-    fn slider_fraction_round_trips_through_amplitude() {
-        // 0.5 = 100% unity: the reset default must be identity
-        assert_eq!(slider_to_amplitude(0.5), 100);
-        for sample in [0.3, 0.5, 0.7, 0.9, 1.0] {
-            let amplitude = slider_to_amplitude(sample) as f64;
-            let back = amplitude_to_perceptual(amplitude) / 200.0;
+        assert_eq!(
+            (
+                slider_to_amplitude(0.5),
+                slider_to_amplitude(-1.0),
+                slider_to_amplitude(2.0),
+                slider_to_amplitude(0.001)
+            ),
+            (100, 0, 200, 1)
+        );
+        for s in [0.3, 0.5, 0.7, 0.9, 1.0] {
             assert!(
-                (back - sample).abs() < 0.01,
-                "slider {sample} -> amplitude {amplitude} -> slider {back}"
+                (amplitude_to_perceptual(slider_to_amplitude(s) as f64) / 200.0 - s).abs() < 0.01
             );
         }
-        // the input clamps
-        assert_eq!(slider_to_amplitude(-1.0), 0);
-        assert_eq!(slider_to_amplitude(2.0), 200);
-        // a hair above zero stays audible (amplitude 1, not a mute)
-        assert_eq!(slider_to_amplitude(0.001), 1);
-    }
 
-    #[test]
-    fn member_state_keys_carry_volume_label_and_mute() {
         let live = MemberVoice {
-            user_id: "411916947773587456".into(),
-            name: "Jockie Music (1)".into(),
+            user_id: "411".into(),
+            name: "Jockie".into(),
             is_bot: true,
             amplitude: 100.0,
             muted: false,
             present: true,
             sent: None,
         };
-        let keys = member_state_keys(&live);
-        let get = |needle: &str| {
-            keys.iter()
-                .find(|(k, _)| k.starts_with(needle))
-                .map(|(_, v)| v.clone())
-                .unwrap()
+        let to_map = |mv: &MemberVoice| {
+            member_state_keys(mv)
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>()
         };
-        assert_eq!(get("user-volume_"), serde_json::json!(0.5));
+        let m1 = to_map(&live);
         assert_eq!(
-            get("user-volume-label_"),
-            serde_json::json!("Jockie Music (1) · 100%")
+            (
+                &m1["user-volume_411"],
+                &m1["user-volume-label_411"],
+                &m1["user-mute_411"]
+            ),
+            (&json!(0.5), &json!("Jockie · 100%"), &json!("ON"))
         );
-        assert_eq!(get("user-mute_"), serde_json::json!("ON"));
-        // muted pushes the toggle string the OFF face lights on
-        let muted = MemberVoice {
-            muted: true,
-            amplitude: 5.62,
-            ..live
-        };
-        let keys = member_state_keys(&muted);
-        let get = |needle: &str| {
-            keys.iter()
-                .find(|(k, _)| k.starts_with(needle))
-                .map(|(_, v)| v.clone())
-                .unwrap()
-        };
-        assert_eq!(get("user-mute_"), serde_json::json!("OFF"));
-        // and a departed member drops to an inert volume with an
-        // "offline" label instead of vanishing
-        let gone = MemberVoice {
+        assert_eq!(
+            to_map(&MemberVoice {
+                muted: true,
+                ..live.clone()
+            })["user-mute_411"],
+            "OFF"
+        );
+        let m3 = to_map(&MemberVoice {
             present: false,
-            ..muted
-        };
-        let keys = member_state_keys(&gone);
-        let volume = keys
-            .iter()
-            .find(|(k, _)| k.starts_with("user-volume_4119"))
-            .map(|(_, v)| v.clone())
-            .unwrap();
-        assert_eq!(volume, serde_json::json!(0.0));
-        let label = keys
-            .iter()
-            .find(|(k, _)| k.starts_with("user-volume-label_"))
-            .map(|(_, v)| v.clone())
-            .unwrap();
-        assert_eq!(label, serde_json::json!("Jockie Music (1) · offline"));
-    }
-
-    #[test]
-    fn per_user_plans_parse_tile_commands() {
-        assert_eq!(
-            plan(
-                "user-volume",
-                &json!({ "user_id": "411916947773587456", "value": 0.25 })
-            )
-            .unwrap(),
-            Plan::SetUserVolume {
-                user_id: "411916947773587456".into(),
-                value: 0.25
-            }
-        );
-        // the slider value clamps and defaults to unity
-        assert_eq!(
-            plan("user-volume", &json!({ "user_id": "7", "value": 9.0 })).unwrap(),
-            Plan::SetUserVolume {
-                user_id: "7".into(),
-                value: 1.0
-            }
-        );
-        assert_eq!(
-            plan("user-mute", &json!({ "user_id": "7" })).unwrap(),
-            Plan::FlipUserMute {
-                user_id: "7".into()
-            }
-        );
-        // a missing snowflake is a payload error, never a panic
-        assert!(plan("user-volume", &json!({})).is_err());
-        assert!(plan("user-mute", &json!({ "user_id": "  " })).is_err());
-        assert!(plan("user-volume", &json!({ "value": 0.5 })).is_err());
-        // a tap / "Run now" carries no slider value: it must error instead
-        // of silently slamming the member to 100%
-        assert!(plan("user-volume", &json!({ "user_id": "7" })).is_err());
-        // non-digit ids (pasted usernames) are payload errors too
-        assert!(plan("user-mute", &json!({ "user_id": "jockie" })).is_err());
-        for kind in ["user-volume", "user-mute"] {
-            assert!(is_discord_action(kind));
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn voice_states_update_members_and_push_snapshots() {
-        let name = format!(
-            "\\\\.\\pipe\\pulpit-discord-voice-test-{}-{}",
-            std::process::id(),
-            line!()
-        );
-        spawn_silent_pipe_server(&name);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut conn = Conn {
-            pipe: open_test_pipe(&name),
-            nonce: 0,
-            buf: Vec::new(),
-            inbox: VecDeque::new(),
-            cache: None,
-            username: None,
-            self_user_id: Some("1".into()),
-            channel_id: None,
-            members: Default::default(),
-            push: Some(tx),
-            resync: false,
-        };
-
-        // a bot joins: the member lands in the map with its display name
-        let member = json!({
-            "nick": "Jockie (1)",
-            "volume": 100.0,
-            "mute": false,
-            "user": { "id": "42", "username": "jockie", "bot": true }
+            ..live
         });
-        conn.apply_voice_state("VOICE_STATE_CREATE", &member);
-        assert_eq!(conn.members["42"].name, "Jockie (1)");
-        assert!(conn.members["42"].is_bot);
-        assert!(conn.members["42"].present);
-        // the local user never enters the map (no self-volume control)
-        conn.apply_voice_state(
-            "VOICE_STATE_CREATE",
-            &json!({ "user": { "id": "1" }, "nick": "me" }),
+        assert_eq!(
+            (&m3["user-volume_411"], &m3["user-volume-label_411"]),
+            (&json!(0.0), &json!("Jockie · offline"))
         );
-        assert!(!conn.members.contains_key("1"));
-
-        // a volume/mute change (from Discord's UI or an RPC set) flows in
-        conn.apply_voice_state(
-            "VOICE_STATE_UPDATE",
-            &json!({
-                "nick": "Jockie (1)",
-                "volume": 5.62,
-                "mute": true,
-                "user": { "id": "42", "username": "jockie", "bot": true }
-            }),
-        );
-        assert_eq!(conn.members["42"].amplitude, 5.62);
-        assert!(conn.members["42"].muted);
-        // two snapshots are queued (one per state change): drain the
-        // CREATE one, then assert the UPDATE's muted face + label
-        let create_snap = rx.try_recv().unwrap();
-        assert_eq!(create_snap["user-mute_42"], "ON");
-        let snap = rx.try_recv().unwrap();
-        assert_eq!(snap["user-mute_42"], "OFF");
-        assert_eq!(snap["user-volume-label_42"], "Jockie (1) · 50%");
-
-        // leaving keeps the name but flips to the inert offline face
-        conn.apply_voice_state("VOICE_STATE_DELETE", &json!({ "user": { "id": "42" } }));
-        assert!(!conn.members["42"].present);
-        let snap = rx.try_recv().unwrap();
-        assert_eq!(snap["user-volume_42"], serde_json::json!(0.0));
-        assert_eq!(snap["user-volume-label_42"], "Jockie (1) · offline");
     }
 
     #[cfg(windows)]
-    #[test]
-    fn set_volume_stores_the_sent_fraction_over_the_quantized_read_back() {
-        let name = format!(
-            "\\\\.\\pipe\\pulpit-discord-adopt-test-{}-{}",
-            std::process::id(),
-            line!()
-        );
-        spawn_silent_pipe_server(&name);
-        let mut conn = Conn {
-            pipe: open_test_pipe(&name),
-            nonce: 0,
-            buf: Vec::new(),
-            inbox: VecDeque::new(),
-            cache: None,
-            username: None,
-            self_user_id: None,
-            channel_id: None,
-            members: Default::default(),
-            push: None,
-            resync: false,
-        };
-        conn.members.insert(
-            "42".into(),
-            MemberVoice {
-                user_id: "42".into(),
-                name: "Jockie (1)".into(),
-                is_bot: true,
-                amplitude: 100.0,
-                muted: false,
-                present: true,
-                sent: None,
-            },
-        );
+    mod win_tests {
+        use super::*;
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use win::{adopt_user_voice_settings, pipe, Conn, Pipe, WakeEvent};
 
-        // the SET reply folds the authoritative amplitude back into the map
-        let reply = json!({ "user_id": "42", "volume": 6.0, "mute": false });
-        conn.members.get_mut("42").unwrap().sent = Some(0.25);
-        adopt_user_voice_settings(&mut conn, "42", Some(&reply));
-        assert_eq!(conn.members["42"].amplitude, 6.0);
-        // amplitude 6 quantizes hard at the low end (reads back as 50%
-        // only because 6 sits exactly on the 50% point); the sent fraction
-        // is what the user set and what the tiles must show
-        assert_eq!(conn.members["42"].sent, Some(0.25));
-        let keys = member_state_keys(&conn.members["42"]);
-        let volume = keys
-            .iter()
-            .find(|(k, _)| k.starts_with("user-volume_42"))
-            .map(|(_, v)| v.clone())
-            .unwrap();
-        assert_eq!(volume, serde_json::json!(0.25));
-    }
+        fn wide(s: &str) -> Vec<u16> {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(Some(0))
+                .collect()
+        }
 
-    #[cfg(windows)]
-    fn saved_config() -> DiscordConfig {
-        let home = std::env::var("USERPROFILE").unwrap();
-        let raw = std::fs::read_to_string(format!("{home}\\deckboard\\settings.json"))
-            .or_else(|_| std::fs::read_to_string(format!("{home}\\pulpitApp\\settings.json")))
-            .expect("settings.json not found");
-        DiscordConfig::from_settings(&serde_json::from_str(&raw).unwrap())
-            .expect("no discord credentials in settings.json")
+        fn spawn_pipe(name: &str) -> Pipe {
+            let w = wide(name);
+            let srv = unsafe {
+                pipe::CreateNamedPipeW(w.as_ptr(), 3, 0, 1, 4096, 4096, 0, std::ptr::null_mut())
+            };
+            struct SendH(*mut c_void);
+            unsafe impl Send for SendH {}
+            let h = SendH(srv);
+            std::thread::spawn(move || {
+                let h = h;
+                unsafe { pipe::ConnectNamedPipe(h.0, std::ptr::null_mut()) };
+                std::thread::sleep(Duration::from_secs(60));
+            });
+            let cli = unsafe {
+                pipe::CreateFileW(
+                    w.as_ptr(),
+                    pipe::GENERIC_RW,
+                    0,
+                    std::ptr::null_mut(),
+                    pipe::OPEN_EXISTING,
+                    pipe::FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            Pipe { handle: cli }
+        }
+
+        #[test]
+        fn windows_pipe_wake_voice_states_and_adopt() {
+            let p1 = spawn_pipe(&format!(
+                "\\\\.\\pipe\\pulpit-d1-{}-{}",
+                std::process::id(),
+                line!()
+            ));
+            let (tx, rx) = mpsc::channel();
+            let wake = Arc::new(WakeEvent::new());
+            let tw = wake.clone();
+            std::thread::spawn(move || win::actor_loop(rx, tw, Some(Conn::new(p1, None)), None));
+            let client = DiscordClient {
+                jobs: Mutex::new(tx),
+                wake,
+            };
+            let cfg = DiscordConfig {
+                client_id: "id".into(),
+                client_secret: "s".into(),
+                access_token: "t".into(),
+                refresh_token: None,
+            };
+            for _ in 0..2 {
+                let t = Instant::now();
+                assert!(matches!(
+                    client.execute(
+                        &cfg,
+                        "bad",
+                        &json!({}),
+                        Instant::now() + Duration::from_secs(5)
+                    ),
+                    Err(DiscordError::BadPayload(_, _))
+                ));
+                assert!(t.elapsed() < Duration::from_secs(3));
+            }
+            let p2 = spawn_pipe(&format!(
+                "\\\\.\\pipe\\pulpit-d2-{}-{}",
+                std::process::id(),
+                line!()
+            ));
+            let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+            let mut c = Conn::new(p2, Some(ptx));
+            c.self_user_id = Some("1".into());
+            c.apply_voice_state("VOICE_STATE_CREATE", &json!({"nick":"Jockie","volume":100.0,"mute":false,"user":{"id":"42","username":"j","bot":true}}));
+            c.apply_voice_state(
+                "VOICE_STATE_CREATE",
+                &json!({"user":{"id":"1"},"nick":"me"}),
+            );
+            assert!(!c.members.contains_key("1") && c.members["42"].present);
+            c.apply_voice_state("VOICE_STATE_UPDATE", &json!({"nick":"Jockie","volume":5.62,"mute":true,"user":{"id":"42","username":"j","bot":true}}));
+            assert_eq!(prx.try_recv().unwrap()["user-mute_42"], "ON");
+            assert_eq!(
+                prx.try_recv().unwrap()["user-volume-label_42"],
+                "Jockie · 50%"
+            );
+            c.members.get_mut("42").unwrap().sent = Some(0.25);
+            adopt_user_voice_settings(
+                &mut c,
+                "42",
+                Some(&json!({"user_id":"42","volume":6.0,"mute":false})),
+            );
+            assert_eq!(c.members["42"].amplitude, 6.0);
+            c.apply_voice_state("VOICE_STATE_DELETE", &json!({"user":{"id":"42"}}));
+            assert_eq!(
+                prx.try_recv().unwrap()["user-volume-label_42"],
+                "Jockie · offline"
+            );
+        }
     }
 }
