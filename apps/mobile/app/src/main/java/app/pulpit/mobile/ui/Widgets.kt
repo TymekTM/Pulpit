@@ -1,699 +1,256 @@
-//! Widget templates over protocol v2: graph sparkline fed by the server's
-//! series ring buffer, knob, list, and the locally rendered clock (the
-//! tile announces itself via `params.widget = "clock"`).
-
 package app.pulpit.mobile.ui
 
 import android.content.Context
 import android.os.SystemClock
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.*
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.pulpit.mobile.proto.ChannelInfo
 import app.pulpit.mobile.proto.Tile
-import app.pulpit.mobile.proto.V2
 import kotlinx.coroutines.delay
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
-import kotlin.math.atan2
-import kotlin.math.ceil
-import kotlin.math.cos
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
-import kotlin.math.sin
+import kotlinx.serialization.json.*
+import java.text.SimpleDateFormat
+import java.util.*
+import kotlin.math.*
 
-private fun parse(value: Double?): String =
-    if (value == null) "" else if (value == ceil(value)) value.toInt().toString() else "%.1f".format(value)
-
-/** Static busy ring, shared by the board overlay and the connect
- *  screen: deck tablets often run with animator scales off, which
- *  freezes an indeterminate spinner into an invisible dot. A fixed
- *  300-degree arc reads as "busy" on every device (round 4, MOB-04). */
 @Composable
-fun RingSpinner(modifier: Modifier = Modifier) {
-    Canvas(modifier.size(34.dp)) {
-        drawArc(
-            color = Color.White,
-            startAngle = -90f,
-            sweepAngle = 300f,
-            useCenter = false,
-            style = Stroke(width = 6f, cap = StrokeCap.Round),
-        )
-    }
-}
+fun RingSpinner(modifier: Modifier = Modifier) =
+    Canvas(modifier.size(34.dp)) { drawArc(Color.White, -90f, 300f, false, style = Stroke(6f, cap = StrokeCap.Round)) }
 
-/** Clock visual styles. Tapping the tile cycles to the next entry and
- *  the choice persists per tile id in shared preferences. */
 val CLOCK_STYLES = listOf("icon", "big", "analog", "date")
 
-private fun clockText(cal: java.util.Calendar, twelveHour: Boolean): String {
-    val minute = cal.get(java.util.Calendar.MINUTE).toString().padStart(2, '0')
-    return if (twelveHour) {
-        val h = cal.get(java.util.Calendar.HOUR_OF_DAY)
-        val hour12 = if (h % 12 == 0) 12 else h % 12
-        val ampm = if (cal.get(java.util.Calendar.AM_PM) == java.util.Calendar.AM) "AM" else "PM"
-        "$hour12:$minute $ampm"
-    } else {
-        "${cal.get(java.util.Calendar.HOUR_OF_DAY).toString().padStart(2, '0')}:$minute"
-    }
+private fun clockText(cal: Calendar, h12: Boolean): String {
+    val m = cal.get(Calendar.MINUTE).toString().padStart(2, '0')
+    val h = cal.get(Calendar.HOUR_OF_DAY)
+    return if (h12) "${if (h % 12 == 0) 12 else h % 12}:$m ${if (cal.get(Calendar.AM_PM) == Calendar.AM) "AM" else "PM"}"
+    else "${h.toString().padStart(2, '0')}:$m"
 }
 
-private fun hand(center: Offset, angleDeg: Double, len: Float): Offset {
-    val a = Math.toRadians(angleDeg)
-    return center + Offset((len * sin(a)).toFloat(), (-len * cos(a)).toFloat())
-}
+private fun hand(c: Offset, deg: Double, len: Float) =
+    Math.toRadians(deg).let { a -> c + Offset((len * sin(a)).toFloat(), (-len * cos(a)).toFloat()) }
 
-/** Native clock. `params.clock_format` ("12h"/"24h") picks the format;
- *  the time itself comes from the device and re-renders right after each
- *  minute boundary, no JS round-trip. Tapping the tile cycles CLOCK_STYLES. */
 @Composable
-fun ClockTile(
-    tile: Tile,
-    icon: String,
-    iconFamily: FontFamily,
-    titleColor: Color,
-    modifier: Modifier = Modifier,
-) {
-    val context = LocalContext.current
-    val prefs = remember(tile.id) { context.getSharedPreferences("pulpit", Context.MODE_PRIVATE) }
-    var style by remember(tile.id) {
-        mutableStateOf(prefs.getString("clock_style_${tile.id}", "icon") ?: "icon")
-    }
-    var now by remember(tile.id) { mutableStateOf(java.util.Calendar.getInstance()) }
+private fun OneLine(
+    text: String, size: TextUnit, color: Color, modifier: Modifier = Modifier,
+    weight: FontWeight? = null, letterSpacing: TextUnit = TextUnit.Unspecified, maxLines: Int = 1, lineHeight: TextUnit = TextUnit.Unspecified,
+) = Text(text, modifier, color, size, fontWeight = weight, letterSpacing = letterSpacing, lineHeight = lineHeight, overflow = TextOverflow.Ellipsis, maxLines = maxLines)
+
+@Composable
+fun ClockTile(tile: Tile, icon: String, iconFamily: FontFamily, titleColor: Color, modifier: Modifier = Modifier) {
+    val prefs = LocalContext.current.let { ctx -> remember(tile.id) { ctx.getSharedPreferences("pulpit", Context.MODE_PRIVATE) } }
+    var style by remember(tile.id) { mutableStateOf(prefs.getString("clock_style_${tile.id}", "icon") ?: "icon") }
+    var now by remember(tile.id) { mutableStateOf(Calendar.getInstance()) }
     LaunchedEffect(tile.id) {
         while (true) {
-            now = java.util.Calendar.getInstance()
-            delay(60_000L - (now.get(java.util.Calendar.SECOND) * 1000L + now.get(java.util.Calendar.MILLISECOND)))
+            now = Calendar.getInstance()
+            delay(60_000L - (now.get(Calendar.SECOND) * 1000L + now.get(Calendar.MILLISECOND)))
         }
     }
     Box(
-        modifier
-            .fillMaxSize()
-            .pointerInput(tile.id) {
-                detectTapGestures(onTap = {
-                    style = CLOCK_STYLES[(CLOCK_STYLES.indexOf(style) + 1) % CLOCK_STYLES.size]
-                    prefs.edit().putString("clock_style_${tile.id}", style).apply()
-                })
-            },
-        contentAlignment = Alignment.Center,
+        modifier.fillMaxSize().pointerInput(tile.id) {
+            detectTapGestures(onTap = {
+                style = CLOCK_STYLES[(CLOCK_STYLES.indexOf(style) + 1) % CLOCK_STYLES.size]
+                prefs.edit().putString("clock_style_${tile.id}", style).apply()
+            })
+        },
+        Alignment.Center,
     ) {
-        val twelveHour = tile.param("clock_format") == "12h"
+        val text = clockText(now, tile.param("clock_format") == "12h")
         when (style) {
-            // huge bare time filling the tile
-            "big" -> Text(
-                text = clockText(now, twelveHour),
-                fontSize = 30.sp,
-                fontWeight = FontWeight.Bold,
-                color = titleColor,
-            )
-            // drawn face with hour and minute hands
+            "big" -> Text(text, fontSize = 30.sp, fontWeight = FontWeight.Bold, color = titleColor)
             "analog" -> Canvas(Modifier.fillMaxSize().padding(12.dp)) {
-                val stroke = 4f
-                val radius = min(size.width, size.height) / 2f - stroke
-                val center = Offset(size.width / 2f, size.height / 2f)
-                drawCircle(titleColor, radius = radius, center = center, style = Stroke(stroke))
-                repeat(4) { i ->
-                    drawLine(
-                        titleColor,
-                        start = hand(center, i * 90.0, radius * 0.82f),
-                        end = hand(center, i * 90.0, radius),
-                        strokeWidth = stroke,
-                        cap = StrokeCap.Round,
-                    )
-                }
-                val cal = now
-                val minuteAngle = cal.get(java.util.Calendar.MINUTE) / 60.0 * 360.0
-                val hourAngle = (cal.get(java.util.Calendar.HOUR_OF_DAY) % 12) / 12.0 * 360.0 +
-                    cal.get(java.util.Calendar.MINUTE) / 720.0 * 360.0
-                drawLine(
-                    titleColor,
-                    start = center,
-                    end = hand(center, hourAngle, radius * 0.5f),
-                    strokeWidth = stroke * 1.6f,
-                    cap = StrokeCap.Round,
-                )
-                drawLine(
-                    titleColor,
-                    start = center,
-                    end = hand(center, minuteAngle, radius * 0.78f),
-                    strokeWidth = stroke,
-                    cap = StrokeCap.Round,
-                )
-                drawCircle(titleColor, radius = stroke * 1.2f, center = center)
+                val sw = 4f; val r = min(size.width, size.height) / 2f - sw; val c = Offset(size.width / 2f, size.height / 2f); val m = now.get(Calendar.MINUTE)
+                drawCircle(titleColor, r, c, style = Stroke(sw))
+                repeat(4) { i -> drawLine(titleColor, hand(c, i * 90.0, r * 0.82f), hand(c, i * 90.0, r), sw, StrokeCap.Round) }
+                drawLine(titleColor, c, hand(c, (now.get(Calendar.HOUR_OF_DAY) % 12) * 30.0 + m * 0.5, r * 0.5f), sw * 1.6f, StrokeCap.Round)
+                drawLine(titleColor, c, hand(c, m * 6.0, r * 0.78f), sw, StrokeCap.Round); drawCircle(titleColor, sw * 1.2f, c)
             }
-            // time with the weekday and date underneath
             "date" -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = clockText(now, twelveHour),
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = titleColor,
-                )
-                Text(
-                    text = java.text.SimpleDateFormat("EEE d.MM", java.util.Locale.getDefault())
-                        .format(now.time),
-                    fontSize = 11.sp,
-                    color = titleColor.copy(alpha = 0.75f),
-                )
+                Text(text, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = titleColor)
+                Text(SimpleDateFormat("EEE d.MM", Locale.getDefault()).format(now.time), fontSize = 11.sp, color = titleColor.copy(alpha = 0.75f))
             }
-            // original look: glyph above the time
             else -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                if (icon.isNotEmpty()) {
-                    Text(
-                        text = icon,
-                        fontFamily = iconFamily,
-                        fontSize = 20.sp,
-                        color = titleColor,
-                    )
-                }
-                Text(
-                    text = clockText(now, twelveHour),
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = titleColor,
-                )
+                if (icon.isNotEmpty()) Text(icon, fontFamily = iconFamily, fontSize = 20.sp, color = titleColor)
+                Text(text, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = titleColor)
             }
         }
     }
 }
 
-/** Line chart of the server-side series window. Mirrors the desktop
- * editor's graph tile: bold title over a big current value (with the
- * channel's unit suffix) in the top-left, the chart bleeding to the
- * bottom edges. Title and suffix come from the tile or the welcome
- * catalog (captured by the server from pushed custom values). */
 @Composable
-fun GraphTile(
-    tile: Tile,
-    history: SeriesWindow,
-    liveText: String?,
-    channel: ChannelInfo?,
-    titleColor: Color,
-    modifier: Modifier = Modifier,
-) {
+fun GraphTile(tile: Tile, history: SeriesWindow, liveText: String?, channel: ChannelInfo?, titleColor: Color, modifier: Modifier = Modifier) {
     val lineColor = titleColor.copy(alpha = 0.9f)
     val title = tile.style?.title ?: channel?.title
-    val suffix = channel?.suffix.orEmpty()
-    Column(
-        modifier.fillMaxSize(),
-    ) {
+    val lastStr = history.points.lastOrNull()?.let { if (it == floor(it) && !it.isInfinite()) it.toLong().toString() else it.toString() }
+    Column(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxWidth().padding(start = 8.dp, top = 6.dp, end = 8.dp)) {
-            if (!title.isNullOrEmpty()) {
-                Text(
-                    text = title,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = titleColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                text = (liveText ?: liveFromSeries(history).orEmpty()) + suffix,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                color = titleColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (!title.isNullOrEmpty()) OneLine(title, 12.sp, titleColor, weight = FontWeight.Bold)
+            OneLine((liveText ?: lastStr.orEmpty()) + channel?.suffix.orEmpty(), 19.sp, titleColor, weight = FontWeight.Bold)
         }
         Canvas(Modifier.fillMaxWidth().fillMaxHeight()) {
-            // The server keeps a 120-point window; that is denser than a
-            // tile can show, so bucket-average down to MAX_DRAWN_POINTS -
-            // same shape, calmer line.
-            val points = downsample(history.points, MAX_DRAWN_POINTS)
-            if (points.size < 2) return@Canvas
-            // Normalize to the window's own min..max with a 5% pad - the
-            // exact rule of the desktop's sparkline (TileCell.vue
-            // sparkPoints: min, max, span = max - min || 1, y = 95 - t *
-            // 90), so both surfaces draw the same amplitude from the
-            // same series: a machine idling at 2-4% spans the full tile
-            // on both, instead of a fraction of it here.
-            val minV = points.min()
-            val span = (points.max() - minV).takeIf { it != 0.0 } ?: 1.0
-            val stepX = size.width / (points.size - 1)
-            val line = Path()
-            points.forEachIndexed { i, v ->
-                val x = i * stepX
-                val y = size.height - (sparkY(v, minV, span) * size.height).toFloat()
-                if (i == 0) line.moveTo(x, y) else line.lineTo(x, y)
+            val pts = downsample(history.points, 40)
+            if (pts.size < 2) return@Canvas
+            val minV = pts.min(); val span = (pts.max() - minV).takeIf { it != 0.0 } ?: 1.0
+            val stepX = size.width / (pts.size - 1)
+            val line = Path().apply {
+                pts.forEachIndexed { i, v ->
+                    val x = i * stepX; val y = size.height - (sparkY(v, minV, span) * size.height).toFloat()
+                    if (i == 0) moveTo(x, y) else lineTo(x, y)
+                }
             }
-            // wash the area under the curve with a lighter tone of the
-            // line color so the filled side reads as background, not data
-            val area = Path().apply {
-                addPath(line)
-                lineTo(size.width, size.height)
-                lineTo(0f, size.height)
-                close()
-            }
-            drawPath(area, lineColor.copy(alpha = 0.35f))
-            drawPath(line, lineColor, style = Stroke(width = 3f, cap = StrokeCap.Round))
+            drawPath(Path().apply { addPath(line); lineTo(size.width, size.height); lineTo(0f, size.height); close() }, lineColor.copy(alpha = 0.35f))
+            drawPath(line, lineColor, style = Stroke(3f, cap = StrokeCap.Round))
         }
     }
 }
 
-/** Newest series point as text - covers the gap between a (re)connect
- *  (only `state.sync` arrived, no patch yet) and the next producer push. */
-private fun liveFromSeries(history: SeriesWindow): String? {
-    val last = history.points.lastOrNull() ?: return null
-    return if (last == kotlin.math.floor(last) && !last.isInfinite()) {
-        last.toLong().toString()
-    } else {
-        last.toString()
-    }
-}
+internal fun sparkY(v: Double, min: Double, span: Double) = 0.95 - ((v - min) / span) * 0.90
 
-/** Upper bound on points drawn per chart; larger windows are averaged
- *  per bucket so small tiles stay readable. */
-private const val MAX_DRAWN_POINTS = 40
-
-/** Sparkline y fraction (0 = top of the tile, 1 = bottom) over the
- *  window's min..max with the desktop's 5% padding - the exact rule of
- *  TileCell.vue's sparkPoints (`95 - t * 90` in percent space), kept
- *  here as the single shared formula (MOB-08). */
-internal fun sparkY(v: Double, min: Double, span: Double): Double =
-    0.95 - ((v - min) / span) * 0.90
-
-/** Bucket-average [history] down to at most [max] points (keeps shape,
- *  drops jitter). A no-op when the window already fits. */
 internal fun downsample(history: List<Double>, max: Int): List<Double> {
     if (history.size <= max) return history
-    val bucket = history.size.toDouble() / max
-    return List(max) { i ->
-        val from = kotlin.math.floor(i * bucket).toInt()
-        val to = minOf(kotlin.math.ceil((i + 1) * bucket).toInt(), history.size)
-        history.subList(from, to).average()
-    }
+    val b = history.size.toDouble() / max
+    return List(max) { i -> history.subList(floor(i * b).toInt(), minOf(ceil((i + 1) * b).toInt(), history.size)).average() }
 }
 
-/**
- * Circular control: drag around the center to set a 0..1 value, sent via
- * the same slide interaction as slider tiles.
- */
 @Composable
 fun KnobTile(
-    tile: Tile,
-    iconColor: Color,
-    titleColor: Color,
-    liveValue: Double?,
-    onSlider: (Float) -> Unit,
-    onGesture: (String) -> Unit = {},
-    modifier: Modifier = Modifier,
+    tile: Tile, iconColor: Color, titleColor: Color, liveValue: Double?,
+    onSlider: (Float) -> Unit, onGesture: (String) -> Unit = {}, modifier: Modifier = Modifier,
 ) {
-    // one drag protocol with the slider template (MOB-13): see
-    // SlideDragController for the live-echo and convergence policy
-    val haptics = LocalHaptics.current
-    val onStepTick: () -> Unit = remember(haptics) { { haptics.sliderTick() } }
+    val haptics = LocalHaptics.current; val onStepTick = remember(haptics) { { haptics.sliderTick() } }
     val slide = remember(tile.id) { SlideDragController() }
-    // see ButtonTile (Tile.kt): the drag block outlives a live tile edit
-    val live by rememberUpdatedState(liveValue)
-    val sendSlide by rememberUpdatedState(onSlider)
-    val sendGesture by rememberUpdatedState(onGesture)
-    val currentTile by rememberUpdatedState(tile)
+    val live by rememberUpdatedState(liveValue); val sendSlide by rememberUpdatedState(onSlider)
+    val sendGesture by rememberUpdatedState(onGesture); val currentTile by rememberUpdatedState(tile)
     val value = slide.current(liveValue)
     LaunchedEffect(liveValue) { slide.onLive(liveValue) }
     val arcColor = tile.style?.color2?.let { hex(it, titleColor) } ?: titleColor
 
     Box(
-        modifier
-            .fillMaxSize()
-            .pointerInput(tile.id) {
-                detectDragGestures(
-                    onDrag = { change, _ ->
-                        change.consume()
-                        val center = Offset(size.width / 2f, size.height / 2f)
-                        val pos = change.position - center
-                        // screen angles are clockwise-down; convert so that
-                        // value grows clockwise from the top (like a dial)
-                        var angle = Math.toDegrees(atan2(pos.x.toDouble(), -pos.y.toDouble()))
-                        if (angle < 0) angle += 360.0
-                        val radius = max(1.0, kotlin.math.hypot(pos.x.toDouble(), pos.y.toDouble()))
-                        val ring = radius.coerceAtMost(size.width / 2.0)
-                        val dead = ring * 0.25
-                        val cur = slide.current(live)
-                        val raw = ((angle - 135.0 + 360.0) % 360.0) / 270.0
-                        val clamped = raw.coerceIn(0.0, 1.0).toFloat()
-                        val scaled = if (radius < dead) cur else clamped
-                        if (scaled != cur) {
-                            slide.move(scaled, onStepTick, send = sendSlide)
-                        }
-                    },
-                    onDragEnd = {
-                        // converge: the last sampled value always reaches
-                        // the server, throttling only smooths the path
-                        slide.end(live, send = sendSlide)
-                    },
-                    onDragCancel = {
-                        // a cancelled drag still commits its last sampled
-                        // position (like the desktop), then follows live
-                        slide.cancel(live, send = sendSlide)
-                    },
-                )
-            }
-            // double-tap reset (declared only for tiles with a default
-            // value), same snap-then-echo policy as the slider template
-            .then(
-                if (tile.interacts(V2.INT_DOUBLE_TAP)) {
-                    Modifier.pointerInput(tile.id, tile.interactions) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                haptics.heavy()
-                                currentTile.sliderDefault()?.let { slide.snap(it, live) }
-                                sendGesture(V2.INT_DOUBLE_TAP)
-                            },
-                        )
-                    }
-                } else {
-                    Modifier
+        modifier.fillMaxSize().pointerInput(tile.id) {
+            detectDragGestures(
+                onDrag = { change, _ ->
+                    change.consume()
+                    val pos = change.position - Offset(size.width / 2f, size.height / 2f)
+                    val angle = (Math.toDegrees(atan2(pos.x.toDouble(), -pos.y.toDouble())) + 360.0) % 360.0
+                    val radius = max(1.0, hypot(pos.x.toDouble(), pos.y.toDouble())); val cur = slide.current(live)
+                    val scaled = if (radius < radius.coerceAtMost(size.width / 2.0) * 0.25) cur
+                    else (((angle - 135.0 + 360.0) % 360.0) / 270.0).coerceIn(0.0, 1.0).toFloat()
+                    if (scaled != cur) slide.move(scaled, onStepTick, sendSlide)
                 },
-            ),
-        contentAlignment = Alignment.Center,
+                onDragEnd = { slide.end(live, sendSlide) }, onDragCancel = { slide.cancel(live, sendSlide) },
+            )
+        }.doubleTapReset(tile, slide, { live }, { currentTile }, haptics, { sendGesture }),
+        Alignment.Center,
     ) {
         Canvas(Modifier.fillMaxSize().padding(10.dp)) {
-            val stroke = 10f
-            val inset = stroke
-            val arcDim = titleColor.copy(alpha = 0.25f)
-            // background ring: 270 degrees starting bottom-left
-            drawArc(
-                color = arcDim,
-                startAngle = 135f,
-                sweepAngle = 270f,
-                useCenter = false,
-                style = Stroke(stroke),
-            )
-            drawArc(
-                color = arcColor,
-                startAngle = 135f,
-                sweepAngle = 270f * value,
-                useCenter = false,
-                style = Stroke(stroke),
-            )
-            // pointer dot at the current angle
-            val angle = Math.toRadians((135.0 + 270.0 * value).toDouble())
-            val radius = min(size.width, size.height) / 2f - inset
-            drawCircle(
-                color = iconColor,
-                radius = stroke,
-                center = Offset(
-                    center.x + radius * cos(angle).toFloat(),
-                    center.y + radius * sin(angle).toFloat(),
-                ),
-            )
+            val sw = 10f
+            drawArc(titleColor.copy(alpha = 0.25f), 135f, 270f, false, style = Stroke(sw))
+            drawArc(arcColor, 135f, 270f * value, false, style = Stroke(sw))
+            val ang = Math.toRadians(135.0 + 270.0 * value); val r = min(size.width, size.height) / 2f - sw
+            drawCircle(iconColor, sw, Offset(center.x + r * cos(ang).toFloat(), center.y + r * sin(ang).toFloat()))
         }
-        Text(
-            text = parse(value.toDouble()),
-            fontSize = 16.sp,
-            fontWeight = FontWeight.Bold,
-            color = titleColor,
-        )
+        val d = value.toDouble()
+        Text(if (d == ceil(d)) d.toInt().toString() else "%.1f".format(d), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = titleColor)
     }
 }
 
-/**
- * Scrollable option list. Items come from the manifest (`params.items`)
- * or from the live list value when the extension pushes an array. Tapping
- * an item selects it and fires the tile's tap.
- */
 @Composable
-fun ListTile(
-    tile: Tile,
-    items: TileItems,
-    titleColor: Color,
-    onPress: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var selected by remember(tile.id) { androidx.compose.runtime.mutableStateOf(-1) }
-    Column(
-        modifier
-            .fillMaxSize()
-            .padding(4.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .background(titleColor.copy(alpha = 0.08f)),
-    ) {
-        if (!tile.style?.title.isNullOrEmpty()) {
-            Text(
-                text = tile.style?.title.orEmpty(),
-                fontSize = 11.sp,
-                color = titleColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(start = 6.dp, top = 4.dp),
-            )
-        }
+fun ListTile(tile: Tile, items: TileItems, titleColor: Color, onPress: () -> Unit, modifier: Modifier = Modifier) {
+    var selected by remember(tile.id) { mutableIntStateOf(-1) }
+    Column(modifier.fillMaxSize().padding(4.dp).clip(RoundedCornerShape(6.dp)).background(titleColor.copy(alpha = 0.08f))) {
+        tile.style?.title?.takeIf { it.isNotEmpty() }?.let { OneLine(it, 11.sp, titleColor, Modifier.padding(start = 6.dp, top = 4.dp)) }
         LazyColumn(Modifier.fillMaxSize()) {
             itemsIndexed(items.values) { i, item ->
-                val highlight = i == selected
                 Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            selected = i
-                            onPress()
-                        }
-                        .background(if (highlight) titleColor.copy(alpha = 0.25f) else Color.Transparent)
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                    Modifier.fillMaxWidth().clickable { selected = i; onPress() }
+                        .background(if (i == selected) titleColor.copy(alpha = 0.25f) else Color.Transparent).padding(6.dp, 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = item,
-                        fontSize = 12.sp,
-                        color = titleColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                ) { OneLine(item, 12.sp, titleColor) }
             }
         }
     }
 }
 
-/** Items for a list tile: manifest items first, else a pushed array value. */
-fun listItems(tile: Tile, live: kotlinx.serialization.json.JsonElement?): List<String> {
-    val fromManifest = (tile.params as? kotlinx.serialization.json.JsonObject)
-        ?.get("items")
-        ?.let { el ->
-            (el as? kotlinx.serialization.json.JsonArray)?.mapNotNull { item ->
-                when (item) {
-                    is kotlinx.serialization.json.JsonPrimitive -> item.content
-                    is kotlinx.serialization.json.JsonObject ->
-                        item["label"]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
-                    else -> null
-                }
-            }
+fun listItems(tile: Tile, live: JsonElement?): List<String> {
+    val fromManifest = ((tile.params as? JsonObject)?.get("items") as? JsonArray)?.mapNotNull {
+        when (it) {
+            is JsonPrimitive -> it.content
+            is JsonObject -> it["label"]?.let { l -> runCatching { l.jsonPrimitive.content }.getOrNull() }
+            else -> null
         }
-    if (!fromManifest.isNullOrEmpty()) return fromManifest
-
-    return when (live) {
-        is kotlinx.serialization.json.JsonArray -> live.mapNotNull {
-            runCatching { it.jsonPrimitive.content }.getOrNull()
-        }
-        else -> emptyList()
     }
+    return if (!fromManifest.isNullOrEmpty()) fromManifest
+    else (live as? JsonArray)?.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull() }.orEmpty()
 }
 
-// ---- ai-dev status tiles (agents, plan limits) ------------------------------
-// The producer pushes a `{title, rows, compact, summary}` object onto the
-// tile's channel. Rendering mirrors the desktop editor: detail rows with a
-// state dot and a thin percent bar, a vertical provider stack with counts
-// when the tile cannot fit the detail, and a bar+percent mini view on 1x1.
+// -- Status tiles (ai-dev agents, plan limits, media now-playing) -----------
 
-/** Parses the status payload; null when the value is not one (plain
- *  arrays keep rendering through [listItems] as a plain option list).
- *
- *  Plan window filter (MOB-06): `params.windows` (normalized
- *  server-side from the legacy "windows:5h,week" options token; absent
- *  = both windows shown) drops the percent rows of unticked windows,
- *  and the summary line is recomputed from the worst visible percent
- *  row - the same rules the desktop touch mode applies to the raw
- *  options string. `hide_summary` (producer config) silences the line
- *  either way. */
-fun statusData(tile: Tile, live: kotlinx.serialization.json.JsonElement?): StatusData? {
+private val HASH_SHAPE = Regex("^[0-9a-fA-F]{8,64}$")
+private fun JsonObject.str(k: String) = runCatching { this[k]?.jsonPrimitive?.contentOrNull }.getOrNull()
+
+fun statusData(tile: Tile, live: JsonElement?): StatusData? {
     val obj = live as? JsonObject ?: return null
     val parsed = (obj["rows"] as? JsonArray)?.mapNotNull { el ->
         val r = el as? JsonObject ?: return@mapNotNull null
-        fun str(key: String) = r[key]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val state = str("state")
-        StatusRow(
-            label = str("label"),
-            value = str("value"),
-            state = state.ifEmpty { "off" },
-            percent = r["percent"]?.jsonPrimitive?.doubleOrNull,
-            provider = str("provider"),
-            isHeader = state == "header",
-        )
-    }.orEmpty()
-    if (parsed.isEmpty()) return null
-    val windows = planWindows(tile)
-    val rows = parsed.filter { !planWindowHidden(it.label, windows) }
+        val st = r.str("state").orEmpty()
+        StatusRow(r.str("label").orEmpty(), r.str("value").orEmpty(), st.ifEmpty { "off" }, r["percent"]?.jsonPrimitive?.doubleOrNull, r.str("provider").orEmpty(), st == "header")
+    }.orEmpty().ifEmpty { return null }
+
+    val windows = ((tile.params as? JsonObject)?.get("windows") as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }
+    val rows = parsed.filterNot { r -> windows != null && ((r.label.endsWith(" 5h") && "5h" !in windows) || (r.label.endsWith(" week") && "week" !in windows)) }
     val compact = (obj["compact"] as? JsonArray)?.mapNotNull { el ->
         val c = el as? JsonObject ?: return@mapNotNull null
-        val provider = c["provider"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-        StatusCompact(
-            provider = provider,
-            count = c["count"]?.jsonPrimitive?.intOrNull ?: 0,
-            state = c["state"]?.jsonPrimitive?.contentOrNull ?: "working",
-        )
+        val prov = c.str("provider") ?: return@mapNotNull null
+        StatusCompact(prov, c["count"]?.jsonPrimitive?.intOrNull ?: 0, c.str("state") ?: "working")
     }.orEmpty()
-    val summary = if (obj["hide_summary"]?.jsonPrimitive?.booleanOrNull == true) {
-        ""
-    } else {
-        val percentRows = rows.filter { it.percent != null }
-        if (percentRows.isEmpty()) {
-            obj["summary"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        } else {
-            // the producer summary names the worst window, which a
-            // filtered-out row may no longer be: recompute from the
-            // visible percent rows (desktop statusSummary)
-            val worst = percentRows.maxBy { it.percent ?: Double.NEGATIVE_INFINITY }
-            "${worst.label} ${Math.round(worst.percent ?: 0.0).toInt()}%"
-        }
+    val summary = if (obj["hide_summary"]?.jsonPrimitive?.booleanOrNull == true) "" else {
+        rows.filter { it.percent != null }.maxByOrNull { it.percent ?: Double.NEGATIVE_INFINITY }
+            ?.let { "${it.label} ${Math.round(it.percent ?: 0.0).toInt()}%" } ?: obj.str("summary").orEmpty()
     }
-    val rowStyle = obj["row_style"]?.jsonPrimitive?.contentOrNull ?: "name"
+    val progress = (obj["progress"] as? JsonObject)?.let { p ->
+        val pos = runCatching { p["position_ms"]?.jsonPrimitive?.doubleOrNull }.getOrNull()
+        val dur = runCatching { p["duration_ms"]?.jsonPrimitive?.doubleOrNull }.getOrNull()
+        val playing = runCatching { p["playing"]?.jsonPrimitive?.booleanOrNull }.getOrNull()
+        if (pos != null && dur != null && playing != null && dur > 0.0) StatusProgress(pos.toLong(), dur.toLong(), playing) else null
+    }
     return StatusData(
-        rows,
-        compact,
-        summary,
-        rowStyle,
-        statusImage(obj),
-        statusProgress(obj),
-        statusProvider(obj),
+        rows, compact, summary, obj.str("row_style") ?: "name",
+        obj.str("image")?.takeIf(HASH_SHAPE::matches), progress, obj.str("provider")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
     )
 }
 
-/** The payload's declared source brand ("spotify"), lowercased for
- *  matching: drives the media card's corner mark. Absent, empty or
- *  garbage reads as no brand - an unknown brand draws no mark, so a
- *  YouTube-in-Chrome session never wears Spotify's logo. */
-private fun statusProvider(obj: JsonObject): String? =
-    runCatching { obj["provider"]?.jsonPrimitive?.contentOrNull }
-        .getOrNull()
-        ?.trim()
-        ?.lowercase()
-        ?.takeIf { it.isNotEmpty() }
-
-/** The payload's album-art asset hash: a non-empty hex-looking string
- *  (the v2 AssetStore hashes are sha256 hex). Anything else - missing,
- *  empty, number, object - reads as no art; the strict shape keeps a
- *  garbage push out of the asset fetch's retry ladder. */
-private fun statusImage(obj: JsonObject): String? {
-    val hash = runCatching { obj["image"]?.jsonPrimitive?.contentOrNull }.getOrNull() ?: return null
-    return hash.takeIf { HASH_SHAPE.matches(it) }
-}
-
-private val HASH_SHAPE = Regex("^[0-9a-fA-F]{8,64}$")
-
-/** The payload's playback progress; null unless the object carries a
- *  usable position/duration/playing triple (missing or garbage -> null,
- *  old clients' payloads simply have no such field). */
-private fun statusProgress(obj: JsonObject): StatusProgress? {
-    val p = obj["progress"] as? JsonObject ?: return null
-    val position = runCatching { p["position_ms"]?.jsonPrimitive?.doubleOrNull }.getOrNull()
-    val duration = runCatching { p["duration_ms"]?.jsonPrimitive?.doubleOrNull }.getOrNull()
-    val playing = runCatching { p["playing"]?.jsonPrimitive?.booleanOrNull }.getOrNull()
-    if (position == null || duration == null || playing == null) return null
-    if (duration <= 0.0) return null
-    return StatusProgress(position.toLong(), duration.toLong(), playing)
-}
-
-/** Displayed playback position (ms), the client-side extrapolation of
- *  design §4: the payload carries no server timestamp (clocks differ),
- *  so [receivedAtMs] is the local time the payload arrived and the
- *  position advances by the elapsed local time while playing - clamped
- *  to the track - and freezes at the reported position when paused. */
 internal fun statusProgressAt(progress: StatusProgress, receivedAtMs: Long, nowMs: Long): Long {
     val base = progress.positionMs.coerceIn(0L, progress.durationMs)
-    if (!progress.playing) return base
-    val elapsed = (nowMs - receivedAtMs).coerceAtLeast(0L)
-    return minOf(progress.durationMs, base + elapsed)
+    return if (!progress.playing) base else minOf(progress.durationMs, base + (nowMs - receivedAtMs).coerceAtLeast(0L))
 }
 
-/** The kept plan windows of this tile ([Tile.params] "windows", an
- *  array of "5h"/"week"); null = no filter on the wire = both shown. */
-private fun planWindows(tile: Tile): List<String>? =
-    ((tile.params as? JsonObject)?.get("windows") as? JsonArray)
-        ?.mapNotNull { (it as? JsonPrimitive)?.content }
-
-/** True when the row belongs to a plan window the user unticked
- *  (labels end in " 5h"/" week"; every other row always shows). */
-private fun planWindowHidden(label: String, windows: List<String>?): Boolean {
-    if (windows == null) return false
-    if (label.endsWith(" 5h")) return !windows.contains("5h")
-    if (label.endsWith(" week")) return !windows.contains("week")
-    return false
+internal fun mmss(ms: Long) = (ms / 1000L).coerceAtLeast(0L).let { "${it / 60L}:${(it % 60L).toString().padStart(2, '0')}" }
+fun laneProvider(label: String) = label.split(" ").firstOrNull()?.lowercase().orEmpty().let { if (it == "glm") "zcode" else it }
+fun statusColor(state: String) = when (state) {
+    "working", "ok" -> Color(0xFF2ECC71); "attention", "warn" -> Color(0xFFF39C12)
+    "high", "error" -> Color(0xFFE74C3C); else -> Color(0xFF95A5A6)
 }
 
-/** "GLM 5h" -> "zcode": plan lane labels name the provider family. */
-fun laneProvider(label: String): String {
-    val first = label.split(" ").firstOrNull()?.lowercase().orEmpty()
-    return if (first == "glm") "zcode" else first
-}
-
-fun statusColor(state: String): Color = when (state) {
-    "working", "ok" -> Color(0xFF2ECC71)
-    "attention", "warn" -> Color(0xFFF39C12)
-    "high", "error" -> Color(0xFFE74C3C)
-    else -> Color(0xFF95A5A6)
-}
-
-/** Brand marks (24x24 paths) for the agent providers; the same official
- *  assets the desktop editor draws. */
 private val providerPaths = mapOf(
     "zcode" to "M12.606 1.806l-1.677 2.388c-0.258 0.374-0.697 0.606-1.161 0.606h-9.162V1.794C0.594 1.806 12.606 1.806 12.606 1.806zM24 1.806L9.6 22.206 0 22.206 14.4 1.806zM11.394 22.206l1.69-2.4c0.258-0.374 0.697-0.606 1.161-0.606h9.149v3.006H11.394z",
     "claude" to "m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z",
@@ -703,454 +260,126 @@ private val providerPaths = mapOf(
 )
 
 @Composable
-private fun ProviderGlyph(provider: String, size: Dp, alpha: Float = 0.85f, tint: Color = Color.White) {
-    val key = provider.lowercase()
-    val d = providerPaths[key] ?: return
-    // androidx.core's parser is the version-stable way to turn SVG path
-    // data into something compose draws; the paint is hoisted because the
-    // draw lambda runs on every frame. Tinted white like the editor's
-    // inline SVGs - a fresh Paint defaults to black, which vanished on
-    // the dark tiles.
-    val nativePath = remember(d) { androidx.core.graphics.PathParser.createPathFromPathData(d) }
-    val paint = remember(alpha, tint) {
-        android.graphics.Paint().apply {
-            style = android.graphics.Paint.Style.FILL
-            isAntiAlias = true
-            color = tint.copy(alpha = alpha).toArgb()
-        }
-    }
-    Canvas(Modifier.size(size)) {
-        scale(size.toPx() / 24f) {
-            drawIntoCanvas { canvas ->
-                canvas.nativeCanvas.drawPath(nativePath, paint)
-            }
-        }
-    }
+private fun ProviderGlyph(provider: String, size: Dp, alpha: Float = 0.85f) {
+    val d = providerPaths[provider.lowercase()] ?: return
+    val path = remember(d) { androidx.core.graphics.PathParser.createPathFromPathData(d) }
+    val paint = remember(alpha) { android.graphics.Paint().apply { style = android.graphics.Paint.Style.FILL; isAntiAlias = true; color = Color.White.copy(alpha = alpha).toArgb() } }
+    Canvas(Modifier.size(size)) { scale(size.toPx() / 24f) { drawIntoCanvas { it.nativeCanvas.drawPath(path, paint) } } }
 }
 
-@Composable
-private fun StatusDot(state: String) {
-    Box(
-        Modifier
-            .size(8.dp)
-            .clip(RoundedCornerShape(50))
-            .background(statusColor(state)),
-    )
-}
+@Composable private fun StatusDot(state: String) = Box(Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(statusColor(state)))
+@Composable private fun ProgressBar(fraction: Float, fillColor: Color, trackColor: Color, height: Dp, corner: Dp, modifier: Modifier = Modifier) =
+    Box(modifier.height(height).clip(RoundedCornerShape(corner)).background(trackColor)) { Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(height).background(fillColor)) }
 
 @Composable
-fun StatusTile(
-    tile: Tile,
-    data: StatusData,
-    titleColor: Color,
-    modifier: Modifier = Modifier,
-    art: ImageBitmap? = null,
-    receivedAtMs: Long = 0L,
-) {
-    val compact = data.compact.isNotEmpty() &&
-        (tile.h <= 1 || data.rows.size > tile.h * 4)
+fun StatusTile(tile: Tile, data: StatusData, titleColor: Color, modifier: Modifier = Modifier, art: ImageBitmap? = null, receivedAtMs: Long = 0L) {
+    val compact = data.compact.isNotEmpty() && (tile.h <= 1 || data.rows.size > tile.h * 4)
     val mini = !compact && tile.w <= 1 && tile.h <= 1 && data.rows.any { it.percent != null }
     when {
-        compact -> StatusCompactView(data, titleColor, modifier)
-        mini -> StatusMiniView(data, modifier)
-        // a payload with album art or playback progress (any producer's,
-        // not only spotify) gets the media layout: art whole, rows and
-        // progress bar below or beside it per the tile's aspect
-        art != null || data.progress != null ->
-            StatusMediaView(tile, data, art, receivedAtMs, modifier)
+        compact -> Row(modifier.fillMaxSize(), Arrangement.spacedBy(20.dp, Alignment.CenterHorizontally), Alignment.CenterVertically) {
+            data.compact.forEach { c ->
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    ProviderGlyph(c.provider, 34.dp)
+                    Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        StatusDot(c.state); Spacer(Modifier.size(5.dp))
+                        Text(c.count.toString(), fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.9f))
+                    }
+                }
+            }
+        }
+        mini -> Column(modifier.fillMaxSize().padding(8.dp), Arrangement.spacedBy(10.dp, Alignment.CenterVertically)) {
+            val accent = Color(0xFF1ABC9C)
+            data.rows.forEach { r ->
+                val pct = r.percent ?: return@forEach
+                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+                    ProviderGlyph(r.provider.ifEmpty { laneProvider(r.label) }, 12.dp, alpha = 0.8f)
+                    ProgressBar((pct / 100.0).toFloat(), accent, accent.copy(alpha = 0.18f), 8.dp, 2.dp, Modifier.weight(1f))
+                    Text("${pct.roundToInt()}%", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = accent)
+                }
+            }
+        }
+        art != null || data.progress != null -> StatusMediaView(tile, data, art, receivedAtMs, modifier)
         else -> StatusDetailView(data, titleColor, modifier)
     }
 }
 
-/** Detail: one dot-label-value row per entry, a thin percent bar under
- *  rows that carry one, and the producer's summary at the bottom. */
 @Composable
-private fun StatusDetailView(
-    data: StatusData,
-    titleColor: Color,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier
-            .fillMaxSize()
-            .padding(horizontal = 9.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
-    ) {
-        StatusDetailContent(data, titleColor)
-    }
-}
-
-/** The detail view's rows + summary, shared with the media layout that
- *  adds album art and the progress bar around it. */
-@Composable
-private fun StatusDetailContent(data: StatusData, titleColor: Color) {
-    Column(verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) {
+private fun StatusDetailView(data: StatusData, titleColor: Color, modifier: Modifier = Modifier) {
+    Column(modifier.fillMaxSize().padding(9.dp, 6.dp), Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) {
         data.rows.forEach { row ->
             Column {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val glyphProvider = row.provider.ifEmpty { laneProvider(row.label) }
-                    // dot pinned to the left edge; the identifier is the
-                    // text label OR the brand mark, never both (the
-                    // producer's row_style switch, defaulting to name)
-                    val showMark = !row.isHeader &&
-                        data.rowStyle == "logo" &&
-                        providerPaths.containsKey(glyphProvider.lowercase())
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val prov = row.provider.ifEmpty { laneProvider(row.label) }
+                    val showMark = !row.isHeader && data.rowStyle == "logo" && prov.lowercase() in providerPaths
                     if (!row.isHeader) {
-                        StatusDot(row.state)
-                        Spacer(Modifier.size(7.dp))
-                        if (showMark) {
-                            ProviderGlyph(glyphProvider, 17.dp, alpha = 0.72f)
-                            Spacer(Modifier.size(7.dp))
-                        }
+                        StatusDot(row.state); Spacer(Modifier.size(7.dp))
+                        if (showMark) { ProviderGlyph(prov, 17.dp, alpha = 0.72f); Spacer(Modifier.size(7.dp)) }
                     }
-                    if (!showMark) {
-                        Text(
-                            text = row.label,
-                            fontSize = if (row.isHeader) 9.5.sp else 11.sp,
-                            fontWeight = if (row.isHeader) FontWeight.Bold else FontWeight.SemiBold,
-                            letterSpacing = if (row.isHeader) 0.6.sp else 0.sp,
-                            color = titleColor.copy(alpha = if (row.isHeader) 0.55f else 1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                    }
+                    if (!showMark) OneLine(
+                        row.label, if (row.isHeader) 9.5.sp else 11.sp, titleColor.copy(alpha = if (row.isHeader) 0.55f else 1f),
+                        Modifier.weight(1f, fill = false), if (row.isHeader) FontWeight.Bold else FontWeight.SemiBold, if (row.isHeader) 0.6.sp else 0.sp,
+                    )
                     if (row.value.isNotEmpty()) {
                         Spacer(Modifier.size(6.dp))
-                        Text(
-                            text = row.value,
-                            fontSize = 10.5.sp,
-                            color = when (row.state) {
-                                "working", "ok" -> statusColor(row.state)
-                                "attention", "warn" -> statusColor(row.state)
-                                "done" -> Color.White.copy(alpha = 0.55f)
-                                else -> Color.White.copy(alpha = 0.85f)
-                            },
-                            maxLines = 1,
-                        )
+                        val vc = when (row.state) { "working", "ok", "attention", "warn" -> statusColor(row.state); "done" -> Color.White.copy(alpha = 0.55f); else -> Color.White.copy(alpha = 0.85f) }
+                        Text(row.value, fontSize = 10.5.sp, color = vc, maxLines = 1)
                     }
                 }
-                row.percent?.let { percent ->
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(top = 3.dp)
-                            .height(2.dp)
-                            .clip(RoundedCornerShape(1.dp))
-                            .background(Color.White.copy(alpha = 0.15f)),
-                    ) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth((percent.coerceIn(0.0, 100.0) / 100.0).toFloat())
-                                .height(2.dp)
-                                .background(statusColor(row.state)),
-                        )
-                    }
-                }
+                row.percent?.let { ProgressBar((it / 100.0).toFloat(), statusColor(row.state), Color.White.copy(alpha = 0.15f), 2.dp, 1.dp, Modifier.fillMaxWidth().padding(top = 3.dp)) }
             }
         }
-        if (data.summary.isNotEmpty()) {
-            Column {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                        .background(Color.White.copy(alpha = 0.14f)),
-                )
-                Text(
-                    text = data.summary,
-                    fontSize = 10.5.sp,
-                    color = Color.White.copy(alpha = 0.8f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 4.dp),
-                )
-            }
+        if (data.summary.isNotEmpty()) Column {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.14f)))
+            OneLine(data.summary, 10.5.sp, Color.White.copy(alpha = 0.8f), Modifier.padding(top = 4.dp))
         }
     }
 }
 
-/** Album art is shown whole: fit with the aspect kept, never cropped,
- *  tinted and with nothing drawn on top of it (design §4). */
-@Composable
-private fun StatusArt(bitmap: ImageBitmap, modifier: Modifier = Modifier) {
-    Image(
-        bitmap = bitmap,
-        contentDescription = null,
-        contentScale = ContentScale.Fit,
-        modifier = modifier,
-    )
-}
+private fun StatusData.rowValue(name: String) = rows.firstOrNull { it.label.equals(name, true) }?.value.orEmpty()
 
-/** Label-keyed row lookup (the media payload contract: Track / Artist /
- *  Album rows carry the card's title, artist and album). */
-private fun StatusData.rowValue(name: String): String =
-    rows.firstOrNull { it.label.equals(name, ignoreCase = true) }?.value.orEmpty()
-
-/** The media card's text block: the track title bold, the artist under
- *  it, and - only when BOTH dimensions have two cells, so the extra
- *  lines cannot truncate into noise - the album plus the payload's
- *  extra rows as one dim "Label: value" line each. The duplicated
- *  summary never renders here. Mirrors the TileCell.vue media card. */
 @Composable
-private fun StatusMediaText(data: StatusData, meta: Boolean, titleLines: Int) {
-    val title = data.rowValue("Track")
-    val artist = data.rowValue("Artist")
-    val extras = data.rows.filter {
-        !it.label.equals("Track", true) &&
-            !it.label.equals("Artist", true) &&
-            !it.label.equals("Album", true) &&
-            // Spotify's corner mark already names the source; the App
-            // row would just duplicate it and break parity with the
-            // dedicated spotify tile's card
-            !(data.provider == "spotify" && it.label.equals("App", true))
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (title.isNotEmpty()) {
-            Text(
-                text = title,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                lineHeight = 15.sp,
-                color = Color.White,
-                maxLines = titleLines,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (artist.isNotEmpty()) {
-            Text(
-                text = artist,
-                fontSize = 10.5.sp,
-                color = Color.White.copy(alpha = 0.65f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (meta) {
-            val album = data.rowValue("Album")
-            if (album.isNotEmpty()) {
-                Text(
-                    text = album,
-                    fontSize = 10.sp,
-                    color = Color.White.copy(alpha = 0.45f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            extras.forEach { row ->
-                Text(
-                    text = if (row.label.isNotEmpty()) "${row.label}: ${row.value}" else row.value,
-                    fontSize = 10.sp,
-                    color = Color.White.copy(alpha = 0.45f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+private fun StatusMediaView(tile: Tile, data: StatusData, art: ImageBitmap?, receivedAtMs: Long, modifier: Modifier = Modifier) {
+    val wide = tile.w >= 2 && tile.h >= 2; val titleLines = if (tile.h >= 2) 2 else 1
+    val pad = Modifier.fillMaxSize().padding(9.dp, 6.dp)
+    val textAndBar: @Composable () -> Unit = {
+        val title = data.rowValue("Track"); val artist = data.rowValue("Artist")
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (title.isNotEmpty()) OneLine(title, 12.sp, Color.White, weight = FontWeight.Bold, maxLines = titleLines, lineHeight = 15.sp)
+            if (artist.isNotEmpty()) OneLine(artist, 10.5.sp, Color.White.copy(alpha = 0.65f))
+            if (wide) {
+                val extras = data.rows.filter { r -> listOf("Track", "Artist", "Album").none { r.label.equals(it, true) } && !(data.provider == "spotify" && r.label.equals("App", true)) }
+                buildList {
+                    data.rowValue("Album").takeIf { it.isNotEmpty() }?.let(::add)
+                    extras.forEach { r -> add(if (r.label.isNotEmpty()) "${r.label}: ${r.value}" else r.value) }
+                }.forEach { OneLine(it, 10.sp, Color.White.copy(alpha = 0.45f)) }
             }
         }
+        data.progress?.let { StatusMediaBar(it, receivedAtMs, tile.w >= 2) }
     }
-}
-
-/** Media layout for a status payload that carries album art and/or
- *  playback progress: the art whole with a title/artist card below it
- *  (portrait/square tiles) or beside it (wide tiles), ending in the
- *  playback bar, and - only when the payload names a brand we mark -
- *  a small brand glyph in a tile corner outside the art. The art takes
- *  the spare height, so the text stays readable at any tile size. */
-@Composable
-private fun StatusMediaView(
-    tile: Tile,
-    data: StatusData,
-    art: ImageBitmap?,
-    receivedAtMs: Long,
-    modifier: Modifier = Modifier,
-) {
-    val wide = tile.w >= 2 && tile.h >= 2
-    val titleLines = if (tile.h >= 2) 2 else 1
     Box(modifier.fillMaxSize()) {
-        if (tile.w > tile.h) {
-            Row(
-                Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 9.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (art != null) {
-                    StatusArt(art, Modifier.weight(0.42f).fillMaxHeight())
-                }
-                Column(
-                    Modifier.weight(0.58f),
-                    verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
-                ) {
-                    StatusMediaText(data, meta = wide, titleLines = titleLines)
-                    data.progress?.let {
-                        StatusMediaBar(it, receivedAtMs, showTimes = tile.w >= 2)
-                    }
-                }
-            }
-        } else {
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 9.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                if (art != null) {
-                    StatusArt(art, Modifier.fillMaxWidth().weight(1f))
-                }
-                StatusMediaText(data, meta = wide, titleLines = titleLines)
-                data.progress?.let {
-                    StatusMediaBar(it, receivedAtMs, showTimes = tile.w >= 2)
-                }
-            }
+        if (tile.w > tile.h) Row(pad, Arrangement.spacedBy(9.dp), Alignment.CenterVertically) {
+            art?.let { Image(it, null, contentScale = ContentScale.Fit, modifier = Modifier.weight(0.42f).fillMaxHeight()) }
+            Column(Modifier.weight(0.58f), Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) { textAndBar() }
+        } else Column(pad, Arrangement.spacedBy(5.dp)) {
+            art?.let { Image(it, null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxWidth().weight(1f)) }
+            textAndBar()
         }
         if (art != null && data.provider == "spotify") {
-            // the mark belongs to Spotify only: the payload names its
-            // source, other players' covers stay unbranded
-            Text(
-                text = "\uf1bc",
-                fontFamily = FaBrands,
-                fontSize = 12.sp,
-                color = Color.White.copy(alpha = 0.8f),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(6.dp),
-            )
+            Text("\uf1bc", fontFamily = FaBrands, fontSize = 12.sp, color = Color.White.copy(alpha = 0.8f), modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
         }
     }
 }
 
-/** Thin playback bar with the payload's position extrapolated locally
- *  (statusProgressAt). The ~1 s ticker lives in this composable: it runs
- *  only while the payload says playing and the activity is started
- *  (backgrounded app or screen off: no ticks), a new payload restarts
- *  it, and leaving composition (board switch, tile removed) cancels it -
- *  paused or progress-less tiles never tick. */
 @Composable
 private fun StatusMediaBar(progress: StatusProgress, receivedAtMs: Long, showTimes: Boolean) {
-    var nowMs by remember(progress) { mutableStateOf(SystemClock.elapsedRealtime()) }
+    var nowMs by remember(progress) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     if (progress.playing) {
         val lifecycle = LocalLifecycleOwner.current.lifecycle
-        LaunchedEffect(progress, lifecycle) {
-            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (true) {
-                    nowMs = SystemClock.elapsedRealtime()
-                    delay(1_000L)
-                }
-            }
-        }
+        LaunchedEffect(progress, lifecycle) { lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { while (true) { nowMs = SystemClock.elapsedRealtime(); delay(1_000L) } } }
     }
-    val positionMs = statusProgressAt(progress, receivedAtMs, nowMs)
-    val fraction = (positionMs.toFloat() / progress.durationMs.toFloat()).coerceIn(0f, 1f)
+    val posMs = statusProgressAt(progress, receivedAtMs, nowMs)
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier
-                .weight(1f)
-                .height(2.dp)
-                .clip(RoundedCornerShape(1.dp))
-                .background(Color.White.copy(alpha = 0.15f)),
-        ) {
-            Box(
-                Modifier
-                    .fillMaxWidth(fraction)
-                    .height(2.dp)
-                    .background(Color.White.copy(alpha = 0.75f)),
-            )
-        }
-        if (showTimes) {
-            Spacer(Modifier.size(6.dp))
-            Text(
-                text = "${mmss(positionMs)} / ${mmss(progress.durationMs)}",
-                fontSize = 9.5.sp,
-                color = Color.White.copy(alpha = 0.7f),
-            )
-        }
-    }
-}
-
-/** m:ss without hours - playback clocks stay under an hour in practice
- *  and the text has to fit a tile row. */
-internal fun mmss(ms: Long): String {
-    val total = (ms / 1000L).coerceAtLeast(0L)
-    return "${total / 60L}:${(total % 60L).toString().padStart(2, '0')}"
-}
-
-/** Compact: vertical provider stack, each logo with its dot and the
- *  active+waiting count right below it. */
-@Composable
-private fun StatusCompactView(
-    data: StatusData,
-    titleColor: Color,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier.fillMaxSize(),
-        horizontalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        data.compact.forEach { c ->
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                ProviderGlyph(c.provider, 34.dp)
-                Row(
-                    Modifier.padding(top = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    StatusDot(c.state)
-                    Spacer(Modifier.size(5.dp))
-                    Text(
-                        text = c.count.toString(),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White.copy(alpha = 0.9f),
-                    )
-                }
-            }
-        }
-    }
-}
-
-/** Mini (1x1 plan tiles): glyph + accent bar + percentage per window. */
-@Composable
-private fun StatusMiniView(data: StatusData, modifier: Modifier = Modifier) {
-    val accent = Color(0xFF1ABC9C)
-    Column(
-        modifier
-            .fillMaxSize()
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
-    ) {
-        data.rows.forEach { row ->
-            val percent = row.percent ?: return@forEach
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ProviderGlyph(row.provider.ifEmpty { laneProvider(row.label) }, 12.dp, alpha = 0.8f)
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(accent.copy(alpha = 0.18f)),
-                ) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth((percent.coerceIn(0.0, 100.0) / 100.0).toFloat())
-                            .height(8.dp)
-                            .background(accent),
-                    )
-                }
-                Text(
-                    text = "${percent.roundToInt()}%",
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = accent,
-                )
-            }
-        }
+        ProgressBar(posMs.toFloat() / progress.durationMs.toFloat(), Color.White.copy(alpha = 0.75f), Color.White.copy(alpha = 0.15f), 2.dp, 1.dp, Modifier.weight(1f))
+        if (showTimes) { Spacer(Modifier.size(6.dp)); Text("${mmss(posMs)} / ${mmss(progress.durationMs)}", fontSize = 9.5.sp, color = Color.White.copy(alpha = 0.7f)) }
     }
 }

@@ -1,427 +1,160 @@
 import { describe, it, expect } from "vitest";
 import {
-  tileIconScale,
-  CATALOG,
-  STATE_BINDINGS,
-  VM_SLIDER_RESET,
-  stateActive,
-  boardDim,
-  clamp,
-  statusProgressAt,
-  mmss,
-  parsePlanWindows,
-  setPlanWindows,
+  tileIconScale, CATALOG, STATE_BINDINGS, VM_SLIDER_RESET, stateActive,
+  boardDim, clamp, statusProgressAt, mmss, parsePlanWindows, setPlanWindows,
 } from "../src/catalog.js";
 
 const entries = CATALOG.filter((c) => c.value);
 
-describe("CATALOG shape", () => {
-  it("has unique action values", () => {
+describe("CATALOG & STATE_BINDINGS invariants", () => {
+  it("keeps catalog structure, fields, selects, steps, VM indices, and sliders valid", () => {
     const values = entries.map((c) => c.value);
     expect(new Set(values).size).toBe(values.length);
-  });
-
-  it("gives every action a label, icon and color", () => {
-    for (const entry of entries) {
-      expect(entry.label, entry.value).toBeTruthy();
-      expect(entry.icon, entry.value).toBeTruthy();
-      expect(entry.color, entry.value).toMatch(/^#[0-9a-fA-F]{6}$/);
-    }
-  });
-
-  it("only uses known press/display modes", () => {
-    for (const entry of entries) {
-      if (entry.mode !== undefined) {
-        expect(["slider", "status", "graph"], entry.value).toContain(entry.mode);
-      }
-    }
-  });
-
-  it("keeps rows as header, divider or action", () => {
-    for (const row of CATALOG) {
-      const kinds = [row.header, row.divider, row.value].filter(Boolean);
-      expect(kinds.length, JSON.stringify(row)).toBe(1);
-    }
-  });
-
-  it("opens with a header and never stacks two dividers", () => {
     expect(CATALOG[0].header).toBeTruthy();
-    for (let i = 1; i < CATALOG.length; i++) {
-      expect(CATALOG[i].divider && CATALOG[i - 1].divider).toBeFalsy();
+    for (let i = 0; i < CATALOG.length; i++) {
+      expect([CATALOG[i].header, CATALOG[i].divider, CATALOG[i].value].filter(Boolean)).toHaveLength(1);
+      if (i > 0) expect(CATALOG[i].divider && CATALOG[i - 1].divider).toBeFalsy();
     }
-  });
-
-  it("gives every select field non-empty options with unique values", () => {
-    for (const entry of entries) {
-      for (const field of entry.fields || []) {
-        if (field.kind !== "select") continue;
-        expect(field.options.length, `${entry.value}.${field.key}`).toBeGreaterThan(0);
-        const values = field.options.map((o) => o.value);
-        expect(new Set(values).size, `${entry.value}.${field.key}`).toBe(values.length);
+    for (const e of entries) {
+      expect(e.label && e.icon, e.value).toBeTruthy();
+      expect(e.color, e.value).toMatch(/^#[0-9a-fA-F]{6}$/);
+      if (e.mode !== undefined) expect(["slider", "status", "graph"], e.value).toContain(e.mode);
+      const keys = (e.fields || []).map((f) => f.key);
+      expect(new Set(keys).size, e.value).toBe(keys.length);
+      for (const f of e.fields || []) {
+        if (f.kind === "select") {
+          expect(f.options.length, `${e.value}.${f.key}`).toBeGreaterThan(0);
+          expect(new Set(f.options.map((o) => o.value)).size).toBe(f.options.length);
+        }
+        if (f.showIf) {
+          const t = e.fields.find((x) => x.key === f.showIf.key);
+          expect(t, `${e.value}.${f.key}`).toBeTruthy();
+          if (t.kind === "select") expect(t.options.map((o) => o.value)).toContain(f.showIf.value);
+        }
       }
-    }
-  });
-
-  it("points every showIf at a sibling field and a real option", () => {
-    for (const entry of entries) {
-      for (const field of entry.fields || []) {
-        if (!field.showIf) continue;
-        const target = entry.fields.find((f) => f.key === field.showIf.key);
-        expect(target, `${entry.value}.${field.key}`).toBeTruthy();
-        if (target.kind === "select") {
-          expect(target.options.map((o) => o.value)).toContain(field.showIf.value);
+      if (e.select) {
+        const sv = e.select.map((o) => o.value);
+        expect(new Set(sv).size).toBe(sv.length);
+        if (e.init) expect(sv).toContain(e.init);
+      }
+      if (e.stepEditor) expect(e.stepEditor.types.map((t) => t.value)).toContain(e.stepEditor.addDefaults.type);
+      if (e.value.startsWith("vm-")) {
+        const idx = (e.fields || []).find((f) => f.key === "number");
+        if (idx) {
+          expect(idx.options.every((o) => typeof o.value === "number")).toBe(true);
+          expect(idx.options.map((o) => o.value)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
         }
       }
     }
-  });
-
-  it("keeps field keys unique per entry", () => {
-    for (const entry of entries) {
-      const keys = (entry.fields || []).map((f) => f.key);
-      expect(new Set(keys).size, entry.value).toBe(keys.length);
-    }
-  });
-
-  it("only offers raw-command selects with an init present in the list", () => {
-    for (const entry of entries.filter((e) => e.select)) {
-      const values = entry.select.map((o) => o.value);
-      expect(new Set(values).size).toBe(values.length);
-      if (entry.init) expect(values).toContain(entry.init);
-    }
-  });
-
-  it("gives step editors defaults that name one of their own step types", () => {
-    for (const entry of entries.filter((e) => e.stepEditor)) {
-      const types = entry.stepEditor.types.map((t) => t.value);
-      expect(types, entry.value).toContain(entry.stepEditor.addDefaults.type);
-    }
-  });
-
-  it("stores Voicemeeter indices as numbers (backend reads as_i64)", () => {
-    for (const entry of entries.filter((e) => e.value.startsWith("vm-"))) {
-      const index = (entry.fields || []).find((f) => f.key === "number");
-      if (!index) continue;
-      for (const opt of index.options) expect(typeof opt.value, entry.value).toBe("number");
-      expect(index.options.map((o) => o.value)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
-    }
-  });
-
-  it("labels the bus index with its A/B output channel", () => {
-    const bus = entries.find((e) => e.value === "vm-set-bus");
-    const labels = bus.fields.find((f) => f.key === "number").options.map((o) => o.label);
-    expect(labels[0]).toBe("0 (A1)");
-    expect(labels[5]).toBe("5 (B1)");
-    expect(labels[7]).toBe("7 (B3)");
-  });
-
-  it("marks the slider actions the backend exec_slider handles", () => {
-    const sliders = entries.filter((e) => e.mode === "slider").map((e) => e.value);
-    expect(sliders).toEqual(
-      expect.arrayContaining([
-        "speaker-volume",
-        "vm-slider-bus",
-        "vm-slider-strip",
-        "spotify-volume",
-        "spotify-seek",
-      ]),
+    const busLabels = entries.find((e) => e.value === "vm-set-bus").fields.find((f) => f.key === "number").options.map((o) => o.label);
+    expect([busLabels[0], busLabels[5], busLabels[7]]).toEqual(["0 (A1)", "5 (B1)", "7 (B3)"]);
+    expect(entries.filter((e) => e.mode === "slider").map((e) => e.value)).toEqual(
+      expect.arrayContaining(["speaker-volume", "vm-slider-bus", "vm-slider-strip", "spotify-volume", "spotify-seek"]),
     );
-  });
-});
 
-describe("STATE_BINDINGS", () => {
-  it("binds every dual entry", () => {
-    for (const entry of entries.filter((e) => e.dual)) {
-      expect(STATE_BINDINGS[entry.value], entry.value).toBeDefined();
-    }
-  });
-
-  it("never uses the dead app-state lane", () => {
-    for (const [type, binding] of Object.entries(STATE_BINDINGS)) {
-      expect(binding.app, type).toBeUndefined();
-    }
-  });
-
-  it("keys only real catalog entries or runtime vmod inputs", () => {
-    const values = new Set(entries.map((e) => e.value));
-    for (const type of Object.keys(STATE_BINDINGS)) {
-      expect(values.has(type) || type.startsWith("vmod-"), type).toBe(true);
-    }
-  });
-
-  it("names a comparison field that the entry's command actually has", () => {
-    for (const [type, binding] of Object.entries(STATE_BINDINGS)) {
-      const field = binding.cmd || binding.key;
-      if (!field) continue;
-      const entry = entries.find((e) => e.value === type);
-      expect(entry.fields.map((f) => f.key), type).toContain(field);
+    const valSet = new Set(values);
+    for (const e of entries.filter((x) => x.dual)) expect(STATE_BINDINGS[e.value], e.value).toBeDefined();
+    for (const [type, b] of Object.entries(STATE_BINDINGS)) {
+      expect(b.app, type).toBeUndefined();
+      expect(valSet.has(type) || type.startsWith("vmod-"), type).toBe(true);
+      const field = b.cmd || b.key;
+      if (field) expect(entries.find((e) => e.value === type).fields.map((f) => f.key), type).toContain(field);
     }
   });
 });
 
 describe("stateActive", () => {
   const volMute = { type: "vol", command: "vol_mute" };
-  const cv = { type: "my-var", command: "" };
-  const cvMeta = { "my-var": { mode: "custom-value" } };
   const speakerCmd = { speaker: "endpoint-a" };
   const speakerTile = { type: "speaker-device", command: JSON.stringify(speakerCmd) };
 
-  it.each([
-    ["ON", true],
-    ["1", true],
-    [true, true],
-    ["OFF", false],
-    ["0", false],
-    ["", false],
-    [false, false],
-    [1, false],
-    [{ on: true }, false],
-    ["on", false],
-  ])("vol_mute push %j reads %j", (value, want) => {
-    expect(stateActive(volMute, {}, { "speaker-muted": value }, {})).toBe(want);
-  });
-
-  it("keeps an unpushed or null mute state unknown", () => {
-    expect(stateActive(volMute, {}, {}, {})).toBeNull();
-    expect(stateActive(volMute, {}, { "speaker-muted": null }, {})).toBeNull();
-  });
-
-  it.each(["play", "prev", "next", "vol_up", "vol_down"])(
-    "vol %s never tracks state",
-    (command) => {
-      expect(stateActive({ type: "vol", command }, {}, { "speaker-muted": "ON" }, {})).toBeNull();
-    },
-  );
-
-  it("compares speaker-device against the command's endpoint", () => {
-    const at = (value) =>
-      stateActive(speakerTile, speakerCmd, { "speaker-device": value }, {});
-    expect(at("endpoint-a")).toBe(true);
-    expect(at("endpoint-b")).toBe(false);
-    expect(at(["endpoint-b", "endpoint-a"])).toBe(true);
-    expect(at(["endpoint-b"])).toBe(false);
-    expect(at([])).toBe(false);
-    expect(at(true)).toBe(true);
-    expect(at(false)).toBe(false);
-    expect(at("")).toBeNull();
-    expect(at(undefined)).toBeNull();
-  });
-
-  it("treats a non-string non-array bound value as truthiness", () => {
-    expect(stateActive(speakerTile, speakerCmd, { "speaker-device": 3 }, {})).toBe(true);
-    expect(stateActive(speakerTile, speakerCmd, { "speaker-device": 0 }, {})).toBe(false);
-  });
-
-  it("falls back to unbound semantics when the command lacks the field", () => {
-    expect(stateActive(speakerTile, {}, { "speaker-device": "ON" }, {})).toBe(true);
-    expect(stateActive(speakerTile, {}, { "speaker-device": "endpoint-a" }, {})).toBe(false);
-  });
-
-  it("follows custom-value variables declared by extensions", () => {
-    expect(stateActive(cv, {}, { "my-var": "ON" }, cvMeta)).toBe(true);
-    expect(stateActive(cv, {}, { "my-var": "OFF" }, cvMeta)).toBe(false);
-    expect(stateActive(cv, {}, { "my-var": true }, cvMeta)).toBe(true);
-    expect(stateActive(cv, {}, {}, cvMeta)).toBeNull();
-    // the same type without the custom-value declaration stays on tap flip
-    expect(stateActive(cv, {}, { "my-var": "ON" }, {})).toBeNull();
-    expect(stateActive(cv, {}, { "my-var": "ON" }, undefined)).toBeNull();
-  });
-
-  it("scopes spotify-playback to the play command", () => {
-    const play = { type: "spotify-playback", command: "play" };
-    expect(stateActive(play, {}, { "spotify-playing": "ON" }, {})).toBe(true);
-    expect(stateActive(play, {}, { "spotify-playing": "OFF" }, {})).toBe(false);
-    expect(stateActive(play, {}, {}, {})).toBeNull();
-    for (const command of ["next", "prev", "vol_up", "vol_down", "vol_mute"]) {
-      expect(
-        stateActive({ type: "spotify-playback", command }, {}, { "spotify-playing": "ON" }, {}),
-      ).toBeNull();
+  it("handles vol_mute, speaker-device, custom-value, spotify, and unbound types", () => {
+    for (const [v, want] of [["ON", true], ["1", true], [true, true], ["OFF", false], ["0", false], ["", false], [false, false], [1, false], [{ on: true }, false], ["on", false]]) {
+      expect(stateActive(volMute, {}, { "speaker-muted": v }, {})).toBe(want);
     }
-  });
+    expect([stateActive(volMute, {}, {}, {}), stateActive(volMute, {}, { "speaker-muted": null }, {})]).toEqual([null, null]);
+    for (const c of ["play", "prev", "next", "vol_up", "vol_down"]) {
+      expect(stateActive({ type: "vol", command: c }, {}, { "speaker-muted": "ON" }, {})).toBeNull();
+    }
 
-  it.each([
-    ["spotify-shuffle", "spotify-shuffle"],
-    ["spotify-repeat", "spotify-repeat-on"],
-    ["spotify-like", "spotify-liked"],
-  ])("%s watches %s", (type, key) => {
-    const tile = { type, command: "" };
-    expect(stateActive(tile, {}, { [key]: "ON" }, {})).toBe(true);
-    expect(stateActive(tile, {}, { [key]: "OFF" }, {})).toBe(false);
-    expect(stateActive(tile, {}, {}, {})).toBeNull();
-    // the tile's own type key is not what it watches (repeat/like)
-    if (key !== type) expect(stateActive(tile, {}, { [type]: "ON" }, {})).toBeNull();
-  });
+    const at = (v) => stateActive(speakerTile, speakerCmd, { "speaker-device": v }, {});
+    expect([at("endpoint-a"), at("endpoint-b"), at(["endpoint-b", "endpoint-a"]), at(["endpoint-b"]), at([]), at(true), at(false), at(""), at(undefined), at(3), at(0)])
+      .toEqual([true, false, true, false, false, true, false, null, null, true, false]);
+    expect([stateActive(speakerTile, {}, { "speaker-device": "ON" }, {}), stateActive(speakerTile, {}, { "speaker-device": "endpoint-a" }, {})]).toEqual([true, false]);
 
-  it("leaves empty bindings and unbound types on the tap flip", () => {
+    const cv = { type: "my-var", command: "" }, cvMeta = { "my-var": { mode: "custom-value" } };
+    expect([
+      stateActive(cv, {}, { "my-var": "ON" }, cvMeta), stateActive(cv, {}, { "my-var": "OFF" }, cvMeta),
+      stateActive(cv, {}, { "my-var": true }, cvMeta), stateActive(cv, {}, {}, cvMeta),
+      stateActive(cv, {}, { "my-var": "ON" }, {}), stateActive(cv, {}, { "my-var": "ON" }, undefined),
+    ]).toEqual([true, false, true, null, null, null]);
+
+    const play = { type: "spotify-playback", command: "play" };
+    expect([stateActive(play, {}, { "spotify-playing": "ON" }, {}), stateActive(play, {}, { "spotify-playing": "OFF" }, {}), stateActive(play, {}, {}, {})]).toEqual([true, false, null]);
+    for (const c of ["next", "prev", "vol_up", "vol_down", "vol_mute"]) {
+      expect(stateActive({ type: "spotify-playback", command: c }, {}, { "spotify-playing": "ON" }, {})).toBeNull();
+    }
+    for (const [type, key] of [["spotify-shuffle", "spotify-shuffle"], ["spotify-repeat", "spotify-repeat-on"], ["spotify-like", "spotify-liked"]]) {
+      const tile = { type, command: "" };
+      expect([stateActive(tile, {}, { [key]: "ON" }, {}), stateActive(tile, {}, { [key]: "OFF" }, {}), stateActive(tile, {}, {}, {})]).toEqual([true, false, null]);
+      if (key !== type) expect(stateActive(tile, {}, { [type]: "ON" }, {})).toBeNull();
+    }
     for (const type of ["slobs-scene", "vm-toggle-strip", "discord-toggle-mute", "vmod-voice", "key"]) {
       expect(stateActive({ type, command: "" }, {}, { [type]: "ON", anything: "ON" }, {})).toBeNull();
     }
   });
 });
 
-describe("boardDim", () => {
-  it.each([
-    [5, 5],
-    ["7", 7],
-    [7.9, 7],
-    ["7.9", 7],
-    [0, 1],
-    [-4, 1],
-    [32, 32],
-    [33, 32],
-    [1e9, 32],
-  ])("clamps %j to %j", (value, want) => {
-    expect(boardDim(value, 4)).toBe(want);
-  });
-
-  it("uses the fallback only for non-numbers", () => {
-    expect(boardDim("abc", 4)).toBe(4);
-    expect(boardDim(undefined, 6)).toBe(6);
-    expect(boardDim(NaN, 3)).toBe(3);
-    expect(boardDim(Infinity, 3)).toBe(3);
-    // Number("") is 0, a number, so it clamps instead
-    expect(boardDim("", 3)).toBe(1);
-  });
-});
-
-describe("clamp", () => {
-  it("keeps values inside inclusive bounds", () => {
-    expect(clamp(5, 0, 10)).toBe(5);
-    expect(clamp(-1, 0, 10)).toBe(0);
-    expect(clamp(11, 0, 10)).toBe(10);
-    expect(clamp(0, 0, 0)).toBe(0);
-    expect(clamp(10, 0, 10)).toBe(10);
-  });
-});
-
-describe("VM_SLIDER_RESET", () => {
-  it("maps 0 dB onto the -60..12 dB fader range", () => {
+describe("helpers: boardDim, clamp, VM_SLIDER_RESET, statusProgressAt, mmss, planWindows, tileIconScale", () => {
+  it("clamps boardDim, clamp, VM_SLIDER_RESET, and tileIconScale", () => {
+    for (const [v, want] of [[5, 5], ["7", 7], [7.9, 7], ["7.9", 7], [0, 1], [-4, 1], [32, 32], [33, 32], [1e9, 32], ["", 1]]) {
+      expect(boardDim(v, 4)).toBe(want);
+    }
+    expect([boardDim("abc", 4), boardDim(undefined, 6), boardDim(NaN, 3), boardDim(Infinity, 3)]).toEqual([4, 6, 3, 3]);
+    expect([clamp(5, 0, 10), clamp(-1, 0, 10), clamp(11, 0, 10), clamp(0, 0, 0), clamp(10, 0, 10)]).toEqual([5, 0, 10, 0, 10]);
     expect(VM_SLIDER_RESET).toBeCloseTo(60 / 72, 10);
     expect(-60 + VM_SLIDER_RESET * 72).toBeCloseTo(0, 10);
-  });
-});
-
-describe("statusProgressAt", () => {
-  const playing = { position_ms: 10_000, duration_ms: 60_000, playing: true };
-
-  it("rejects payloads without usable progress", () => {
-    expect(statusProgressAt(null, 0, 0)).toBeNull();
-    expect(statusProgressAt("x", 0, 0)).toBeNull();
-    expect(statusProgressAt({}, 0, 0)).toBeNull();
-    expect(statusProgressAt({ position_ms: 1, duration_ms: 0 }, 0, 0)).toBeNull();
-    expect(statusProgressAt({ position_ms: 1, duration_ms: -5 }, 0, 0)).toBeNull();
-    expect(statusProgressAt({ position_ms: "a", duration_ms: 10 }, 0, 0)).toBeNull();
-  });
-
-  it("extrapolates by elapsed wall time while playing", () => {
-    expect(statusProgressAt(playing, 1000, 1000)).toBe(10_000);
-    expect(statusProgressAt(playing, 1000, 4500)).toBe(13_500);
-  });
-
-  it("clamps to the track length", () => {
-    expect(statusProgressAt(playing, 0, 1e9)).toBe(60_000);
-    expect(statusProgressAt({ ...playing, position_ms: 90_000 }, 0, 0)).toBe(60_000);
-    expect(statusProgressAt({ ...playing, position_ms: -5 }, 0, 0)).toBe(0);
-  });
-
-  it("never runs backwards when the clock goes back", () => {
-    expect(statusProgressAt(playing, 5000, 1000)).toBe(10_000);
-  });
-
-  it("freezes while paused or when playing is not literally true", () => {
-    for (const p of [false, "true", 1, undefined]) {
-      expect(statusProgressAt({ ...playing, playing: p }, 0, 99_999)).toBe(10_000);
+    for (const [w, h, want] of [[1, 1, 1], [2, 1, 1.25], [1, 2, 1.25], [2, 2, 1.5], [3, 2, 1.6], [8, 8, 1.6], [0, 0, 1], [-3, 1, 1], [undefined, undefined, 1]]) {
+      expect(tileIconScale(w, h)).toBe(want);
     }
   });
 
-  it("accepts numeric strings", () => {
-    expect(statusProgressAt({ position_ms: "500", duration_ms: "1000" }, 0, 0)).toBe(500);
-  });
-});
-
-describe("mmss", () => {
-  it.each([
-    [0, "0:00"],
-    [499, "0:00"],
-    [500, "0:01"],
-    [9_000, "0:09"],
-    [61_000, "1:01"],
-    [600_000, "10:00"],
-    [3_725_000, "62:05"],
-    [-3000, "0:00"],
-  ])("formats %d ms as %s", (ms, want) => {
-    expect(mmss(ms)).toBe(want);
-  });
-});
-
-describe("plan windows token", () => {
-  it.each([
-    ["", true, true],
-    [null, true, true],
-    [undefined, true, true],
-    ["windows:5h,week", true, true],
-    ["windows:5h", true, false],
-    ["windows:week", false, true],
-    ["windows:", false, false],
-    ["windows: 5h , week ", true, true],
-    ["other:x;windows:week", false, true],
-    ["windows:week;other:x", false, true],
-    ["windows:not-a-window", false, false],
-    ["xwindows:5h", true, true],
-  ])("parses %j", (options, five, week) => {
-    expect(parsePlanWindows(options)).toEqual({ five, week });
-  });
-
-  it.each([
-    [{ five: true, week: true }, "windows:5h,week"],
-    [{ five: true, week: false }, "windows:5h"],
-    [{ five: false, week: true }, "windows:week"],
-    [{ five: false, week: false }, "windows:"],
-  ])("writes %j", (windows, want) => {
-    expect(setPlanWindows("", windows)).toBe(want);
-    expect(parsePlanWindows(setPlanWindows("", windows))).toEqual(windows);
-  });
-
-  it("replaces an existing token and keeps siblings", () => {
-    expect(setPlanWindows("flag:x;windows:5h", { five: false, week: true })).toBe(
-      "flag:x;windows:week",
-    );
-    expect(setPlanWindows("windows:5h;flag:x", { five: true, week: true })).toBe(
-      "flag:x;windows:5h,week",
-    );
-    expect(setPlanWindows("a:1;windows:5h;b:2", { five: true, week: false })).toBe(
-      "a:1;b:2;windows:5h",
-    );
-  });
-
-  it("collapses duplicate tokens into one", () => {
-    const out = setPlanWindows("windows:5h;windows:week", { five: true, week: false });
-    expect(out).toBe("windows:5h");
-  });
-
-  it("round-trips through every combination with siblings", () => {
-    for (const five of [true, false]) {
-      for (const week of [true, false]) {
-        const written = setPlanWindows("other:x", { five, week });
-        expect(written).toContain("other:x");
-        expect(parsePlanWindows(written)).toEqual({ five, week });
-      }
+  it("computes statusProgressAt and mmss", () => {
+    const playing = { position_ms: 10_000, duration_ms: 60_000, playing: true };
+    for (const bad of [null, "x", {}, { position_ms: 1, duration_ms: 0 }, { position_ms: 1, duration_ms: -5 }, { position_ms: "a", duration_ms: 10 }]) {
+      expect(statusProgressAt(bad, 0, 0)).toBeNull();
+    }
+    expect([
+      statusProgressAt(playing, 1000, 1000), statusProgressAt(playing, 1000, 4500),
+      statusProgressAt(playing, 0, 1e9), statusProgressAt({ ...playing, position_ms: 90_000 }, 0, 0),
+      statusProgressAt({ ...playing, position_ms: -5 }, 0, 0), statusProgressAt(playing, 5000, 1000),
+      statusProgressAt({ position_ms: "500", duration_ms: "1000" }, 0, 0),
+    ]).toEqual([10_000, 13_500, 60_000, 60_000, 0, 10_000, 500]);
+    for (const p of [false, "true", 1, undefined]) expect(statusProgressAt({ ...playing, playing: p }, 0, 99_999)).toBe(10_000);
+    for (const [ms, want] of [[0, "0:00"], [499, "0:00"], [500, "0:01"], [9_000, "0:09"], [61_000, "1:01"], [600_000, "10:00"], [3_725_000, "62:05"], [-3000, "0:00"]]) {
+      expect(mmss(ms)).toBe(want);
     }
   });
-});
 
-describe("tileIconScale", () => {
-  // same table as apps/mobile TileIconScaleTest: both surfaces size the glyph alike
-  it("grows a quarter per extra cell up to 1.6x", () => {
-    expect(tileIconScale(1, 1)).toBe(1);
-    expect(tileIconScale(2, 1)).toBe(1.25);
-    expect(tileIconScale(1, 2)).toBe(1.25);
-    expect(tileIconScale(2, 2)).toBe(1.5);
-    expect(tileIconScale(3, 2)).toBe(1.6);
-    expect(tileIconScale(8, 8)).toBe(1.6);
-  });
-  it("treats degenerate sizes as one cell", () => {
-    expect(tileIconScale(0, 0)).toBe(1);
-    expect(tileIconScale(-3, 1)).toBe(1);
-    expect(tileIconScale(undefined, undefined)).toBe(1);
+  it("parses, writes, deduplicates, and round-trips plan windows tokens", () => {
+    for (const [opts, five, week] of [
+      ["", true, true], [null, true, true], [undefined, true, true], ["windows:5h,week", true, true],
+      ["windows:5h", true, false], ["windows:week", false, true], ["windows:", false, false],
+      ["windows: 5h , week ", true, true], ["other:x;windows:week", false, true],
+      ["windows:week;other:x", false, true], ["windows:not-a-window", false, false], ["xwindows:5h", true, true],
+    ]) expect(parsePlanWindows(opts)).toEqual({ five, week });
+    for (const [win, want] of [[{ five: true, week: true }, "windows:5h,week"], [{ five: true, week: false }, "windows:5h"], [{ five: false, week: true }, "windows:week"], [{ five: false, week: false }, "windows:"]]) {
+      expect(setPlanWindows("", win)).toBe(want);
+      expect(parsePlanWindows(setPlanWindows("", win))).toEqual(win);
+    }
+    expect(setPlanWindows("flag:x;windows:5h", { five: false, week: true })).toBe("flag:x;windows:week");
+    expect(setPlanWindows("windows:5h;flag:x", { five: true, week: true })).toBe("flag:x;windows:5h,week");
+    expect(setPlanWindows("a:1;windows:5h;b:2", { five: true, week: false })).toBe("a:1;b:2;windows:5h");
+    expect(setPlanWindows("windows:5h;windows:week", { five: true, week: false })).toBe("windows:5h");
+    for (const five of [true, false]) for (const week of [true, false]) {
+      const written = setPlanWindows("other:x", { five, week });
+      expect(written).toContain("other:x");
+      expect(parsePlanWindows(written)).toEqual({ five, week });
+    }
   });
 });

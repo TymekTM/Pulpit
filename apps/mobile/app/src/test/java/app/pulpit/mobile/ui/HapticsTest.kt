@@ -1,95 +1,35 @@
-//! Unit tests for pure haptic preferences mapping, intensity scaling and constants resolution.
-
 package app.pulpit.mobile.ui
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertTrue
+import org.junit.Assert.*
 import org.junit.Test
 
 class HapticsTest {
-
     @Test
-    fun intensityMappingFromPolishStrings() {
-        assertEquals(HapticIntensity.Light, HapticIntensity.fromString("Lekkie"))
-        assertEquals(HapticIntensity.Light, HapticIntensity.fromString("lekkie"))
-        assertEquals(HapticIntensity.Normal, HapticIntensity.fromString("Normalne"))
-        assertEquals(HapticIntensity.Normal, HapticIntensity.fromString("normalne"))
-        assertEquals(HapticIntensity.Strong, HapticIntensity.fromString("Mocne"))
-        assertEquals(HapticIntensity.Strong, HapticIntensity.fromString("mocne"))
+    fun intensityAndConfigParsing() {
+        for ((s, exp) in listOf(
+            "Lekkie" to HapticIntensity.Light, "lekkie" to HapticIntensity.Light, "Light" to HapticIntensity.Light,
+            "Normalne" to HapticIntensity.Normal, "normalne" to HapticIntensity.Normal, "Normal" to HapticIntensity.Normal,
+            "Mocne" to HapticIntensity.Strong, "mocne" to HapticIntensity.Strong, "Strong" to HapticIntensity.Strong,
+            null to HapticIntensity.Normal, "" to HapticIntensity.Normal, "unknown" to HapticIntensity.Normal,
+        )) assertEquals(exp, HapticIntensity.fromString(s))
+        assertEquals(HapticIntensity.Strong, HapticIntensity.fromString("invalid", HapticIntensity.Strong))
+
+        assertEquals(HapticConfig(true, HapticIntensity.Strong), HapticConfig.fromPreferences(true, "Mocne"))
+        assertEquals(HapticConfig(false, HapticIntensity.Light), HapticConfig.fromPreferences(false, "lekkie"))
+        assertEquals(HapticConfig(true, HapticIntensity.Normal), HapticConfig.fromPreferences(null, null))
     }
 
     @Test
-    fun intensityMappingFromEnglishStrings() {
-        assertEquals(HapticIntensity.Light, HapticIntensity.fromString("Light"))
-        assertEquals(HapticIntensity.Normal, HapticIntensity.fromString("Normal"))
-        assertEquals(HapticIntensity.Strong, HapticIntensity.fromString("Strong"))
-    }
-
-    @Test
-    fun intensityMappingFallbackOnInvalidOrNull() {
-        assertEquals(HapticIntensity.Normal, HapticIntensity.fromString(null))
-        assertEquals(HapticIntensity.Normal, HapticIntensity.fromString(""))
-        assertEquals(HapticIntensity.Normal, HapticIntensity.fromString("unknown"))
-        assertEquals(HapticIntensity.Strong, HapticIntensity.fromString("invalid", default = HapticIntensity.Strong))
-    }
-
-    @Test
-    fun configFromPreferences() {
-        val config = HapticConfig.fromPreferences(enabled = true, intensityStr = "Mocne")
-        assertTrue(config.enabled)
-        assertEquals(HapticIntensity.Strong, config.intensity)
-
-        val disabled = HapticConfig.fromPreferences(enabled = false, intensityStr = "lekkie")
-        assertEquals(false, disabled.enabled)
-        assertEquals(HapticIntensity.Light, disabled.intensity)
-
-        val defaultCfg = HapticConfig.fromPreferences(enabled = null, intensityStr = null)
-        assertTrue(defaultCfg.enabled)
-        assertEquals(HapticIntensity.Normal, defaultCfg.intensity)
-    }
-
-    @Test
-    fun fallbackVibrationParamsScalesWithIntensity() {
-        for (kind in HapticKind.values()) {
-            val (lightDur, lightAmp) = fallbackVibrationParams(kind, HapticIntensity.Light)
-            val (normalDur, normalAmp) = fallbackVibrationParams(kind, HapticIntensity.Normal)
-            val (strongDur, strongAmp) = fallbackVibrationParams(kind, HapticIntensity.Strong)
-
-            // Durations must grow with intensity
-            assertTrue(lightDur < normalDur)
-            assertTrue(normalDur < strongDur)
-
-            // Amplitudes must be in valid byte range 1..255 and grow with intensity
-            assertTrue(lightAmp in 1..255)
-            assertTrue(normalAmp in 1..255)
-            assertTrue(strongAmp in 1..255)
-            assertTrue(lightAmp < normalAmp)
-            assertTrue(normalAmp < strongAmp)
+    fun vibrationParamsScaleAndConstantsResolve() {
+        for (kind in HapticKind.entries) {
+            val (ld, la) = fallbackVibrationParams(kind, HapticIntensity.Light)
+            val (nd, na) = fallbackVibrationParams(kind, HapticIntensity.Normal)
+            val (sd, sa) = fallbackVibrationParams(kind, HapticIntensity.Strong)
+            assertTrue(ld < nd && nd < sd)
+            assertTrue(la in 1..255 && na in 1..255 && sa in 1..255 && la < na && na < sa)
+            for (intensity in HapticIntensity.entries) assertNotNull(resolveHapticFeedbackConstant(kind, intensity))
         }
-    }
-
-    @Test
-    fun heavyDurationIsLargerThanClick() {
-        val (clickDur, _) = fallbackVibrationParams(HapticKind.Click, HapticIntensity.Normal)
-        val (heavyDur, _) = fallbackVibrationParams(HapticKind.Heavy, HapticIntensity.Normal)
-        assertTrue("Heavy gesture feedback must be longer/heavier than short click", heavyDur > clickDur)
-    }
-
-    @Test
-    fun sliderTickDurationIsShortest() {
-        val (sliderDur, _) = fallbackVibrationParams(HapticKind.SliderTick, HapticIntensity.Light)
-        val (clickDur, _) = fallbackVibrationParams(HapticKind.Click, HapticIntensity.Light)
-        assertTrue("Slider tick duration should be shorter or equal to click", sliderDur <= clickDur)
-    }
-
-    @Test
-    fun constantResolutionReturnsValidIntegers() {
-        for (kind in HapticKind.values()) {
-            for (intensity in HapticIntensity.values()) {
-                val constant = resolveHapticFeedbackConstant(kind, intensity)
-                assertNotNull("Feedback constant for $kind/$intensity must not be null", constant)
-            }
-        }
+        assertTrue(fallbackVibrationParams(HapticKind.Heavy, HapticIntensity.Normal).first > fallbackVibrationParams(HapticKind.Click, HapticIntensity.Normal).first)
+        assertTrue(fallbackVibrationParams(HapticKind.SliderTick, HapticIntensity.Light).first <= fallbackVibrationParams(HapticKind.Click, HapticIntensity.Light).first)
     }
 }

@@ -1,7 +1,4 @@
-//! Native OBS Studio integration over obs-websocket v5: protocol
-//! framing, SHA-256 auth, one connection worker with reconnect/backoff,
-//! a live-state reducer whose snapshots ride the shared host producer
-//! pump, and the exec surface the backend's native dispatch chain uses.
+//! Native OBS Studio integration over obs-websocket v5.
 
 pub mod auth;
 pub mod client;

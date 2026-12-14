@@ -3739,7 +3739,6 @@ dependencies = [
  "hex",
  "image",
  "pulpit-i18n",
- "serde",
  "serde_json",
  "sha2",
  "tempfile",

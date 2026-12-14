@@ -1,64 +1,29 @@
-// Command catalog for the tile dialog, ported from the original renderer's
-// `utils/contants/commands`. Field model:
-//   { key, label, placeholder? }        - text input ("" key = raw command)
-//   { key, kind: "textarea" }           - multiline text
-//   { key, kind: "number" }             - numeric, stored as JSON number
-//   { key, kind: "select", options }    - dropdown, stored raw; option
-//                                         values may be numbers and are
-//                                         then stored as JSON numbers
-//   { key, showIf: { key, value } }     - rendered only when another field has a value
-// Entry extras:
-//   stepEditor - the tile command is an array of steps edited as rows
-//   options    - show the "program arguments" input (DB `options` column)
+const sel = (vs) => vs.map((v) => ({ value: v, label: String(v) }));
+const opts = (pairs) => pairs.map(([value, label]) => ({ value, label }));
+const VM_INDEX = sel([0, 1, 2, 3, 4, 5, 6, 7]);
+const VM_BUS_INDEX = ["0 (A1)", "1 (A2)", "2 (A3)", "3 (A4)", "4 (A5)", "5 (B1)", "6 (B2)", "7 (B3)"].map((label, value) => ({ value, label }));
+const VM_SET_STRIP = sel("Mono Mute Solo MC Gain Pan_x Pan_y Color_x Color_y fx_x fx_y Audibility Comp Gate EqGain1 EqGain2 EqGain3 Label A1 A2 A3 A4 A5 B1 B2 B3 FadeTo Reverb Delay Fx1 Fx2 PostReverb PostDelay PostFx1 PostFx2".split(" "));
+const VM_TOGGLE_STRIP = sel("Mono Mute Solo A1 A2 A3 A4 A5 B1 B2 B3".split(" "));
+const VM_SLIDER_STRIP = sel(["Gain", "Comp", "Gate"]);
+const VM_SET_BUS = sel("Mono Mute EQ.on Gain mode.normal mode.Amix mode.Bmix mode.Repeat mode.Composite FadeTo Label Sel ReturnReverb ReturnDelay ReturnFx1 ReturnFx2".split(" "));
+const VM_TOGGLE_BUS = sel(["Mono", "Mute", "EQ.on"]);
+const VM_SLIDER_BUS = sel(["Gain"]);
+const UNAVAIL = "Niedostępne w Pulpit (wymaga rozszerzenia)";
+const vmFields = (params, isBus, hasVal) => [
+  { key: "param", kind: "select", label: "Parameter", options: params },
+  { key: "number", kind: "select", label: "Index", options: isBus ? VM_BUS_INDEX : VM_INDEX, devices: isBus ? "vm-bus" : "vm-strip" },
+  ...(hasVal ? [{ key: "value", label: "Value" }] : []),
+];
+const item = (value, label, icon, color, extra) => ({ value, label, icon, color, ...extra });
+const div = { divider: true };
+const hdr = (header) => ({ header });
 
-// Voicemeeter parameter choices, mirroring the original voicemeeter-control
-// extension's INPUTS. Index values stay numbers: the backend reads them with
-// as_i64, a string would fail the tile press.
-const vmSelect = (values) => values.map((v) => ({ value: v, label: String(v) }));
-const VM_INDEX = vmSelect([0, 1, 2, 3, 4, 5, 6, 7]);
-const VM_SET_STRIP_PARAMS = vmSelect([
-  "Mono", "Mute", "Solo", "MC", "Gain", "Pan_x", "Pan_y", "Color_x", "Color_y",
-  "fx_x", "fx_y", "Audibility", "Comp", "Gate", "EqGain1", "EqGain2", "EqGain3",
-  "Label", "A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3", "FadeTo",
-  "Reverb", "Delay", "Fx1", "Fx2", "PostReverb", "PostDelay", "PostFx1", "PostFx2",
-]);
-const VM_TOGGLE_STRIP_PARAMS = vmSelect(["Mono", "Mute", "Solo", "A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3"]);
-const VM_SLIDER_STRIP_PARAMS = vmSelect(["Gain", "Comp", "Gate"]);
-const VM_SET_BUS_PARAMS = vmSelect([
-  "Mono", "Mute", "EQ.on", "Gain", "mode.normal", "mode.Amix", "mode.Bmix",
-  "mode.Repeat", "mode.Composite", "FadeTo", "Label",
-  "Sel", "ReturnReverb", "ReturnDelay", "ReturnFx1", "ReturnFx2",
-]);
-const VM_TOGGLE_BUS_PARAMS = vmSelect(["Mono", "Mute", "EQ.on"]);
-const VM_SLIDER_BUS_PARAMS = vmSelect(["Gain"]);
-// Bus indices map straight onto Voicemeeter's A/B output channels
-// (A1..A5, then B1..B3 on Potato); the numbers stay the stored value
-const VM_BUS_INDEX = [
-  "0 (A1)", "1 (A2)", "2 (A3)", "3 (A4)", "4 (A5)", "5 (B1)", "6 (B2)", "7 (B3)",
-].map((label, i) => ({ value: i, label }));
-
-// Voicemeeter gain fader range in dB; vm sliders map 0..1 onto it. Must
-// match pulpit_vm::GAIN_MIN / GAIN_MAX on the backend. Only the reset
-// position below leaves this file.
-const VM_GAIN_MIN = -60;
-const VM_GAIN_MAX = 12;
-// double-tap reset position: 0 dB unity gain on the fader
-export const VM_SLIDER_RESET = (0 - VM_GAIN_MIN) / (VM_GAIN_MAX - VM_GAIN_MIN);
+export const VM_SLIDER_RESET = 60 / 72; // 0 dB in -60..12
 
 export const CATALOG = [
-  { header: "Pulpit" },
-  {
-    value: "board",
-    label: "Switch Board",
-    boardSelect: true,
-    icon: "th",
-    color: "#2c3e50",
-  },
-  {
-    value: "multiaction",
-    label: "Multi Actions",
-    icon: "th-large",
-    color: "#2c3e50",
+  hdr("Pulpit"),
+  item("board", "Switch Board", "th", "#2c3e50", { boardSelect: true }),
+  item("multiaction", "Multi Actions", "th-large", "#2c3e50", {
     stepEditor: {
       addDefaults: { type: "delay", command: "100" },
       types: [
@@ -69,21 +34,10 @@ export const CATALOG = [
         { value: "url", label: "Open URL" },
       ],
     },
-  },
-  { divider: true },
-  { header: "Keyboard & Mouse" },
-  {
-    value: "key",
-    label: "Keyboard Macro",
-    icon: "keyboard",
-    color: "#2c3e50",
-    fields: [{ key: "", label: "Keystroke", placeholder: "CTRL + SHIFT + K" }],
-  },
-  {
-    value: "advance-key",
-    label: "Advance Keyboard Macro",
-    icon: "keyboard",
-    color: "#2c3e50",
+  }),
+  div, hdr("Keyboard & Mouse"),
+  item("key", "Keyboard Macro", "keyboard", "#2c3e50", { fields: [{ key: "", label: "Keystroke", placeholder: "CTRL + SHIFT + K" }] }),
+  item("advance-key", "Advance Keyboard Macro", "keyboard", "#2c3e50", {
     stepEditor: {
       addDefaults: { type: "down", command: "" },
       types: [
@@ -93,674 +47,146 @@ export const CATALOG = [
         { value: "type", label: "Type text" },
       ],
     },
-  },
-  {
-    value: "mouse-ctrl",
-    label: "Mouse Control",
-    icon: "mouse",
-    color: "#2c3e50",
+  }),
+  item("mouse-ctrl", "Mouse Control", "mouse", "#2c3e50", {
     fields: [
-      {
-        key: "action",
-        kind: "select",
-        label: "Action",
-        options: [
-          { value: "move", label: "Move cursor" },
-          { value: "lclick", label: "Left click" },
-          { value: "rclick", label: "Right click" },
-        ],
-      },
+      { key: "action", kind: "select", label: "Action", options: opts([["move", "Move cursor"], ["lclick", "Left click"], ["rclick", "Right click"]]) },
       { key: "x", kind: "number", label: "X", showIf: { key: "action", value: "move" } },
       { key: "y", kind: "number", label: "Y", showIf: { key: "action", value: "move" } },
     ],
-  },
-  {
-    value: "type",
-    label: "Type Text",
-    icon: "font",
-    color: "#16a085",
-    fields: [{ key: "", label: "Text", kind: "textarea" }],
-  },
-  { divider: true },
-  { header: "System" },
-  {
-    value: "url",
-    label: "Open URL",
-    icon: "link",
-    color: "#2980b9",
-    fields: [{ key: "", label: "URL", placeholder: "https://..." }],
-  },
-  {
-    // native replacement of the deckboard-callurl extension; the backend
-    // fires a plain GET on urlToCall. commandAction is not executed but
-    // kept in the JSON so hand-added payloads survive an edit.
-    value: "url-to-call",
-    label: "URL to Call",
-    icon: "link",
-    color: "#ff29df",
+  }),
+  item("type", "Type Text", "font", "#16a085", { fields: [{ key: "", label: "Text", kind: "textarea" }] }),
+  div, hdr("System"),
+  item("url", "Open URL", "link", "#2980b9", { fields: [{ key: "", label: "URL", placeholder: "https://..." }] }),
+  item("url-to-call", "URL to Call", "link", "#ff29df", {
     fields: [
       { key: "urlToCall", label: "URL to call", placeholder: "http://..." },
       { key: "commandAction", label: "Command action", kind: "textarea", placeholder: "optional, stored with the tile" },
     ],
-  },
-  {
-    // full request action (Home Assistant, webhooks, n8n, REST): the
-    // backend executes it on press and can store the status or an
-    // extracted JSON value into a variable a custom-value tile displays.
-    // Placeholder {{var:klucz}} substitutes a current variable value
-    // (URL-encoded in the URL, raw in headers and the body).
-    value: "http-request",
-    label: "HTTP Request",
-    icon: "paper-plane",
-    color: "#009688",
+  }),
+  item("http-request", "HTTP Request", "paper-plane", "#009688", {
     fields: [
-      {
-        key: "method",
-        kind: "select",
-        label: "Metoda",
-        options: [
-          { value: "GET", label: "GET" },
-          { value: "POST", label: "POST" },
-          { value: "PUT", label: "PUT" },
-          { value: "PATCH", label: "PATCH" },
-          { value: "DELETE", label: "DELETE" },
-        ],
-      },
+      { key: "method", kind: "select", label: "Metoda", options: sel(["GET", "POST", "PUT", "PATCH", "DELETE"]) },
       { key: "url", label: "URL", placeholder: "https://... ({{var:klucz}} podstawia zmienną)" },
       { key: "headers", kind: "textarea", label: "Nagłówki", placeholder: "po jednym na linię:\nAuthorization: Bearer ..." },
-      {
-        key: "bodyType",
-        kind: "select",
-        label: "Typ treści",
-        options: [
-          { value: "none", label: "Brak" },
-          { value: "json", label: "JSON" },
-          { value: "form", label: "Formularz" },
-          { value: "text", label: "Tekst" },
-        ],
-      },
+      { key: "bodyType", kind: "select", label: "Typ treści", options: opts([["none", "Brak"], ["json", "JSON"], ["form", "Formularz"], ["text", "Tekst"]]) },
       { key: "body", kind: "textarea", label: "Treść", placeholder: '{"on": true}' },
       { key: "timeout", kind: "number", label: "Limit czasu (s)", placeholder: "10" },
-      {
-        key: "ignoreCertErrors",
-        kind: "select",
-        label: "Ignoruj błędy certyfikatu",
-        options: [
-          { value: "nie", label: "Nie" },
-          { value: "tak", label: "Tak" },
-        ],
-      },
+      { key: "ignoreCertErrors", kind: "select", label: "Ignoruj błędy certyfikatu", options: opts([["nie", "Nie"], ["tak", "Tak"]]) },
       { key: "responseVar", label: "Zapisz odpowiedź do zmiennej", placeholder: "np. lampState" },
       { key: "jsonPath", label: "Ścieżka JSON", placeholder: "np. /state lub data.temp (bez ścieżki: kod odpowiedzi)" },
     ],
-  },
-  {
-    value: "dir",
-    label: "Open Folder",
-    icon: "folder",
-    color: "#f39c12",
-    fields: [{ key: "", label: "Directory path" }],
-  },
-  {
-    value: "app",
-    label: "Run Program",
-    icon: "cog",
-    color: "#7f8c8d",
-    fields: [{ key: "", label: "Executable path" }],
-    options: true,
-  },
-  {
-    value: "file",
-    label: "Open File",
-    icon: "file",
-    color: "#7f8c8d",
-    fields: [{ key: "", label: "File path" }],
-  },
-  {
-    value: "screenshot",
-    label: "Capture Screenshot",
-    icon: "camera",
-    color: "#8e44ad",
-    fields: [{ key: "", label: "Save to folder" }],
-  },
-  { divider: true },
-  { header: "Multimedia" },
-  {
-    value: "vol",
-    label: "Multimedia",
+  }),
+  item("dir", "Open Folder", "folder", "#f39c12", { fields: [{ key: "", label: "Directory path" }] }),
+  item("app", "Run Program", "cog", "#7f8c8d", { fields: [{ key: "", label: "Executable path" }], options: true }),
+  item("file", "Open File", "file", "#7f8c8d", { fields: [{ key: "", label: "File path" }] }),
+  item("screenshot", "Capture Screenshot", "camera", "#8e44ad", { fields: [{ key: "", label: "Save to folder" }] }),
+  div, hdr("Multimedia"),
+  item("vol", "Multimedia", "play", "#27ae60", {
     init: "play",
-    icon: "play",
-    color: "#27ae60",
-    select: [
-      { value: "play", label: "Play / Pause" },
-      { value: "prev", label: "Prev" },
-      { value: "next", label: "Next" },
-      { value: "vol_up", label: "Increase Volume" },
-      { value: "vol_down", label: "Decrease Volume" },
-      { value: "vol_mute", label: "Mute" },
-    ],
-  },
-  {
-    value: "speaker-device",
-    label: "Set Audio Device",
-    icon: "volume-up",
-    color: "#27ae60",
-    dual: true,
-    fields: [{ key: "speaker", label: "Device", devices: "audio" }],
-  },
-  { value: "speaker-volume", label: "Volume Control", mode: "slider", icon: "sliders-h", color: "#27ae60" },
-  {
-    value: "play",
-    label: "Play Audio",
-    icon: "play-circle",
-    color: "#27ae60",
-    fields: [{ key: "", label: "Audio file path" }],
-  },
-  { divider: true },
-  { header: "Voicemeeter" },
-  // native pulpit_vm actions; the JS extension that declared these
-  // fields fails to load in the embedded runtime, so they are declared here
-  {
-    value: "vm-set-strip",
-    label: "Set Strip Parameter",
-    icon: "headphones",
-    color: "#171A21",
+    select: opts([["play", "Play / Pause"], ["prev", "Prev"], ["next", "Next"], ["vol_up", "Increase Volume"], ["vol_down", "Decrease Volume"], ["vol_mute", "Mute"]]),
+  }),
+  item("speaker-device", "Set Audio Device", "volume-up", "#27ae60", { dual: true, fields: [{ key: "speaker", label: "Device", devices: "audio" }] }),
+  item("speaker-volume", "Volume Control", "sliders-h", "#27ae60", { mode: "slider" }),
+  item("play", "Play Audio", "play-circle", "#27ae60", { fields: [{ key: "", label: "Audio file path" }] }),
+  div, hdr("Voicemeeter"),
+  item("vm-set-strip", "Set Strip Parameter", "headphones", "#171A21", { fields: vmFields(VM_SET_STRIP, false, true) }),
+  item("vm-toggle-strip", "Toggle Strip Parameter", "microphone-slash", "#171A21", { dual: true, fields: vmFields(VM_TOGGLE_STRIP, false, false) }),
+  item("vm-increase-strip", "Increase Strip Parameter", "volume-up", "#171A21", { fields: vmFields(VM_SLIDER_STRIP, false, true) }),
+  item("vm-decrease-strip", "Decrease Strip Parameter", "volume-down", "#171A21", { fields: vmFields(VM_SLIDER_STRIP, false, true) }),
+  item("vm-set-bus", "Set Bus Parameter", "headphones", "#171A21", { fields: vmFields(VM_SET_BUS, true, true) }),
+  item("vm-toggle-bus", "Toggle Bus Parameter", "volume-mute", "#171A21", { dual: true, fields: vmFields(VM_TOGGLE_BUS, true, false) }),
+  item("vm-increase-bus", "Increase Bus Parameter", "volume-up", "#171A21", { fields: vmFields(VM_SLIDER_BUS, true, true) }),
+  item("vm-decrease-bus", "Decrease Bus Parameter", "volume-down", "#171A21", { fields: vmFields(VM_SLIDER_BUS, true, true) }),
+  item("vm-slider-bus", "Volume Slider (Bus)", "sliders-h", "#171A21", { mode: "slider", fields: vmFields(VM_SLIDER_BUS, true, false) }),
+  item("vm-slider-strip", "Volume Slider (Strip)", "sliders-h", "#171A21", { mode: "slider", fields: vmFields(VM_SLIDER_STRIP, false, false) }),
+  item("vm-restart", "Restart Audio Engine", "sync", "#171A21"),
+  div, hdr("OBS Studio"),
+  item("obs-scene", "Switch Scene", "video", "#2980b9", { dual: true, fields: [{ key: "scene", label: "Scene name", devices: "obs-scenes" }] }),
+  item("obs-source", "Toggle Source", "photo-video", "#2980b9", { dual: true, fields: [{ key: "source", label: "Source name", devices: "obs-sources" }] }),
+  item("obs-device-audio", "Toggle Audio Source", "volume-up", "#2980b9", { dual: true, fields: [{ key: "device", label: "Source name", devices: "obs-inputs" }] }),
+  item("obs-filter", "Toggle Filter", "filter", "#2980b9", { dual: true, fields: [{ key: "filter", label: "Filter name", devices: "obs-filters" }, { key: "source", label: "Source (optional)", devices: "obs-inputs" }] }),
+  item("obs-studio-mode", "Toggle Studio Mode", "columns", "#2980b9", { dual: true }),
+  item("obs-record", "Toggle Record", "dot-circle", "#2980b9", { dual: true }),
+  item("obs-stream", "Toggle Stream", "broadcast-tower", "#2980b9", { dual: true }),
+  item("obs-replay-save", "Save Replay Buffer", "save", "#2980b9"),
+  item("obs-audio-slider", "Audio Slider", "sliders-h", "#2980b9", { mode: "slider", fields: [{ key: "device", label: "Source name", devices: "obs-inputs" }] }),
+  div, hdr("Streamlabs & XSplit"),
+  item("slobs-scene", "SLOBS: Switch Scene", "video", "#3070b0", { dual: true, unavailable: UNAVAIL, fields: [{ key: "scene", label: "Scene name" }] }),
+  item("slobs-source", "SLOBS: Toggle Source", "photo-video", "#3070b0", { dual: true, unavailable: UNAVAIL, fields: [{ key: "source", label: "Source name" }] }),
+  item("slobs-device-audio", "SLOBS: Toggle Audio Source", "volume-up", "#3070b0", { dual: true, unavailable: UNAVAIL, fields: [{ key: "device", label: "Source name" }] }),
+  item("xsplit-scene", "XSplit: Switch Scene", "video", "#2d7dd2", { dual: true, unavailable: UNAVAIL, fields: [{ key: "scene", label: "Scene name" }] }),
+  div, hdr("Twitch"),
+  item("twitch-slow", "Slow Mode", "hourglass-half", "#9146ff", { dual: true, unavailable: UNAVAIL }),
+  item("twitch-follow-only", "Followers-Only Mode", "user-plus", "#9146ff", { dual: true, unavailable: UNAVAIL }),
+  item("twitch-subs-only", "Subs-Only Mode", "star", "#9146ff", { dual: true, unavailable: UNAVAIL }),
+  item("twitch-emote-only", "Emote-Only Mode", "smile", "#9146ff", { dual: true, unavailable: UNAVAIL }),
+  div, hdr("AI dev work"),
+  item("ai-plan-limits", "AI Plan Limits (display)", "tachometer-alt", "#171A21", { mode: "status" }),
+  item("ai-agent-status", "Agent Progress (display)", "robot", "#171A21", { mode: "status" }),
+  item("ai-tokens-today", "AI Tokens Today (graph)", "coins", "#171A21", { mode: "graph" }),
+  item("ai-tokens-hour", "AI Tokens Per Hour (graph)", "clock", "#171A21", { mode: "graph" }),
+  div, hdr("Spotify"),
+  item("spotify-playback", "Playback (Play / Next / Vol)", "play", "#1DB954", {
+    select: opts([["play", "Play / Pause"], ["next", "Next"], ["prev", "Previous"], ["vol_up", "Increase Volume"], ["vol_down", "Decrease Volume"], ["vol_mute", "Mute"]]),
+  }),
+  item("spotify-shuffle", "Shuffle", "random", "#1DB954", { dual: true }),
+  item("spotify-repeat", "Repeat", "repeat", "#1DB954", { dual: true }),
+  item("spotify-like", "Like Current Track", "heart", "#1DB954", { dual: true }),
+  item("spotify-add", "Add Track to Playlist", "plus", "#1DB954", { fields: [{ key: "playlist", label: "Playlist", devices: "spotify-playlists", placeholder: "playlist id or spotify:playlist:..." }] }),
+  item("spotify-tracks", "Play Playlist / Album / Track", "record-vinyl", "#1DB954", { fields: [{ key: "uri", label: "URI", devices: "spotify-playlists", placeholder: "spotify:playlist:... (also album/track/artist)" }] }),
+  item("spotify-device", "Transfer Playback to Device", "tv", "#1DB954", { fields: [{ key: "device", label: "Device", devices: "spotify", placeholder: "device name" }] }),
+  item("spotify-volume", "Volume Control", "volume-up", "#1DB954", { mode: "slider" }),
+  item("spotify-seek", "Seek", "clock", "#1DB954", { mode: "slider" }),
+  item("spotify-now-playing", "Now Playing (display)", "music", "#1DB954", { mode: "status" }),
+  div, hdr("Tools"),
+  item("tool-clock", "Clock", "clock", "#34495e", {
     fields: [
-      { key: "param", kind: "select", label: "Parameter", options: VM_SET_STRIP_PARAMS },
-      { key: "number", kind: "select", label: "Index", options: VM_INDEX, devices: "vm-strip" },
-      { key: "value", label: "Value" },
-    ],
-  },
-  {
-    value: "vm-toggle-strip",
-    label: "Toggle Strip Parameter",
-    icon: "microphone-slash",
-    color: "#171A21",
-    dual: true,
-    fields: [
-      { key: "param", kind: "select", label: "Parameter", options: VM_TOGGLE_STRIP_PARAMS },
-      { key: "number", kind: "select", label: "Index", options: VM_INDEX, devices: "vm-strip" },
-    ],
-  },
-  {
-    value: "vm-increase-strip",
-    label: "Increase Strip Parameter",
-    icon: "volume-up",
-    color: "#171A21",
-    fields: [
-      { key: "param", kind: "select", label: "Parameter", options: VM_SLIDER_STRIP_PARAMS },
-      { key: "number", kind: "select", label: "Index", options: VM_INDEX, devices: "vm-strip" },
-      { key: "value", label: "Value" },
-    ],
-  },
-  {
-    value: "vm-decrease-strip",
-    label: "Decrease Strip Parameter",
-    icon: "volume-down",
-    color: "#171A21",
-    fields: [
-      { key: "param", kind: "select", label: "Parameter", options: VM_SLIDER_STRIP_PARAMS },
-      { key: "number", kind: "select", label: "Index", options: VM_INDEX, devices: "vm-strip" },
-      { key: "value", label: "Value" },
-    ],
-  },
-  {
-    value: "vm-set-bus",
-    label: "Set Bus Parameter",
-    icon: "headphones",
-    color: "#171A21",
-    fields: [
-      { key: "param", kind: "select", label: "Parameter", options: VM_SET_BUS_PARAMS },
-      { key: "number", kind: "select", label: "Index", options: VM_BUS_INDEX, devices: "vm-bus" },
-      { key: "value", label: "Value" },
-    ],
-  },
-  {
-    value: "vm-toggle-bus",
-    label: "Toggle Bus Parameter",
-    icon: "volume-mute",
-    color: "#171A21",
-    dual: true,
-    fields: [
-      { key: "param", kind: "select", label: "Parameter", options: VM_TOGGLE_BUS_PARAMS },
-      { key: "number", kind: "select", label: "Index", options: VM_BUS_INDEX, devices: "vm-bus" },
-    ],
-  },
-  {
-    value: "vm-increase-bus",
-    label: "Increase Bus Parameter",
-    icon: "volume-up",
-    color: "#171A21",
-    fields: [
-      { key: "param", kind: "select", label: "Parameter", options: VM_SLIDER_BUS_PARAMS },
-      { key: "number", kind: "select", label: "Index", options: VM_BUS_INDEX, devices: "vm-bus" },
-      { key: "value", label: "Value" },
-    ],
-  },
-  {
-    value: "vm-decrease-bus",
-    label: "Decrease Bus Parameter",
-    icon: "volume-down",
-    color: "#171A21",
-    fields: [
-      { key: "param", kind: "select", label: "Parameter", options: VM_SLIDER_BUS_PARAMS },
-      { key: "number", kind: "select", label: "Index", options: VM_BUS_INDEX, devices: "vm-bus" },
-      { key: "value", label: "Value" },
-    ],
-  },
-  {
-    value: "vm-slider-bus",
-    label: "Volume Slider (Bus)",
-    mode: "slider",
-    icon: "sliders-h",
-    color: "#171A21",
-    fields: [
-      { key: "param", kind: "select", label: "Parameter", options: VM_SLIDER_BUS_PARAMS },
-      { key: "number", kind: "select", label: "Index", options: VM_BUS_INDEX, devices: "vm-bus" },
-    ],
-  },
-  {
-    value: "vm-slider-strip",
-    label: "Volume Slider (Strip)",
-    mode: "slider",
-    icon: "sliders-h",
-    color: "#171A21",
-    fields: [
-      { key: "param", kind: "select", label: "Parameter", options: VM_SLIDER_STRIP_PARAMS },
-      { key: "number", kind: "select", label: "Index", options: VM_INDEX, devices: "vm-strip" },
-    ],
-  },
-  {
-    value: "vm-restart",
-    label: "Restart Audio Engine",
-    icon: "sync",
-    color: "#171A21",
-  },
-  { divider: true },
-  { header: "OBS Studio" },
-  // native OBS integration (obs-websocket v5); the `devices: "obs-*"`
-  // pickers are fed from the live connection when OBS is connected and
-  // fall back to free text otherwise. The dual tiles read the pushed
-  // OBS state via the STATE_BINDINGS entries below.
-  { value: "obs-scene", label: "Switch Scene", icon: "video", color: "#2980b9", dual: true,
-    fields: [{ key: "scene", label: "Scene name", devices: "obs-scenes" }] },
-  { value: "obs-source", label: "Toggle Source", icon: "photo-video", color: "#2980b9", dual: true,
-    fields: [{ key: "source", label: "Source name", devices: "obs-sources" }] },
-  { value: "obs-device-audio", label: "Toggle Audio Source", icon: "volume-up", color: "#2980b9", dual: true,
-    fields: [{ key: "device", label: "Source name", devices: "obs-inputs" }] },
-  { value: "obs-filter", label: "Toggle Filter", icon: "filter", color: "#2980b9", dual: true,
-    fields: [
-      { key: "filter", label: "Filter name", devices: "obs-filters" },
-      { key: "source", label: "Source (optional)", devices: "obs-inputs" },
-    ] },
-  { value: "obs-studio-mode", label: "Toggle Studio Mode", icon: "columns", color: "#2980b9", dual: true },
-  { value: "obs-record", label: "Toggle Record", icon: "dot-circle", color: "#2980b9", dual: true },
-  { value: "obs-stream", label: "Toggle Stream", icon: "broadcast-tower", color: "#2980b9", dual: true },
-  { value: "obs-replay-save", label: "Save Replay Buffer", icon: "save", color: "#2980b9" },
-  { value: "obs-audio-slider", label: "Audio Slider", mode: "slider", icon: "sliders-h", color: "#2980b9",
-    fields: [{ key: "device", label: "Source name", devices: "obs-inputs" }] },
-  { divider: true },
-  { header: "Streamlabs & XSplit" },
-  // no native integration: stock boards carry these kinds, so they stay
-  // listed but the picker greys them out (see unavailable in
-  // ActionPicker.vue) and the backend warns once per kind, not per press
-  { value: "slobs-scene", label: "SLOBS: Switch Scene", icon: "video", color: "#3070b0", dual: true,
-    unavailable: "Niedostępne w Pulpit (wymaga rozszerzenia)",
-    fields: [{ key: "scene", label: "Scene name" }] },
-  { value: "slobs-source", label: "SLOBS: Toggle Source", icon: "photo-video", color: "#3070b0", dual: true,
-    unavailable: "Niedostępne w Pulpit (wymaga rozszerzenia)",
-    fields: [{ key: "source", label: "Source name" }] },
-  { value: "slobs-device-audio", label: "SLOBS: Toggle Audio Source", icon: "volume-up", color: "#3070b0", dual: true,
-    unavailable: "Niedostępne w Pulpit (wymaga rozszerzenia)",
-    fields: [{ key: "device", label: "Source name" }] },
-  { value: "xsplit-scene", label: "XSplit: Switch Scene", icon: "video", color: "#2d7dd2", dual: true,
-    unavailable: "Niedostępne w Pulpit (wymaga rozszerzenia)",
-    fields: [{ key: "scene", label: "Scene name" }] },
-  { divider: true },
-  { header: "Twitch" },
-  { value: "twitch-slow", label: "Slow Mode", icon: "hourglass-half", color: "#9146ff", dual: true,
-    unavailable: "Niedostępne w Pulpit (wymaga rozszerzenia)" },
-  { value: "twitch-follow-only", label: "Followers-Only Mode", icon: "user-plus", color: "#9146ff", dual: true,
-    unavailable: "Niedostępne w Pulpit (wymaga rozszerzenia)" },
-  { value: "twitch-subs-only", label: "Subs-Only Mode", icon: "star", color: "#9146ff", dual: true,
-    unavailable: "Niedostępne w Pulpit (wymaga rozszerzenia)" },
-  { value: "twitch-emote-only", label: "Emote-Only Mode", icon: "smile", color: "#9146ff", dual: true,
-    unavailable: "Niedostępne w Pulpit (wymaga rozszerzenia)" },
-  { divider: true },
-  { header: "AI dev work" },
-  {
-    value: "ai-plan-limits",
-    label: "AI Plan Limits (display)",
-    icon: "tachometer-alt",
-    color: "#171A21",
-    mode: "status",
-  },
-  {
-    value: "ai-agent-status",
-    label: "Agent Progress (display)",
-    icon: "robot",
-    color: "#171A21",
-    mode: "status",
-  },
-  {
-    value: "ai-tokens-today",
-    label: "AI Tokens Today (graph)",
-    icon: "coins",
-    color: "#171A21",
-    mode: "graph",
-  },
-  {
-    value: "ai-tokens-hour",
-    label: "AI Tokens Per Hour (graph)",
-    icon: "clock",
-    color: "#171A21",
-    mode: "graph",
-  },
-  { divider: true },
-  { header: "Spotify" },
-  // native Spotify integration (design §3); styling/icon fallbacks come
-  // from pulpit_spotify::input_declarations via list_known_inputs, these
-  // rows make the fields editable in the dialog
-  {
-    value: "spotify-playback",
-    label: "Playback (Play / Next / Vol)",
-    icon: "play",
-    color: "#1DB954",
-    select: [
-      { value: "play", label: "Play / Pause" },
-      { value: "next", label: "Next" },
-      { value: "prev", label: "Previous" },
-      { value: "vol_up", label: "Increase Volume" },
-      { value: "vol_down", label: "Decrease Volume" },
-      { value: "vol_mute", label: "Mute" },
-    ],
-  },
-  {
-    value: "spotify-shuffle",
-    label: "Shuffle",
-    icon: "random",
-    color: "#1DB954",
-    dual: true,
-  },
-  {
-    value: "spotify-repeat",
-    label: "Repeat",
-    icon: "repeat",
-    color: "#1DB954",
-    dual: true,
-  },
-  {
-    value: "spotify-like",
-    label: "Like Current Track",
-    icon: "heart",
-    color: "#1DB954",
-    dual: true,
-  },
-  {
-    value: "spotify-add",
-    label: "Add Track to Playlist",
-    icon: "plus",
-    color: "#1DB954",
-    fields: [
-      { key: "playlist", label: "Playlist", devices: "spotify-playlists", placeholder: "playlist id or spotify:playlist:..." },
-    ],
-  },
-  {
-    value: "spotify-tracks",
-    label: "Play Playlist / Album / Track",
-    icon: "record-vinyl",
-    color: "#1DB954",
-    fields: [
-      { key: "uri", label: "URI", devices: "spotify-playlists", placeholder: "spotify:playlist:... (also album/track/artist)" },
-    ],
-  },
-  {
-    value: "spotify-device",
-    label: "Transfer Playback to Device",
-    icon: "tv",
-    color: "#1DB954",
-    fields: [
-      { key: "device", label: "Device", devices: "spotify", placeholder: "device name" },
-    ],
-  },
-  {
-    value: "spotify-volume",
-    label: "Volume Control",
-    mode: "slider",
-    icon: "volume-up",
-    color: "#1DB954",
-  },
-  {
-    value: "spotify-seek",
-    label: "Seek",
-    mode: "slider",
-    icon: "clock",
-    color: "#1DB954",
-  },
-  {
-    value: "spotify-now-playing",
-    label: "Now Playing (display)",
-    mode: "status",
-    icon: "music",
-    color: "#1DB954",
-  },
-  { divider: true },
-  { header: "Tools" },
-  // native utility tiles (round 5): the state lives on the server
-  // (`~/pulpitApp/tools.json`), so every tablet and the desktop touch
-  // mode show the same value. Taps run through the tools manager before
-  // the builtin dispatcher; rendering is per-surface (ToolTile.vue /
-  // ui/ToolTiles.kt). The deckboard-clock JS extension keeps its own
-  // kinds - these deliberately use new `tool-*` names.
-  {
-    value: "tool-clock",
-    label: "Clock",
-    icon: "clock",
-    color: "#34495e",
-    fields: [
-      {
-        key: "format",
-        kind: "select",
-        label: "Format",
-        options: [
-          { value: "24h", label: "24h" },
-          { value: "12h", label: "12h" },
-        ],
-      },
-      {
-        key: "seconds",
-        kind: "select",
-        label: "Seconds",
-        options: [
-          { value: "no", label: "Hide" },
-          { value: "yes", label: "Show" },
-        ],
-      },
-      {
-        key: "date",
-        kind: "select",
-        label: "Date",
-        options: [
-          { value: "no", label: "Hide" },
-          { value: "yes", label: "Show" },
-        ],
-      },
+      { key: "format", kind: "select", label: "Format", options: sel(["24h", "12h"]) },
+      { key: "seconds", kind: "select", label: "Seconds", options: opts([["no", "Hide"], ["yes", "Show"]]) },
+      { key: "date", kind: "select", label: "Date", options: opts([["no", "Hide"], ["yes", "Show"]]) },
       { key: "timezone", label: "Time zone", placeholder: "IANA zone, empty = device" },
     ],
-  },
-  {
-    value: "tool-timer",
-    label: "Countdown Timer",
-    icon: "hourglass-half",
-    color: "#34495e",
+  }),
+  item("tool-timer", "Countdown Timer", "hourglass-half", "#34495e", {
     fields: [
       { key: "duration", label: "Duration (mm:ss)", placeholder: "05:00" },
-      {
-        key: "finish_action",
-        kind: "select",
-        label: "On finish",
-        options: [
-          { value: "none", label: "Nothing" },
-          { value: "play", label: "Play a sound" },
-          { value: "board", label: "Switch board" },
-        ],
-      },
+      { key: "finish_action", kind: "select", label: "On finish", options: opts([["none", "Nothing"], ["play", "Play a sound"], ["board", "Switch board"]]) },
       { key: "sound_path", label: "Sound file path", showIf: { key: "finish_action", value: "play" } },
       { key: "board_id", kind: "number", label: "Board id", showIf: { key: "finish_action", value: "board" } },
     ],
-  },
-  {
-    value: "tool-stopwatch",
-    label: "Stopwatch",
-    icon: "stopwatch",
-    color: "#34495e",
-  },
-  {
-    value: "tool-counter",
-    label: "Counter",
-    icon: "calculator",
-    color: "#34495e",
+  }),
+  item("tool-stopwatch", "Stopwatch", "stopwatch", "#34495e"),
+  item("tool-counter", "Counter", "calculator", "#34495e", {
     fields: [
       { key: "step", kind: "number", label: "Step", placeholder: "1" },
       { key: "start_value", kind: "number", label: "Start value", placeholder: "0" },
       { key: "label", label: "Label", placeholder: "Licznik" },
     ],
-  },
-  // Desk pet (tamagotchi): simulated and stored on the server
-  // (crates/tools/src/pet.rs, `~/pulpitApp/pet.json`) like the tools
-  // above, pushed as compact snapshots on the `pet` channel. One global pet - every pet tile on any board
-  // renders the same animal. Rendered per surface: PetTile.vue here,
-  // the pet branch in ui/Tile.kt on Android.
-  {
-    value: "pet",
-    label: "Desk pet",
-    icon: "heart",
-    color: "#1abc9c",
-    defaultSize: { w: 2, h: 2 },
-  },
-  // Christmas mode (pulpit-season): days until Wigilia as a live text,
-  // pushed as `season-countdown` all year round. The server registers it
-  // as a custom-value input (like the Discord toggles), so every surface
-  // already renders it; the value only shows while the tile has no title
-  // of its own.
-  {
-    value: "season-countdown",
-    label: "Christmas countdown",
-    icon: "gifts",
-    color: "#2f7d4a",
-  },
-  { header: "Multimedia (system)" },
-  // natywna integracja SMTC (Windows global media transport): działa dla
-  // dowolnego odtwarzacza widocznego w systemie (przeglądarka, Tidal,
-  // VLC...), nie tylko przez Web API Spotify. Opcjonalny cel "Aplikacja"
-  // edytuje EditTileModal (options column), nie pola command.
-  {
-    value: "media-now-playing",
-    label: "Teraz odtwarzane (wyświetlanie)",
-    mode: "status",
-    icon: "music",
-    color: "#8E44AD",
-  },
-  {
-    value: "media-control",
-    label: "Sterowanie multimediami",
-    icon: "play",
-    color: "#8E44AD",
-    select: [
-      { value: "play-pause", label: "Play / Pause" },
-      { value: "next", label: "Next" },
-      { value: "previous", label: "Previous" },
-      { value: "stop", label: "Stop" },
-    ],
-  },
-  {
-    value: "media-seek",
-    label: "Przewijanie utworu",
-    mode: "slider",
-    icon: "clock",
-    color: "#8E44AD",
-  },
-  { divider: true },
-  { header: "Variables & Logic" },
-  {
-    value: "custom-value",
-    label: "Variable Value (display)",
-    icon: "tag",
-    color: "#171A21",
-    fields: [{ key: "", label: "Variable key", placeholder: "set by the Variables & Logic extension" }],
-  },
-  { divider: true },
-  { header: "Discord" },
-  {
-    value: "discord-voice-channel",
-    label: "Discord: Join Voice Channel",
-    icon: "headphones",
-    color: "#5865f2",
-    dual: true,
-    fields: [{ key: "channel", label: "Channel id" }],
-  },
-  {
-    value: "discord-toggle-mute",
-    label: "Discord: Toggle Mute",
-    icon: "microphone-slash",
-    color: "#5865f2",
-    dual: true,
-  },
-  {
-    value: "discord-toggle-deaf",
-    label: "Discord: Toggle Deaf",
-    icon: "headphones",
-    color: "#5865f2",
-    dual: true,
-  },
-  {
-    value: "user-volume",
-    label: "Discord: User Volume",
-    mode: "slider",
-    icon: "volume-up",
-    color: "#5865f2",
-    fields: [{ key: "user_id", label: "Discord user id" }],
-  },
-  {
-    value: "user-mute",
-    label: "Discord: Mute User",
-    icon: "microphone-slash",
-    color: "#5865f2",
-    dual: true,
-    fields: [{ key: "user_id", label: "Discord user id" }],
-  },
+  }),
+  item("pet", "Desk pet", "heart", "#1abc9c", { defaultSize: { w: 2, h: 2 } }),
+  item("season-countdown", "Christmas countdown", "gifts", "#2f7d4a"),
+  hdr("Multimedia (system)"),
+  item("media-now-playing", "Teraz odtwarzane (wyświetlanie)", "music", "#8E44AD", { mode: "status" }),
+  item("media-control", "Sterowanie multimediami", "play", "#8E44AD", {
+    select: opts([["play-pause", "Play / Pause"], ["next", "Next"], ["previous", "Previous"], ["stop", "Stop"]]),
+  }),
+  item("media-seek", "Przewijanie utworu", "clock", "#8E44AD", { mode: "slider" }),
+  div, hdr("Variables & Logic"),
+  item("custom-value", "Variable Value (display)", "tag", "#171A21", { fields: [{ key: "", label: "Variable key", placeholder: "set by the Variables & Logic extension" }] }),
+  div, hdr("Discord"),
+  item("discord-voice-channel", "Discord: Join Voice Channel", "headphones", "#5865f2", { dual: true, fields: [{ key: "channel", label: "Channel id" }] }),
+  item("discord-toggle-mute", "Discord: Toggle Mute", "microphone-slash", "#5865f2", { dual: true }),
+  item("discord-toggle-deaf", "Discord: Toggle Deaf", "headphones", "#5865f2", { dual: true }),
+  item("user-volume", "Discord: User Volume", "volume-up", "#5865f2", { mode: "slider", fields: [{ key: "user_id", label: "Discord user id" }] }),
+  item("user-mute", "Discord: Mute User", "microphone-slash", "#5865f2", { dual: true, fields: [{ key: "user_id", label: "Discord user id" }] }),
 ];
 
-// State bindings, ported from the original's buttonStyles + TOGGLE_BUTTONS
-// tables (crates/legacy/assets/buttonprops.json is the authoritative copy
-// of the toggle keys): which live value decides whether a tile shows its
-// second state. `watch` keys into customValues (APP_CUSTOM_VALUE pushes),
-// optional `cmd` names the command-JSON field compared against the pushed
-// value (defaults to `key`).
-// The original's per-app state lane (APP_OBS/APP_TWITCH/APP_VMOD/...
-// events feeding `app`-scoped bindings) is deliberately gone: no host
-// ever emits those events - extensions, sysinfo, aidev and discord all
-// push per-key custom values, the `watch` style - so every `app` binding
-// evaluated against an empty map and its dual tiles only ever used the
-// session tap-flip (DESK-09). check-catalog.mjs rejects `app` bindings
-// so the lane does not sneak back without an emitter.
-// Every dual-flagged catalog entry MUST have a binding here - the empty
-// binding is a conscious "tap flip until the integration pushes state"
-// decision, and scripts/check-catalog.mjs enforces the pairing.
 export const STATE_BINDINGS = {
   "speaker-device": { watch: "speaker-device", key: "speaker" },
-  // Spotify live toggles: the poller pushes ON/OFF strings under the
-  // design-§4 keys (repeat cycles off/context/track, its ON/OFF label
-  // rides the derived spotify-repeat-on key)
   "spotify-shuffle": { watch: "spotify-shuffle" },
   "spotify-repeat": { watch: "spotify-repeat-on" },
   "spotify-like": { watch: "spotify-liked" },
-  // Native OBS (round 5): the connection worker pushes the live state
-  // under the `obs-*` semantic keys (crates/obs/src/state.rs). Scene
-  // pushes the current scene name (compared against the tile's scene),
-  // source/filter/device push name arrays (membership decides), the
-  // argument-less toggles push booleans. OBS offline pushes the empty
-  // values, which read as "unknown" and fall back to the tap flip.
   "obs-scene": { watch: "obs-scene", cmd: "scene" },
   "obs-source": { watch: "obs-source", cmd: "source" },
   "obs-device-audio": { watch: "obs-device-audio", cmd: "device" },
@@ -768,45 +194,14 @@ export const STATE_BINDINGS = {
   "obs-studio-mode": { watch: "obs-studio-mode" },
   "obs-record": { watch: "obs-record" },
   "obs-stream": { watch: "obs-stream" },
-  // slobs/xsplit/twitch integrations have no live push in Pulpit (the
-  // JS-app extensions that owned the app-state lane are gone): their
-  // dual tiles fall back to the session tap flip.
-  "slobs-scene": {},
-  "slobs-source": {},
-  "slobs-device-audio": {},
-  "xsplit-scene": {},
-  "twitch-slow": {},
-  "twitch-follow-only": {},
-  "twitch-subs-only": {},
-  "twitch-emote-only": {},
-  "discord-voice-channel": {},
-  "discord-toggle-mute": {},
-  "discord-toggle-deaf": {},
-  // Discord per-member kinds: the mute toggle's ON/OFF string rides the
-  // per-member `user-mute_<uid>` key (stateActive resolves it from the
-  // command), the slider watches `user-volume_<uid>` - no static binding
-  "user-mute": {},
-  // vmod-* tiles arrive as runtime extension inputs, not catalog rows;
-  // same tap-flip decision
-  "vmod-voice": {},
-  "vmod-hearmyself": {},
-  "vmod-voicechanger": {},
-  // Voicemeeter strip/bus parameter toggles have no live push yet
-  // (pulpit_vm is fire-and-forget), so the tap flip decides until a
-  // state source exists - an empty binding records that decision.
-  "vm-toggle-strip": {},
-  "vm-toggle-bus": {},
+  ...Object.fromEntries([
+    "slobs-scene", "slobs-source", "slobs-device-audio", "xsplit-scene",
+    "twitch-slow", "twitch-follow-only", "twitch-subs-only", "twitch-emote-only",
+    "discord-voice-channel", "discord-toggle-mute", "discord-toggle-deaf", "user-mute",
+    "vmod-voice", "vmod-hearmyself", "vmod-voicechanger", "vm-toggle-strip", "vm-toggle-bus",
+  ].map((k) => [k, {}])),
 };
 
-// null = the live state is unknown (nothing pushed yet), so the tile keeps
-// its current visual state; otherwise boolean. Mirrors the original
-// ToggleButton isActive(): boolean state wins, arrays/strings compare
-// against the command payload when the binding names a field. Bindings
-// without a comparison field mean the pushed value itself carries the
-// state and follow the mobile isActiveValue (MOB-10): "ON"/"1" light the
-// second state, "OFF"/"0"/"" and every other push read inactive.
-// `cmd` is the pre-parsed tile.command - the caller owns the parse (once
-// per command change, not per call).
 export function stateActive(tile, cmd, customValues, typeMeta) {
   const binding = STATE_BINDINGS[tile.type];
   let value;
@@ -814,142 +209,66 @@ export function stateActive(tile, cmd, customValues, typeMeta) {
     if (tile.command !== "vol_mute") return null;
     value = customValues["speaker-muted"];
   } else if (tile.type === "spotify-playback") {
-    // command-scoped like vol_mute: only the play/pause half of the
-    // select tracks the pushed playing state; next/prev/vol_* never do
     if (tile.command !== "play") return null;
     value = customValues["spotify-playing"];
   } else if (tile.type === "user-mute") {
-    // Discord per-member mute: the ON/OFF string rides the per-member
-    // key (crates/discord), so the watch is command-scoped like vol_mute;
-    // trimmed like the server trims it
     const uid = String(cmd?.user_id ?? "").trim();
     if (!uid) return null;
     value = customValues[`user-mute_${uid}`];
   } else if (binding?.watch) {
     value = customValues[binding.watch];
   } else if (typeMeta?.[tile.type]?.mode === "custom-value") {
-    // extension tiles declared as custom-value follow their variable,
-    // keyed by the action value (the original's toggle_key fallback)
     value = customValues[tile.type];
   } else {
     return null;
   }
-  // the command field to compare lives under `cmd` when the state key
-  // differs from it (speaker-device: watched device id vs command
-  // {speaker: ...})
   const cmdValue = cmd[binding?.cmd || binding?.key];
   if (typeof value === "boolean") return value;
   if (value == null) return null;
   if (cmdValue !== undefined) {
-    // bound comparison: arrays/strings compare against the command
-    // payload, an emptied value reads unknown
     if (value === false || value === "") return null;
     if (Array.isArray(value)) return value.includes(cmdValue);
-    if (typeof value === "string") return value === cmdValue;
-    return Boolean(value);
+    return typeof value === "string" ? value === cmdValue : Boolean(value);
   }
-  // unbound (vol_mute, custom-value toggles): same push must light the
-  // tile on both surfaces, so mirror the mobile isActiveValue - only
-  // the strings "ON"/"1" count as active. Today's producers push
-  // booleans (speaker-muted) and ON/OFF strings (discord's
-  // _labelMuteDeaf); numbers/objects never represent toggle state.
-  if (typeof value === "string") return value === "ON" || value === "1";
-  return false;
+  return typeof value === "string" && (value === "ON" || value === "1");
 }
 
-// Grid geometry of the original editor: 96 px cell, 100 px row.
 export const CELL_W = 96;
 export const ROW_H = 100;
-
-// Glyph scale on a button face: a 1x1 tile keeps the base size, each extra
-// cell of width or height adds a quarter, capped at 1.6x so 2x1 and 2x2
-// keys do not look empty around a 1x1 icon. Mirrored by tileIconScale in
-// apps/mobile ui/Tile.kt - keep the two formulas identical.
-export function tileIconScale(w, h) {
-  const cw = Math.max(1, Number(w) || 1);
-  const ch = Math.max(1, Number(h) || 1);
-  return Math.min(1.6, 1 + 0.25 * (cw - 1) + 0.25 * (ch - 1));
-}
-
-// Board width/height cap (012 C4). Matches the backend's
-// MAX_BOARD_DIM = 32 bound on board dimensions (the Rust import-side
-// bounds live in the backend crate); keep the two in sync so the editor
-// can never create a board the backend would reject.
 export const MAX_BOARD_DIM = 32;
 
-// Clamp a board dimension input to the backend's integer bounds; the
-// fallback (the form's own default for that field) applies only when the
-// input is not a number at all.
+export const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+
+export function tileIconScale(w, h) {
+  return Math.min(1.6, 1 + 0.25 * (Math.max(1, Number(w) || 1) - 1) + 0.25 * (Math.max(1, Number(h) || 1) - 1));
+}
+
 export function boardDim(value, fallback) {
   const n = Math.trunc(Number(value));
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(MAX_BOARD_DIM, Math.max(1, n));
+  return Number.isFinite(n) ? clamp(n, 1, MAX_BOARD_DIM) : fallback;
 }
 
-// Clamp to inclusive bounds. Used to live as private copies in App.vue
-// and GridEditor.vue; one home here so the bounds logic cannot drift
-// (DESK-10).
-export function clamp(v, min, max) {
-  return Math.min(max, Math.max(min, v));
-}
-
-// ---- status-payload playback progress (spotify-now-playing et al) -----------
-
-// The displayed playback position in ms, extrapolated client-side (design
-// §4): the payload carries no server timestamp because clocks differ, so
-// the receiver stamps its local arrival time and this advances
-// position_ms by the elapsed wall time while `playing` is true - clamped
-// to the track - and freezes at the reported position when paused.
-// Returns null when the payload carries no usable progress.
 export function statusProgressAt(progress, receivedAtMs, nowMs) {
   if (!progress || typeof progress !== "object") return null;
-  const position = Number(progress.position_ms);
-  const duration = Number(progress.duration_ms);
-  if (!Number.isFinite(position) || !Number.isFinite(duration) || duration <= 0) {
-    return null;
-  }
-  const base = clamp(position, 0, duration);
-  if (progress.playing !== true) return base;
-  const elapsed = Math.max(0, nowMs - receivedAtMs);
-  return Math.min(duration, base + elapsed);
+  const pos = Number(progress.position_ms), dur = Number(progress.duration_ms);
+  if (!Number.isFinite(pos) || !Number.isFinite(dur) || dur <= 0) return null;
+  const base = clamp(pos, 0, dur);
+  return progress.playing === true ? Math.min(dur, base + Math.max(0, nowMs - receivedAtMs)) : base;
 }
 
-// m:ss without hours - playback clocks stay under an hour in practice
-// and the text has to fit a tile row.
 export function mmss(ms) {
-  const total = Math.max(0, Math.round(ms / 1000));
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  const s = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-// ---- plan usage windows (ai-plan-limits tiles) ------------------------------
-
-// Which usage windows a plan tile renders, stored in its options column as
-// a "windows:5h,week" token (no token = both windows). The edit dialog
-// writes the token (checkbox rows) and the status tile reads it (row
-// filter), so both sides parse through this one function - the regex and
-// the want-list used to be duplicated in EditTileModal.vue and
-// TileCell.vue and could drift silently (DESK-10).
 export function parsePlanWindows(options) {
-  const match = String(options || "").match(/(?:^|;)windows:([^;]*)/);
-  const want = match
-    ? match[1].split(",").map((s) => s.trim()).filter(Boolean)
-    : null;
-  return {
-    five: !want || want.includes("5h"),
-    week: !want || want.includes("week"),
-  };
+  const m = String(options || "").match(/(?:^|;)windows:([^;]*)/);
+  const want = m ? m[1].split(",").map((s) => s.trim()).filter(Boolean) : null;
+  return { five: !want || want.includes("5h"), week: !want || want.includes("week") };
 }
 
-// Rewrite (or append) the windows token in an options string, preserving
-// any sibling tokens: "flag:x;windows:5h" + {week only} -> "flag:x;windows:week".
 export function setPlanWindows(options, windows) {
-  const rest = String(options || "")
-    .replace(/(^|;)windows:[^;]*/g, "")
-    .replace(/^;+|;+$/g, "")
-    .replace(/;;+/g, ";");
-  const parts = [];
-  if (windows.five) parts.push("5h");
-  if (windows.week) parts.push("week");
-  const token = `windows:${parts.join(",")}`;
+  const rest = String(options || "").replace(/(^|;)windows:[^;]*/g, "").replace(/^;+|;+$/g, "").replace(/;;+/g, ";");
+  const token = `windows:${[windows.five && "5h", windows.week && "week"].filter(Boolean).join(",")}`;
   return rest ? `${rest};${token}` : token;
 }

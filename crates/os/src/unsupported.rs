@@ -1,28 +1,21 @@
-//! Non-Windows stubs: every OS call reports `Unsupported`, so the crate
-//! compiles where the WASAPI/clipboard/capture backends do not exist yet.
-//! A real Linux port replaces these (see the crate docs for the seams).
+//! Stub speaker for platforms without WASAPI/PulseAudio support.
 
 use super::{AudioDevice, OsError, Result, Speaker};
 
 pub(crate) struct StubSpeaker;
 
-impl Speaker for StubSpeaker {
-    fn volume(&mut self) -> Result<f32> {
-        Err(OsError::Unsupported("speaker"))
-    }
-    fn muted(&mut self) -> Result<bool> {
-        Err(OsError::Unsupported("speaker"))
-    }
-    fn set_volume(&mut self, _percent: f32) -> Result<()> {
-        Err(OsError::Unsupported("speaker"))
-    }
-    fn devices(&mut self) -> Result<Vec<AudioDevice>> {
-        Err(OsError::Unsupported("speaker"))
-    }
-    fn active_device(&mut self) -> Result<String> {
-        Err(OsError::Unsupported("speaker"))
-    }
-    fn set_active_device(&mut self, _id: &str) -> Result<()> {
-        Err(OsError::Unsupported("speaker"))
-    }
+macro_rules! stub_speaker {
+    ($( fn $m:ident ( $($a:ty),* ) -> $r:ty ; )*) => {
+        impl Speaker for StubSpeaker {
+            $( fn $m(&mut self, $(_: $a),*) -> Result<$r> { Err(OsError::Unsupported("speaker")) } )*
+        }
+    };
+}
+stub_speaker! {
+    fn volume() -> f32;
+    fn muted() -> bool;
+    fn set_volume(f32) -> ();
+    fn devices() -> Vec<AudioDevice>;
+    fn active_device() -> String;
+    fn set_active_device(&str) -> ();
 }

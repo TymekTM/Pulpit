@@ -1,24 +1,17 @@
-//! Native utility tiles (tools): clock, timer, stopwatch, counter.
-//!
-//! - State lives on the server so every tablet and desktop touch mode agree.
-//! - State is persisted to `~/pulpitApp/tools.json` via [`pulpit_db::write_atomic`].
-//! - Compact state (`{running, startedAtMs, elapsedMs, durationMs, count}`) is
-//!   pushed through `pulpit_host::forward_producer` on change only.
-//! - For the legacy client, formatted labels are pushed at 1 Hz only while a
-//!   timer/stopwatch runs and a legacy client is connected.
-//! - Nothing wakes periodically while no timer runs: the finish loop sleeps
-//!   until the nearest running timer's deadline and the label loop parks on
-//!   a [`Notify`]; any gesture re-arms both.
-
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+//! Native utility tiles (clock, timer, stopwatch, counter) and desk pet.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::Notify;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{
+    mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+    Notify,
+};
 
 pub mod pet;
 pub mod state;
@@ -31,7 +24,8 @@ pub use state::{
     ToolKind, ToolState,
 };
 
-/// Tool action gestures.
+type S = &'static str;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolGesture {
     Tap,
@@ -39,38 +33,33 @@ pub enum ToolGesture {
     LongPress,
     Reset,
 }
-
 impl std::str::FromStr for ToolGesture {
     type Err = std::convert::Infallible;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
-            "double-tap" => ToolGesture::DoubleTap,
-            "long-press" => ToolGesture::LongPress,
-            "reset" => ToolGesture::Reset,
-            _ => ToolGesture::Tap,
+            "double-tap" => Self::DoubleTap,
+            "long-press" => Self::LongPress,
+            "reset" => Self::Reset,
+            _ => Self::Tap,
         })
     }
 }
 
-/// The persistent tools store on disk: `~/pulpitApp/tools.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DiskStore {
     #[serde(default)]
     pub tools: HashMap<String, ToolState>,
 }
-
 impl DiskStore {
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-            Err(_) => DiskStore::default(),
-        }
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|c| serde_json::from_str(&c).ok())
+            .unwrap_or_default()
     }
-
-    pub fn save(&self, path: &Path) -> Result<(), std::io::Error> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
         }
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -78,16 +67,13 @@ impl DiskStore {
     }
 }
 
-/// Shared tools manager.
 pub struct ToolManager {
     store_path: PathBuf,
     clock: Arc<dyn Clock>,
     state: Mutex<HashMap<i64, ToolState>>,
     change_tx: UnboundedSender<Value>,
     board_tx: Mutex<Option<UnboundedSender<i64>>>,
-    /// Re-arms the finish loop (deadline changed).
     deadline_wake: Notify,
-    /// Re-arms the legacy label loop (something may be running now).
     labels_wake: Notify,
 }
 
@@ -97,13 +83,11 @@ impl ToolManager {
         clock: Arc<dyn Clock>,
         change_tx: UnboundedSender<Value>,
     ) -> Self {
-        let loaded = DiskStore::load(&store_path);
-        let mut map = HashMap::new();
-        for (k, v) in loaded.tools {
-            if let Ok(id) = k.parse::<i64>() {
-                map.insert(id, v);
-            }
-        }
+        let map = DiskStore::load(&store_path)
+            .tools
+            .into_iter()
+            .filter_map(|(k, v)| k.parse::<i64>().ok().map(|id| (id, v)))
+            .collect();
         Self {
             store_path,
             clock,
@@ -114,43 +98,32 @@ impl ToolManager {
             labels_wake: Notify::new(),
         }
     }
-
     pub fn set_board_sink(&self, tx: UnboundedSender<i64>) {
         *self.board_tx.lock().unwrap() = Some(tx);
     }
-
-    /// Persist current tools state to disk.
     pub fn persist(&self) {
-        let snapshot = {
-            let guard = self.state.lock().unwrap();
-            let mut store = DiskStore::default();
-            for (&id, tool) in guard.iter() {
-                store.tools.insert(id.to_string(), tool.clone());
-            }
-            store
-        };
-        if let Err(e) = snapshot.save(&self.store_path) {
+        let tools = self
+            .state
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&id, t)| (id.to_string(), t.clone()))
+            .collect();
+        if let Err(e) = (DiskStore { tools }).save(&self.store_path) {
             tracing::warn!(path = %self.store_path.display(), error = %e, "failed to save tools.json");
         }
     }
-
-    /// Lazily drop entries for deleted buttons.
     pub fn clean_deleted(&self, known_button_ids: &[i64]) {
-        let mut changed = false;
-        {
-            let mut guard = self.state.lock().unwrap();
-            let before = guard.len();
-            guard.retain(|id, _| known_button_ids.contains(id));
-            if guard.len() != before {
-                changed = true;
-            }
-        }
+        let changed = {
+            let mut g = self.state.lock().unwrap();
+            let before = g.len();
+            g.retain(|id, _| known_button_ids.contains(id));
+            g.len() != before
+        };
         if changed {
             self.persist();
         }
     }
-
-    /// Execute an interaction gesture on a tool tile.
     pub fn execute(
         &self,
         button_id: i64,
@@ -159,108 +132,72 @@ impl ToolManager {
         gesture: ToolGesture,
     ) -> bool {
         let now = self.clock.now_ms();
-        let push_val: Option<Value>;
-
-        {
-            let mut guard = self.state.lock().unwrap();
-            let tool = guard
+        let val = {
+            let mut g = self.state.lock().unwrap();
+            let tool = g
                 .entry(button_id)
                 .or_insert_with(|| ToolState::from_config(kind, command));
-
-            // update configuration if changed in editor
             tool.update_config(kind, command);
-
             match tool {
+                ToolState::Clock => return true,
                 ToolState::Timer(t) => {
-                    match gesture {
-                        ToolGesture::Tap => {
-                            t.tap(now);
-                        }
-                        ToolGesture::DoubleTap | ToolGesture::LongPress | ToolGesture::Reset => {
-                            t.reset();
-                        }
+                    if gesture == ToolGesture::Tap {
+                        t.tap(now)
+                    } else {
+                        t.reset()
                     }
-                    push_val = Some(t.compact_state(now));
+                    t.compact_state(now)
                 }
                 ToolState::Stopwatch(s) => {
-                    match gesture {
-                        ToolGesture::Tap => {
-                            s.tap(now);
-                        }
-                        ToolGesture::DoubleTap | ToolGesture::LongPress | ToolGesture::Reset => {
-                            s.reset();
-                        }
+                    if gesture == ToolGesture::Tap {
+                        s.tap(now)
+                    } else {
+                        s.reset()
                     }
-                    push_val = Some(s.compact_state(now));
+                    s.compact_state(now)
                 }
                 ToolState::Counter(c) => {
                     match gesture {
-                        ToolGesture::Tap => {
-                            c.tap();
-                        }
-                        ToolGesture::DoubleTap => {
-                            c.double_tap();
-                        }
-                        ToolGesture::LongPress | ToolGesture::Reset => {
-                            c.reset();
-                        }
+                        ToolGesture::Tap => c.tap(),
+                        ToolGesture::DoubleTap => c.double_tap(),
+                        ToolGesture::LongPress | ToolGesture::Reset => c.reset(),
                     }
-                    push_val = Some(c.compact_state());
-                }
-                ToolState::Clock => {
-                    return true;
+                    c.compact_state()
                 }
             }
-        }
-
+        };
         self.persist();
-
-        if let Some(val) = push_val {
-            let key = format!("tool-{button_id}");
-            let _ = self.change_tx.send(json!({ key: val }));
-        }
-
-        // a timer may have started, paused or reset: recompute the deadline
+        let _ = self
+            .change_tx
+            .send(json!({ format!("tool-{button_id}"): val }));
         self.deadline_wake.notify_one();
         self.labels_wake.notify_one();
-
         true
     }
-
-    /// How long until the nearest running timer finishes, or `None` when no
-    /// timer runs (nothing to schedule).
     pub fn next_timer_wait(&self) -> Option<Duration> {
         let now = self.clock.now_ms();
-        let guard = self.state.lock().unwrap();
-        guard
+        self.state
+            .lock()
+            .unwrap()
             .values()
-            .filter_map(|tool| match tool {
+            .filter_map(|t| match t {
                 ToolState::Timer(t) if t.running => Some(t.remaining_ms(now)),
                 _ => None,
             })
             .min()
             .map(Duration::from_millis)
     }
-
-    /// Finish loop: sleeps until the nearest running timer's deadline (or
-    /// parks while none runs) and re-arms whenever a gesture changes it.
     async fn run_timer_loop(self: Arc<Self>) {
         loop {
-            // `notify_one` stores a permit, so a gesture landing between
-            // computing the wait and awaiting is not lost
             match self.next_timer_wait() {
                 None => self.deadline_wake.notified().await,
-                Some(wait) => {
-                    tokio::select! {
-                        () = tokio::time::sleep(wait) => self.tick_timers(),
-                        () = self.deadline_wake.notified() => {}
-                    }
-                }
+                Some(wait) => tokio::select! {
+                    () = tokio::time::sleep(wait) => self.tick_timers(),
+                    () = self.deadline_wake.notified() => {}
+                },
             }
         }
     }
-
-    /// Legacy label loop: 1 Hz while a timer/stopwatch runs, parked otherwise.
     async fn run_legacy_label_loop(self: Arc<Self>, hub: Arc<pulpit_legacy::Hub>) {
         loop {
             if !self.has_running_tools() {
@@ -268,129 +205,85 @@ impl ToolManager {
                 continue;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-            // Only while a timer/stopwatch runs AND a legacy client is connected
-            let legacy_connected = hub.try_len().unwrap_or(0) > 0;
-            if legacy_connected && self.has_running_tools() {
+            if hub.try_len().unwrap_or(0) > 0 && self.has_running_tools() {
                 let labels = self.legacy_formatted_labels();
                 if !labels.is_empty() {
-                    let data = serde_json::to_value(&labels).unwrap_or(Value::Null);
-                    let payload = json!({
-                        "app": "APP_CUSTOM_VALUE",
-                        "data": data,
-                    })
-                    .to_string();
-                    hub.broadcast("app_status_update", Some(&payload)).await;
+                    let msg = json!({ "app": "APP_CUSTOM_VALUE", "data": labels }).to_string();
+                    hub.broadcast("app_status_update", Some(&msg)).await;
                 }
             }
         }
     }
-
-    /// Get current compact state for a button.
     pub fn get_state(&self, button_id: i64) -> Option<Value> {
         let now = self.clock.now_ms();
-        let guard = self.state.lock().unwrap();
-        guard.get(&button_id).map(|t| t.compact_state(now))
+        self.state
+            .lock()
+            .unwrap()
+            .get(&button_id)
+            .map(|t| t.compact_state(now))
     }
-
-    /// Background tick for checking running timers and finishing them.
     pub fn tick_timers(&self) {
         let now = self.clock.now_ms();
-        let mut finished_actions = Vec::new();
-        let mut finished_pushes = Vec::new();
-
-        {
-            let mut guard = self.state.lock().unwrap();
-            for (&id, tool) in guard.iter_mut() {
-                if let ToolState::Timer(t) = tool {
-                    if let Some(action) = t.tick(now) {
-                        finished_actions.push(action);
-                        finished_pushes.push((id, t.compact_state(now)));
+        let (mut actions, mut pushes) = (Vec::new(), Vec::new());
+        for (&id, tool) in self.state.lock().unwrap().iter_mut() {
+            if let ToolState::Timer(t) = tool {
+                if let Some(a) = t.tick(now) {
+                    actions.push(a);
+                    pushes.push((id, t.compact_state(now)));
+                }
+            }
+        }
+        if !pushes.is_empty() {
+            self.persist();
+            for (id, val) in pushes {
+                let _ = self.change_tx.send(json!({ format!("tool-{id}"): val }));
+            }
+        }
+        for action in actions {
+            match action {
+                FinishAction::Play(p) if !p.is_empty() => {
+                    if let Err(e) = pulpit_os::play_audio(&p) {
+                        tracing::warn!(path = %p, error = %e, "timer sound playback failed");
                     }
                 }
-            }
-        }
-
-        if !finished_pushes.is_empty() {
-            self.persist();
-            for (id, val) in finished_pushes {
-                let key = format!("tool-{id}");
-                let _ = self.change_tx.send(json!({ key: val }));
-            }
-        }
-
-        for action in finished_actions {
-            self.handle_finish_action(action);
-        }
-    }
-
-    /// Check if any timer or stopwatch is currently running.
-    pub fn has_running_tools(&self) -> bool {
-        let guard = self.state.lock().unwrap();
-        guard.values().any(|tool| match tool {
-            ToolState::Timer(t) => t.running,
-            ToolState::Stopwatch(s) => s.running,
-            _ => false,
-        })
-    }
-
-    /// Produce legacy 1 Hz formatted labels for all running timers/stopwatches.
-    pub fn legacy_formatted_labels(&self) -> HashMap<String, String> {
-        let now = self.clock.now_ms();
-        let guard = self.state.lock().unwrap();
-        let mut map = HashMap::new();
-        for (&id, tool) in guard.iter() {
-            match tool {
-                ToolState::Timer(t) if t.running => {
-                    map.insert(format!("tool-{id}"), t.format_legacy(now));
-                }
-                ToolState::Stopwatch(s) if s.running => {
-                    map.insert(format!("tool-{id}"), s.format_legacy(now));
+                FinishAction::Board(id) => {
+                    if let Some(tx) = self.board_tx.lock().unwrap().as_ref() {
+                        let _ = tx.send(id);
+                    }
                 }
                 _ => {}
             }
         }
-        map
     }
-
-    fn handle_finish_action(&self, action: FinishAction) {
-        match action {
-            FinishAction::None => {}
-            FinishAction::Play(path) => {
-                if !path.is_empty() {
-                    if let Err(e) = pulpit_os::play_audio(&path) {
-                        tracing::warn!(path = %path, error = %e, "timer sound playback failed");
-                    }
-                }
-            }
-            FinishAction::Board(board_id) => {
-                if let Some(sink) = self.board_tx.lock().unwrap().as_ref() {
-                    let _ = sink.send(board_id);
-                }
-            }
-        }
+    pub fn has_running_tools(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .values()
+            .any(ToolState::is_running)
+    }
+    pub fn legacy_formatted_labels(&self) -> HashMap<String, String> {
+        let now = self.clock.now_ms();
+        self.state
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&id, t)| t.running_label(now).map(|l| (format!("tool-{id}"), l)))
+            .collect()
     }
 }
 
-/// Spawns the tool manager service and its background loops.
-/// Returns `(Arc<ToolManager>, UnboundedReceiver<Value>)`.
 pub fn spawn_tools(
     store_path: PathBuf,
     legacy_hub: Arc<pulpit_legacy::Hub>,
 ) -> (Arc<ToolManager>, UnboundedReceiver<Value>) {
     let (tx, rx) = unbounded_channel();
-    let clock = Arc::new(SystemClock);
-    let manager = Arc::new(ToolManager::new(store_path, clock, tx));
-
-    // Finish loop: one sleep to the nearest deadline, none while idle
-    tokio::spawn(manager.clone().run_timer_loop());
-
-    // Legacy 1 Hz label push, only while something runs
-    tokio::spawn(manager.clone().run_legacy_label_loop(legacy_hub));
-
-    (manager, rx)
+    let mgr = Arc::new(ToolManager::new(store_path, Arc::new(SystemClock), tx));
+    tokio::spawn(mgr.clone().run_timer_loop());
+    tokio::spawn(mgr.clone().run_legacy_label_loop(legacy_hub));
+    (mgr, rx)
 }
 
-/// Checks if an action kind is a native tool kind.
 pub fn is_tool_action(kind: &str) -> bool {
     matches!(
         kind,
@@ -398,33 +291,15 @@ pub fn is_tool_action(kind: &str) -> bool {
     )
 }
 
-/// Declarations for legacy mapper inputs.
-pub fn input_declarations() -> Vec<(
-    &'static str,
-    &'static str,
-    &'static str,
-    Option<&'static str>,
-)> {
-    vec![
-        ("tool-clock", "clock", "#34495e", Some("custom-value")),
-        (
-            "tool-timer",
-            "hourglass-half",
-            "#34495e",
-            Some("custom-value"),
-        ),
-        (
-            "tool-stopwatch",
-            "stopwatch",
-            "#34495e",
-            Some("custom-value"),
-        ),
-        (
-            "tool-counter",
-            "calculator",
-            "#34495e",
-            Some("custom-value"),
-        ),
-        ("pet", "heart", "#1abc9c", Some("custom-value")),
-    ]
+pub fn input_declarations() -> Vec<(S, S, S, Option<S>)> {
+    const DEFS: [(S, S, S); 5] = [
+        ("tool-clock", "clock", "#34495e"),
+        ("tool-timer", "hourglass-half", "#34495e"),
+        ("tool-stopwatch", "stopwatch", "#34495e"),
+        ("tool-counter", "calculator", "#34495e"),
+        ("pet", "heart", "#1abc9c"),
+    ];
+    DEFS.into_iter()
+        .map(|(k, i, c)| (k, i, c, Some("custom-value")))
+        .collect()
 }

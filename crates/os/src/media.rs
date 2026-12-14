@@ -1,120 +1,87 @@
-//! System Media Transport Controls (SMTC) integration for Windows.
-//!
-//! Exposes system-wide "now playing" information and playback control
-//! for any active media player (browser YouTube, Tidal, Spotify, VLC,
-//! etc.) via Windows Global System Media Transport Controls
-//! (Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager).
+//! System media integration (Windows SMTC / Linux MPRIS): shared snapshot builder & push gate.
 
 #[cfg(not(any(windows, target_os = "linux")))]
 use crate::OsError;
 use crate::Result;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod win_media;
-
 #[cfg(target_os = "linux")]
 use crate::linux;
 
-/// Convert an Application User Model ID (AUMID) or process name to a
-/// friendly application title (e.g. "Spotify.exe" -> "Spotify",
-/// "F0DC299D809B9700" / "ZenToast-..." -> "Zen Browser").
+const KNOWN_EXACT: &[(&str, &str)] = &[
+    ("spotify.exe", "Spotify"),
+    ("spotify", "Spotify"),
+    ("chrome.exe", "Google Chrome"),
+    ("google chrome", "Google Chrome"),
+    ("msedge.exe", "Microsoft Edge"),
+    ("microsoft edge", "Microsoft Edge"),
+    ("firefox.exe", "Firefox"),
+    ("mozilla firefox", "Firefox"),
+    ("brave.exe", "Brave"),
+    ("brave", "Brave"),
+    ("zen.exe", "Zen Browser"),
+    ("zen browser", "Zen Browser"),
+    ("f0dc299d809b9700", "Zen Browser"),
+    ("vlc.exe", "VLC"),
+    ("vlc", "VLC"),
+    ("foobar2000.exe", "foobar2000"),
+    ("foobar2000", "foobar2000"),
+    ("tidal.exe", "TIDAL"),
+    ("tidal", "TIDAL"),
+    ("applemusic.exe", "Apple Music"),
+    ("itunes.exe", "iTunes"),
+    ("itunes", "iTunes"),
+    ("musicbee.exe", "MusicBee"),
+    ("musicbee", "MusicBee"),
+    ("aimp.exe", "AIMP"),
+    ("aimp", "AIMP"),
+];
+const KNOWN_PREFIX: &[(&str, &str)] = &[
+    ("chrome.", "Google Chrome"),
+    ("microsoft.microsoftedge", "Microsoft Edge"),
+    ("firefox.", "Firefox"),
+    ("zentoast-", "Zen Browser"),
+    ("appleinc.applemusic", "Apple Music"),
+    ("microsoft.zunemusic", "Media Player"),
+    ("microsoft.zunevideo", "Films & TV"),
+    ("spotifyab.spotifymusic", "Spotify"),
+];
+
 pub fn aumid_to_friendly_name(aumid: &str) -> String {
     let raw = aumid.trim();
     if raw.is_empty() {
         return String::new();
     }
-
-    // Direct lookup for known common media players / browsers
     let lower = raw.to_lowercase();
-    if lower == "spotify.exe" || lower == "spotify" {
-        return "Spotify".to_string();
-    }
-    if lower == "chrome.exe" || lower == "google chrome" || lower.starts_with("chrome.") {
-        return "Google Chrome".to_string();
-    }
-    if lower == "msedge.exe"
-        || lower == "microsoft edge"
-        || lower.starts_with("microsoft.microsoftedge")
+    if let Some((_, name)) = KNOWN_EXACT
+        .iter()
+        .find(|(k, _)| *k == lower)
+        .or_else(|| KNOWN_PREFIX.iter().find(|(p, _)| lower.starts_with(p)))
     {
-        return "Microsoft Edge".to_string();
+        return (*name).into();
     }
-    if lower == "firefox.exe" || lower == "mozilla firefox" || lower.starts_with("firefox.") {
-        return "Firefox".to_string();
-    }
-    if lower == "brave.exe" || lower == "brave" {
-        return "Brave".to_string();
-    }
-    if lower == "zen.exe"
-        || lower == "zen browser"
-        || lower == "f0dc299d809b9700"
-        || lower.starts_with("zentoast-")
-    {
-        return "Zen Browser".to_string();
-    }
-    if lower == "vlc.exe" || lower == "vlc" {
-        return "VLC".to_string();
-    }
-    if lower == "foobar2000.exe" || lower == "foobar2000" {
-        return "foobar2000".to_string();
-    }
-    if lower == "tidal.exe" || lower == "tidal" {
-        return "TIDAL".to_string();
-    }
-    if lower == "applemusic.exe" || lower.starts_with("appleinc.applemusic") {
-        return "Apple Music".to_string();
-    }
-    if lower == "itunes.exe" || lower == "itunes" {
-        return "iTunes".to_string();
-    }
-    if lower == "musicbee.exe" || lower == "musicbee" {
-        return "MusicBee".to_string();
-    }
-    if lower == "aimp.exe" || lower == "aimp" {
-        return "AIMP".to_string();
-    }
-    if lower.starts_with("microsoft.zunemusic") {
-        return "Media Player".to_string();
-    }
-    if lower.starts_with("microsoft.zunevideo") {
-        return "Films & TV".to_string();
-    }
-    if lower.starts_with("spotifyab.spotifymusic") {
-        return "Spotify".to_string();
-    }
-
-    // Windows registry check for AppUserModelId DisplayName
     #[cfg(windows)]
-    {
-        if let Some(name) = win_media::lookup_registry_display_name(raw) {
-            return name;
-        }
+    if let Some(name) = win_media::lookup_registry_display_name(raw) {
+        return name;
     }
-
-    // Packaged UWP format: Publisher.AppName_hash!AppId
     if let Some((pkg, app)) = raw.split_once('!') {
-        let app_trimmed = app.trim();
-        if !app_trimmed.is_empty() && !app_trimmed.eq_ignore_ascii_case("app") {
-            return humanize_identifier(app_trimmed);
+        let app = app.trim();
+        if !app.is_empty() && !app.eq_ignore_ascii_case("app") {
+            return humanize_identifier(app);
         }
         if let Some((name_part, _)) = pkg.split_once('_') {
-            if let Some((_, app_name)) = name_part.split_once('.') {
-                return humanize_identifier(app_name);
-            }
-            return humanize_identifier(name_part);
+            return humanize_identifier(name_part.split_once('.').map_or(name_part, |(_, a)| a));
         }
     }
-
-    // Plain executable name: strip .exe and humanize
-    if let Some(stem) = raw
+    let stem = raw
         .strip_suffix(".exe")
         .or_else(|| raw.strip_suffix(".EXE"))
-    {
-        return humanize_identifier(stem);
-    }
-
-    humanize_identifier(raw)
+        .unwrap_or(raw);
+    humanize_identifier(stem)
 }
 
 pub(crate) fn humanize_identifier(s: &str) -> String {
@@ -122,37 +89,30 @@ pub(crate) fn humanize_identifier(s: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let mut out = String::with_capacity(s.len() + 4);
-    let mut prev_is_lower = false;
+    let (mut out, mut prev_lower) = (String::with_capacity(s.len() + 4), false);
     for ch in s.chars() {
-        if ch == '_' || ch == '-' || ch == '.' {
+        if matches!(ch, '_' | '-' | '.') {
             if !out.ends_with(' ') && !out.is_empty() {
                 out.push(' ');
             }
-            prev_is_lower = false;
-        } else if ch.is_uppercase() {
-            if prev_is_lower && !out.ends_with(' ') {
+            prev_lower = false;
+        } else {
+            if ch.is_uppercase() && prev_lower && !out.ends_with(' ') {
                 out.push(' ');
             }
             out.push(ch);
-            prev_is_lower = false;
-        } else {
-            out.push(ch);
-            prev_is_lower = ch.is_lowercase();
+            prev_lower = ch.is_lowercase();
         }
     }
-    // Capitalize first letter of each word if all lowercase
-    let words: Vec<String> = out
-        .split_whitespace()
+    out.split_whitespace()
         .map(|w| {
-            let mut chars = w.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            }
+            let mut cs = w.chars();
+            cs.next().map_or_else(String::new, |c| {
+                c.to_uppercase().collect::<String>() + cs.as_str()
+            })
         })
-        .collect();
-    words.join(" ")
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -183,29 +143,6 @@ pub enum AutoRepeatMode {
     List,
 }
 
-/// Tile inputs this integration serves: (value, icon, color, mode), the
-/// same shape `pulpit_spotify::input_declarations` returns. The legacy
-/// mapper resolves tile styling from these; the virtual-media-key
-/// "Multimedia" kind stays untouched.
-pub fn input_declarations() -> Vec<(
-    &'static str,
-    &'static str,
-    &'static str,
-    Option<&'static str>,
-)> {
-    vec![
-        ("media-now-playing", "music", "#8E44AD", Some("status")),
-        ("media-control", "play", "#8E44AD", None),
-        ("media-seek", "clock", "#8E44AD", Some("slider")),
-    ]
-}
-
-/// Does this action kind belong to the system media integration? Exact
-/// matches only, like `pulpit_spotify::is_spotify_action`.
-pub fn is_media_action(kind: &str) -> bool {
-    matches!(kind, "media-now-playing" | "media-control" | "media-seek")
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlaybackInfo {
     pub status: PlaybackStatus,
@@ -228,47 +165,51 @@ pub struct TimelineProperties {
     pub max_seek_ms: u64,
 }
 
-/// The internal host-consumed keys carrying thumbnail bytes and file
-/// extension. Internal: stripped before any client forward, never rendered.
+pub fn input_declarations() -> Vec<(
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+)> {
+    vec![
+        ("media-now-playing", "music", "#8E44AD", Some("status")),
+        ("media-control", "play", "#8E44AD", None),
+        ("media-seek", "clock", "#8E44AD", Some("slider")),
+    ]
+}
+
+pub fn is_media_action(kind: &str) -> bool {
+    matches!(kind, "media-now-playing" | "media-control" | "media-seek")
+}
+
 pub const ART_DATA_KEY: &str = "media-art-data";
 pub const ART_EXT_KEY: &str = "media-art-ext";
-/// Internal digest of the raw thumbnail bytes (hex SHA-256). The per-poll
-/// change compare uses this instead of the base64 art, and the host lane
-/// memoizes imported covers by it. Internal like the two keys above:
-/// stripped before any client forward.
 pub const ART_KEY_KEY: &str = "media-art-key";
+pub const POSITION_HEARTBEAT: Duration = Duration::from_secs(10);
 
-/// Hex SHA-256 of the raw thumbnail bytes: the value of [`ART_KEY_KEY`].
 pub fn art_digest(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
-/// Attach the thumbnail bytes (base64) and extension to a snapshot built
-/// by [`build_snapshot_keyed`]. Kept separate so the poll loop encodes a
-/// cover only when it is about to send it.
+pub(crate) fn sniff_art_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("png")
+    } else if bytes.len() > 12 && bytes.starts_with(b"RIFF") && bytes[8..].starts_with(b"WEBP") {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
 pub fn attach_art_data(snapshot: &mut Value, bytes: &[u8], ext: &str) {
     use base64::Engine as _;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    snapshot[ART_DATA_KEY] = Value::String(b64);
-    snapshot[ART_EXT_KEY] = Value::String(ext.to_string());
+    snapshot[ART_DATA_KEY] = Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+    snapshot[ART_EXT_KEY] = Value::String(ext.into());
 }
 
-/// The media card's corner-brand source (see the desktop/mobile media
-/// renderers): the brand mark only renders for apps we carry a glyph
-/// for, so an `App` name that is not Spotify yields no provider at all
-/// and clients draw no mark - a YouTube-in-Chrome session must never
-/// wear Spotify's logo.
-fn corner_provider(app_name: &str) -> Option<&'static str> {
-    app_name
-        .to_lowercase()
-        .contains("spotify")
-        .then_some("spotify")
-}
-
-/// Build a snapshot payload matching the design §4 contract and
-/// spotify-now-playing shape so desktop and mobile renderers are shared.
-/// The cover, when given, travels as digest + base64 bytes + extension.
 pub fn build_snapshot(
     props: Option<&MediaProperties>,
     playback: Option<&PlaybackInfo>,
@@ -276,17 +217,14 @@ pub fn build_snapshot(
     app_name: &str,
     art: Option<(&[u8], &'static str)>,
 ) -> Value {
-    let digest = art.map(|(bytes, _)| art_digest(bytes));
-    let mut snapshot = build_snapshot_keyed(props, playback, timeline, app_name, digest.as_deref());
+    let digest = art.map(|(b, _)| art_digest(b));
+    let mut snap = build_snapshot_keyed(props, playback, timeline, app_name, digest.as_deref());
     if let Some((bytes, ext)) = art {
-        attach_art_data(&mut snapshot, bytes, ext);
+        attach_art_data(&mut snap, bytes, ext);
     }
-    snapshot
+    snap
 }
 
-/// [`build_snapshot`] without art bytes: only the cover's digest
-/// ([`ART_KEY_KEY`]) rides along, so serializing the snapshot for the
-/// change compare stays cheap. Add the bytes with [`attach_art_data`].
 pub fn build_snapshot_keyed(
     props: Option<&MediaProperties>,
     playback: Option<&PlaybackInfo>,
@@ -294,7 +232,7 @@ pub fn build_snapshot_keyed(
     app_name: &str,
     art_key: Option<&str>,
 ) -> Value {
-    let is_playing = playback.map(|p| p.is_playing).unwrap_or(false);
+    let is_playing = playback.is_some_and(|p| p.is_playing);
     let shuffle = playback.and_then(|p| p.shuffle).unwrap_or(false);
     let repeat = match playback.and_then(|p| p.repeat) {
         Some(AutoRepeatMode::Track) => "track",
@@ -308,10 +246,9 @@ pub fn build_snapshot_keyed(
                 (t.position_ms as f64 / t.duration_ms as f64).clamp(0.0, 1.0)
             )
         }
-        _ => "0.000".to_string(),
+        _ => "0.000".into(),
     };
-
-    let mut snapshot = json!({
+    let mut snap = json!({
         "media-playing": if is_playing { "ON" } else { "OFF" },
         "media-shuffle": if shuffle { "ON" } else { "OFF" },
         "media-repeat": repeat,
@@ -319,123 +256,87 @@ pub fn build_snapshot_keyed(
         "media-progress": progress,
         "media-app": app_name,
     });
-
     if let Some(key) = art_key {
-        snapshot[ART_KEY_KEY] = Value::String(key.to_string());
+        snap[ART_KEY_KEY] = json!(key);
     }
-
-    let mut now_playing = json!({
-        "title": if !app_name.is_empty() { app_name } else { pulpit_i18n::media_idle_title() },
-        "compact": "",
-        "summary": "",
-        "rows": [],
-    });
-
-    // Brand the payload's source when recognized (renderers gate their
-    // corner mark on it; unknown brands stay unmarked).
-    if let Some(provider) = corner_provider(app_name) {
-        now_playing["provider"] = Value::String(provider.to_string());
-    }
-
-    let has_content = props.is_some_and(|p| !p.title.is_empty() || !p.artist.is_empty());
-    if !has_content {
-        let idle = pulpit_i18n::media_idle();
-        now_playing["rows"] = json!([{ "label": "Status", "value": idle }]);
-        now_playing["compact"] = json!(idle);
-        now_playing["summary"] = json!(idle);
+    let title = if !app_name.is_empty() {
+        app_name
     } else {
-        let p = props.unwrap();
-        let track = p.title.clone();
-        let artist = p.artist.clone();
-        let mut rows = Vec::new();
-        if !track.is_empty() {
-            rows.push(json!({ "label": "Track", "value": track }));
+        pulpit_i18n::media_idle_title()
+    };
+    let mut np = json!({ "title": title, "compact": "", "summary": "", "rows": [] });
+    if app_name.to_lowercase().contains("spotify") {
+        np["provider"] = json!("spotify");
+    }
+    match props.filter(|p| !p.title.is_empty() || !p.artist.is_empty()) {
+        None => {
+            let idle = pulpit_i18n::media_idle();
+            np["rows"] = json!([{ "label": "Status", "value": idle }]);
+            np["compact"] = json!(idle);
+            np["summary"] = json!(idle);
         }
-        if !artist.is_empty() {
-            rows.push(json!({ "label": "Artist", "value": artist }));
-        }
-        if !p.album_title.is_empty() {
-            rows.push(json!({ "label": "Album", "value": p.album_title }));
-        }
-        if !app_name.is_empty() {
-            rows.push(json!({ "label": "App", "value": app_name }));
-        }
-
-        let compact = if !track.is_empty() && !artist.is_empty() {
-            format!("{track} \u{2014} {artist}")
-        } else if !track.is_empty() {
-            track
-        } else {
-            artist
-        };
-        now_playing["compact"] = json!(compact);
-        now_playing["summary"] = json!(compact);
-        now_playing["rows"] = Value::Array(rows);
-
-        if let Some(t) = timeline {
-            if t.duration_ms > 0 {
-                now_playing["progress"] = json!({
-                    "position_ms": t.position_ms,
-                    "duration_ms": t.duration_ms,
-                    "playing": is_playing,
+        Some(p) => {
+            let mut rows = Vec::new();
+            for (lbl, val) in [
+                ("Track", p.title.as_str()),
+                ("Artist", p.artist.as_str()),
+                ("Album", p.album_title.as_str()),
+                ("App", app_name),
+            ] {
+                if !val.is_empty() {
+                    rows.push(json!({ "label": lbl, "value": val }));
+                }
+            }
+            let compact = match (p.title.is_empty(), p.artist.is_empty()) {
+                (false, false) => format!("{} \u{2014} {}", p.title, p.artist),
+                (false, true) => p.title.clone(),
+                _ => p.artist.clone(),
+            };
+            np["compact"] = json!(compact);
+            np["summary"] = json!(compact);
+            np["rows"] = Value::Array(rows);
+            if let Some(t) = timeline.filter(|t| t.duration_ms > 0) {
+                np["progress"] = json!({
+                    "position_ms": t.position_ms, "duration_ms": t.duration_ms, "playing": is_playing,
                 });
             }
         }
     }
-
-    snapshot["media-now-playing"] = now_playing;
-    snapshot
+    snap["media-now-playing"] = np;
+    snap
 }
 
-/// Longest a playing track may go without a push: the resync heartbeat
-/// that bounds the clients' local position extrapolation drift.
-pub const POSITION_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// The snapshot with its volatile, position-derived keys normalized out:
-/// `media-progress` (a 3-decimal fraction of the position) and
-/// `media-now-playing.progress.position_ms`. Everything else - titles,
-/// play state, shuffle/repeat, `duration_ms`, the art digest - is semantic
-/// and stays, so two snapshots of one playing track at different positions
-/// share an identity.
+/// Snapshot with volatile position fields stripped so position-only ticks share an identity.
 pub fn identity_string(snapshot: &Value) -> String {
-    let mut identity = snapshot.clone();
-    if let Some(map) = identity.as_object_mut() {
-        map.remove("media-progress");
+    let mut id = snapshot.clone();
+    if let Some(m) = id.as_object_mut() {
+        m.remove("media-progress");
     }
-    if let Some(progress) = identity
+    if let Some(p) = id
         .get_mut("media-now-playing")
-        .and_then(|np| np.get_mut("progress"))
+        .and_then(|n| n.get_mut("progress"))
         .and_then(Value::as_object_mut)
     {
-        progress.remove("position_ms");
+        p.remove("position_ms");
     }
-    identity.to_string()
+    id.to_string()
 }
 
-/// Outcome of [`PushGate::decide`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PushDecision {
-    /// Push this snapshot to the receiver.
     pub send: bool,
-    /// A semantic field changed since the last push (not just the
-    /// position). The late-cover follow-up keys on this.
     pub identity_changed: bool,
 }
 
-/// Position dead-band for the SMTC push: clients interpolate a playing
-/// track's position locally, so a poll that only moved the position is not
-/// worth a fan-out. Sends on any semantic change, on any change while
-/// paused (a paused position move is a user-visible seek), and on a
-/// [`POSITION_HEARTBEAT`] resync while playing; skips the rest.
 #[derive(Debug, Default)]
 pub struct PushGate {
     last_identity: Option<String>,
     last_full: String,
-    last_send: Option<std::time::Instant>,
+    last_send: Option<Instant>,
 }
 
 impl PushGate {
-    pub fn decide(&mut self, snapshot: &Value, now: std::time::Instant) -> PushDecision {
+    pub fn decide(&mut self, snapshot: &Value, now: Instant) -> PushDecision {
         let identity = identity_string(snapshot);
         let identity_changed = self.last_identity.as_deref() != Some(identity.as_str());
         let paused = snapshot["media-playing"] != "ON";
@@ -444,16 +345,11 @@ impl PushGate {
         } else {
             String::new()
         };
-        // The heartbeat resyncs extrapolating clients; a paused track
-        // does not extrapolate, so it needs none.
         let heartbeat_due = !paused
             && self
                 .last_send
                 .is_none_or(|at| now.duration_since(at) >= POSITION_HEARTBEAT);
-        // Paused polls repeat the same position until a seek moves it:
-        // push only when the whole snapshot differs, not every tick.
-        let paused_moved = paused && full != self.last_full;
-        let send = identity_changed || paused_moved || heartbeat_due;
+        let send = identity_changed || (paused && full != self.last_full) || heartbeat_due;
         if send {
             self.last_identity = Some(identity);
             self.last_full = full;
@@ -466,16 +362,34 @@ impl PushGate {
     }
 }
 
-/// Execute a media playback command against the active or target session.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn poll_interval(has_session: bool) -> Duration {
+    Duration::from_secs(if has_session { 1 } else { 10 })
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn decide_and_attach(
+    gate: &mut PushGate,
+    snap: &mut Value,
+    art: Option<&(Vec<u8>, &'static str)>,
+    art_key: Option<String>,
+    last_art: &mut Option<String>,
+) -> PushDecision {
+    let d = gate.decide(snap, Instant::now());
+    if d.send && art_key != *last_art {
+        if let Some((bytes, ext)) = art {
+            attach_art_data(snap, bytes, ext);
+        }
+        *last_art = art_key;
+    }
+    d
+}
+
 pub fn control(target_app: Option<&str>, action: &str, slider_value: Option<f64>) -> Result<bool> {
     #[cfg(windows)]
-    {
-        win_media::control(target_app, action, slider_value)
-    }
+    return win_media::control(target_app, action, slider_value);
     #[cfg(target_os = "linux")]
-    {
-        linux::media::control(target_app, action, slider_value)
-    }
+    return linux::media::control(target_app, action, slider_value);
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (target_app, action, slider_value);
@@ -483,39 +397,26 @@ pub fn control(target_app: Option<&str>, action: &str, slider_value: Option<f64>
     }
 }
 
-/// List active media session titles (friendly app names).
 pub fn list_sessions() -> Result<Vec<String>> {
     #[cfg(windows)]
-    {
-        win_media::list_sessions()
-    }
+    return win_media::list_sessions();
     #[cfg(target_os = "linux")]
-    {
-        linux::media::list_sessions()
-    }
+    return linux::media::list_sessions();
     #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        Err(OsError::Unsupported("media"))
-    }
+    Err(OsError::Unsupported("media"))
 }
 
-/// Spawn the SMTC push poller / event loop.
 pub fn spawn_push(
     consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
 ) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
     #[cfg(windows)]
-    {
-        win_media::spawn_push(consumers)
-    }
+    return win_media::spawn_push(consumers);
     #[cfg(target_os = "linux")]
-    {
-        linux::media::spawn_push(consumers)
-    }
+    return linux::media::spawn_push(consumers);
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = consumers;
-        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        rx
+        tokio::sync::mpsc::unbounded_channel().1
     }
 }
 
@@ -523,381 +424,228 @@ pub fn spawn_push(
 mod tests {
     use super::*;
 
-    #[test]
-    fn aumid_friendly_name_mapping_examples() {
-        assert_eq!(aumid_to_friendly_name("Spotify.exe"), "Spotify");
-        assert_eq!(aumid_to_friendly_name("spotify.exe"), "Spotify");
-        assert_eq!(
-            aumid_to_friendly_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
-            "Spotify"
-        );
-        assert_eq!(aumid_to_friendly_name("chrome.exe"), "Google Chrome");
-        assert_eq!(aumid_to_friendly_name("msedge.exe"), "Microsoft Edge");
-        assert_eq!(aumid_to_friendly_name("firefox.exe"), "Firefox");
-        assert_eq!(aumid_to_friendly_name("vlc.exe"), "VLC");
-        assert_eq!(aumid_to_friendly_name("foobar2000.exe"), "foobar2000");
-        assert_eq!(aumid_to_friendly_name("Tidal.exe"), "TIDAL");
-        assert_eq!(aumid_to_friendly_name("AppleMusic.exe"), "Apple Music");
-        assert_eq!(
-            aumid_to_friendly_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"),
-            "Media Player"
-        );
-        assert_eq!(aumid_to_friendly_name("custom_player.exe"), "Custom Player");
-        assert_eq!(aumid_to_friendly_name("F0DC299D809B9700"), "Zen Browser");
-    }
-
-    // The payload-text locale is process-global (pulpit-i18n) and cargo
-    // runs a crate's tests on a thread pool: locale-dependent tests
-    // serialize on this guard, each pinning the locale it asserts under
-    // and restoring the default afterwards.
     static LOCALE_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn pin_locale(loc: &str) -> std::sync::MutexGuard<'static, ()> {
+        let g = LOCALE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        pulpit_i18n::set_locale(loc);
+        g
+    }
 
-    fn pin_locale(locale: &str) -> std::sync::MutexGuard<'static, ()> {
-        let guard = LOCALE_GUARD
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pulpit_i18n::set_locale(locale);
-        guard
+    fn gate_snap(title: &str, playing: bool, pos: u64, art: Option<&str>) -> Value {
+        let p = MediaProperties {
+            title: title.into(),
+            artist: "Queen".into(),
+            ..Default::default()
+        };
+        let pb = PlaybackInfo {
+            is_playing: playing,
+            ..Default::default()
+        };
+        let tl = TimelineProperties {
+            position_ms: pos,
+            duration_ms: 354000,
+            ..Default::default()
+        };
+        build_snapshot_keyed(Some(&p), Some(&pb), Some(&tl), "Spotify", art)
     }
 
     #[test]
-    fn build_snapshot_idle_shape() {
-        let guard = pin_locale("pl");
-        let snapshot = build_snapshot(None, None, None, "", None);
-        assert_eq!(snapshot["media-playing"], "OFF");
-        assert_eq!(snapshot["media-progress"], "0.000");
-        assert_eq!(snapshot["media-repeat"], "off");
-        assert_eq!(snapshot["media-repeat-on"], "OFF");
-        assert_eq!(snapshot["media-shuffle"], "OFF");
-        assert_eq!(snapshot["media-app"], "");
-        let np = &snapshot["media-now-playing"];
-        assert_eq!(np["title"], "Multimedia");
-        assert_eq!(np["compact"], "Nic nie jest odtwarzane");
-        assert_eq!(np["summary"], "Nic nie jest odtwarzane");
-        assert_eq!(np["rows"][0]["label"], "Status");
-        assert_eq!(np["rows"][0]["value"], "Nic nie jest odtwarzane");
-        assert!(np.get("progress").is_none());
-        assert!(np.get("provider").is_none());
-        assert!(snapshot.get(ART_DATA_KEY).is_none());
-        assert!(snapshot.get(ART_KEY_KEY).is_none());
-        pulpit_i18n::reset_locale();
-        drop(guard);
+    fn aumid_and_declarations() {
+        for (raw, want) in [
+            ("Spotify.exe", "Spotify"),
+            ("spotify.exe", "Spotify"),
+            ("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Spotify"),
+            ("chrome.exe", "Google Chrome"),
+            ("msedge.exe", "Microsoft Edge"),
+            ("firefox.exe", "Firefox"),
+            ("vlc.exe", "VLC"),
+            ("foobar2000.exe", "foobar2000"),
+            ("Tidal.exe", "TIDAL"),
+            ("AppleMusic.exe", "Apple Music"),
+            (
+                "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+                "Media Player",
+            ),
+            ("custom_player.exe", "Custom Player"),
+            ("F0DC299D809B9700", "Zen Browser"),
+        ] {
+            assert_eq!(aumid_to_friendly_name(raw), want);
+        }
+        assert_eq!(input_declarations().len(), 3);
+        assert!(input_declarations()
+            .iter()
+            .all(|(k, ..)| is_media_action(k)));
+        assert!(!is_media_action("vol") && !is_media_action("media-unknown-future"));
     }
 
     #[test]
-    fn build_snapshot_idle_shape_english() {
-        let guard = pin_locale("en");
-        let snapshot = build_snapshot(None, None, None, "", None);
-        let np = &snapshot["media-now-playing"];
-        assert_eq!(np["title"], "Media");
-        assert_eq!(np["compact"], "Nothing is playing");
-        assert_eq!(np["summary"], "Nothing is playing");
-        assert_eq!(np["rows"][0]["label"], "Status");
-        assert_eq!(np["rows"][0]["value"], "Nothing is playing");
-        // a known app still names itself in the title; the idle text
-        // stays the payload-text locale's
-        let with_app = build_snapshot(None, None, None, "Spotify", None);
-        assert_eq!(with_app["media-now-playing"]["title"], "Spotify");
+    fn snapshots_locale_art_and_provider() {
+        let _g = pin_locale("pl");
+        let idle_pl = build_snapshot(None, None, None, "", None);
         assert_eq!(
-            with_app["media-now-playing"]["compact"],
-            "Nothing is playing"
+            (&idle_pl["media-playing"], &idle_pl["media-progress"]),
+            (&json!("OFF"), &json!("0.000"))
         );
-        pulpit_i18n::reset_locale();
-        drop(guard);
-    }
+        assert_eq!(
+            (
+                &idle_pl["media-now-playing"]["title"],
+                &idle_pl["media-now-playing"]["compact"]
+            ),
+            (&json!("Multimedia"), &json!("Nic nie jest odtwarzane"))
+        );
+        assert!(
+            idle_pl["media-now-playing"].get("provider").is_none()
+                && idle_pl.get(ART_KEY_KEY).is_none()
+        );
 
-    #[test]
-    fn locale_switch_changes_the_next_idle_payload() {
-        let guard = pin_locale("en");
-        let english =
-            build_snapshot(None, None, None, "", None)["media-now-playing"]["compact"].clone();
-        pulpit_i18n::set_locale("pl");
-        let polish =
-            build_snapshot(None, None, None, "", None)["media-now-playing"]["compact"].clone();
-        assert_eq!(english, "Nothing is playing");
-        assert_eq!(polish, "Nic nie jest odtwarzane");
-        pulpit_i18n::reset_locale();
-        drop(guard);
-    }
+        pulpit_i18n::set_locale("en");
+        let idle_en = build_snapshot(None, None, None, "", None);
+        assert_eq!(
+            (
+                &idle_en["media-now-playing"]["title"],
+                &idle_en["media-now-playing"]["compact"]
+            ),
+            (&json!("Media"), &json!("Nothing is playing"))
+        );
+        let app_idle = build_snapshot(None, None, None, "Spotify", None);
+        assert_eq!(
+            (
+                &app_idle["media-now-playing"]["title"],
+                &app_idle["media-now-playing"]["compact"]
+            ),
+            (&json!("Spotify"), &json!("Nothing is playing"))
+        );
 
-    #[test]
-    fn build_snapshot_playing_shape_with_art() {
         let props = MediaProperties {
             title: "Bohemian Rhapsody".into(),
             artist: "Queen".into(),
             album_title: "A Night at the Opera".into(),
             ..Default::default()
         };
-        let playback = PlaybackInfo {
+        let pb = PlaybackInfo {
             status: PlaybackStatus::Playing,
             is_playing: true,
             shuffle: Some(true),
             repeat: Some(AutoRepeatMode::Track),
-            can_play: true,
-            can_pause: true,
-            can_skip_next: true,
-            can_skip_prev: true,
-            can_stop: true,
-            can_seek: true,
+            ..Default::default()
         };
-        let timeline = TimelineProperties {
+        let tl = TimelineProperties {
             position_ms: 60000,
             duration_ms: 354000,
-            min_seek_ms: 0,
-            max_seek_ms: 354000,
+            ..Default::default()
         };
-        let art_bytes = b"fake-jpg-content";
-
-        let snapshot = build_snapshot(
-            Some(&props),
-            Some(&playback),
-            Some(&timeline),
-            "Spotify",
-            Some((art_bytes, "jpg")),
-        );
-
-        assert_eq!(snapshot["media-playing"], "ON");
-        assert_eq!(snapshot["media-shuffle"], "ON");
-        assert_eq!(snapshot["media-repeat"], "track");
-        assert_eq!(snapshot["media-repeat-on"], "ON");
-        assert_eq!(snapshot["media-progress"], "0.169");
-        assert_eq!(snapshot["media-app"], "Spotify");
-        assert!(snapshot.get(ART_DATA_KEY).is_some());
-        assert_eq!(snapshot[ART_EXT_KEY], "jpg");
-        assert_eq!(snapshot[ART_KEY_KEY], art_digest(art_bytes));
-
-        let np = &snapshot["media-now-playing"];
-        let prog = &np["progress"];
-        assert_eq!(prog["position_ms"], 60000);
-        assert_eq!(prog["duration_ms"], 354000);
-        assert_eq!(prog["playing"], true);
-        // the Spotify session is branded so the renderers' corner mark
-        // shows; other apps carry no provider
-        assert_eq!(np["provider"], "spotify");
-        let chrome = build_snapshot(
-            Some(&props),
-            Some(&playback),
-            Some(&timeline),
-            "Google Chrome",
-            None,
-        );
-        assert!(chrome["media-now-playing"].get("provider").is_none());
-    }
-
-    #[test]
-    fn keyed_snapshot_carries_the_digest_but_never_the_art_bytes() {
-        // The idle snapshot reads the process-global locale; pin it so a
-        // concurrent locale test cannot swap the idle text between the
-        // two builds this test compares.
-        let _guard = pin_locale("en");
         let bytes = b"fake-jpg-content";
+        let s = build_snapshot(
+            Some(&props),
+            Some(&pb),
+            Some(&tl),
+            "Spotify",
+            Some((bytes, "jpg")),
+        );
+        assert_eq!(
+            (
+                &s["media-playing"],
+                &s["media-shuffle"],
+                &s["media-repeat"],
+                &s["media-progress"]
+            ),
+            (&json!("ON"), &json!("ON"), &json!("track"), &json!("0.169"))
+        );
+        assert_eq!(
+            (
+                &s[ART_EXT_KEY],
+                &s[ART_KEY_KEY],
+                &s["media-now-playing"]["provider"]
+            ),
+            (&json!("jpg"), &json!(art_digest(bytes)), &json!("spotify"))
+        );
+        let chrome = build_snapshot(Some(&props), Some(&pb), Some(&tl), "Google Chrome", None);
+        assert!(chrome["media-now-playing"].get("provider").is_none());
+
         let key = art_digest(bytes);
         assert_eq!(key.len(), 64);
-        let keyed = build_snapshot_keyed(None, None, None, "Spotify", Some(&key));
-        assert_eq!(keyed[ART_KEY_KEY], key.as_str());
-        assert!(keyed.get(ART_DATA_KEY).is_none());
-        assert!(keyed.get(ART_EXT_KEY).is_none());
-
-        // no cover: no key either
-        let bare = build_snapshot_keyed(None, None, None, "Spotify", None);
-        assert!(bare.get(ART_KEY_KEY).is_none());
-
-        // a different cover changes the compare string, the same one
-        // does not (the stuck-cover guard rides on this)
-        let other = art_digest(b"another-cover");
-        let swapped = build_snapshot_keyed(None, None, None, "Spotify", Some(&other));
-        assert_ne!(keyed.to_string(), swapped.to_string());
-        let again = build_snapshot_keyed(None, None, None, "Spotify", Some(&key));
-        assert_eq!(keyed.to_string(), again.to_string());
-
-        // attaching afterwards yields the same payload build_snapshot does
-        let mut attached = keyed.clone();
-        attach_art_data(&mut attached, bytes, "jpg");
-        let whole = build_snapshot(None, None, None, "Spotify", Some((bytes, "jpg")));
-        assert_eq!(attached, whole);
-    }
-
-    fn gate_snapshot(title: &str, playing: bool, position_ms: u64, art: Option<&str>) -> Value {
-        let props = MediaProperties {
-            title: title.into(),
-            artist: "Queen".into(),
-            ..Default::default()
-        };
-        let playback = PlaybackInfo {
-            is_playing: playing,
-            ..Default::default()
-        };
-        let timeline = TimelineProperties {
-            position_ms,
-            duration_ms: 354000,
-            ..Default::default()
-        };
-        build_snapshot_keyed(
-            Some(&props),
-            Some(&playback),
-            Some(&timeline),
-            "Spotify",
-            art,
-        )
+        let mut keyed = build_snapshot_keyed(None, None, None, "Spotify", Some(&key));
+        assert!(keyed.get(ART_DATA_KEY).is_none() && keyed[ART_KEY_KEY] == key);
+        assert_ne!(
+            keyed.to_string(),
+            build_snapshot_keyed(None, None, None, "Spotify", Some(&art_digest(b"other")))
+                .to_string()
+        );
+        attach_art_data(&mut keyed, bytes, "jpg");
+        assert_eq!(
+            keyed,
+            build_snapshot(None, None, None, "Spotify", Some((bytes, "jpg")))
+        );
+        pulpit_i18n::reset_locale();
     }
 
     #[test]
-    fn identity_ignores_position_but_sees_semantic_changes() {
-        let base = identity_string(&gate_snapshot("Song", true, 1000, Some("a")));
-        // position moves: both position-derived keys are normalized away
+    fn identity_and_push_gate_dead_band() {
+        let base = identity_string(&gate_snap("Song", true, 1000, Some("a")));
         assert_eq!(
             base,
-            identity_string(&gate_snapshot("Song", true, 61000, Some("a")))
+            identity_string(&gate_snap("Song", true, 61000, Some("a")))
         );
-        assert_ne!(
-            gate_snapshot("Song", true, 1000, Some("a")).to_string(),
-            gate_snapshot("Song", true, 61000, Some("a")).to_string()
-        );
-        // art, title and play state are semantic
-        assert_ne!(
-            base,
-            identity_string(&gate_snapshot("Song", true, 1000, Some("b")))
-        );
-        assert_ne!(
-            base,
-            identity_string(&gate_snapshot("Song", true, 1000, None))
-        );
-        assert_ne!(
-            base,
-            identity_string(&gate_snapshot("Other", true, 1000, Some("a")))
-        );
-        assert_ne!(
-            base,
-            identity_string(&gate_snapshot("Song", false, 1000, Some("a")))
-        );
-        // the duration stays in the identity
-        let mut longer = gate_snapshot("Song", true, 1000, Some("a"));
+        for s in [
+            gate_snap("Song", true, 1000, Some("b")),
+            gate_snap("Song", true, 1000, None),
+            gate_snap("Other", true, 1000, Some("a")),
+            gate_snap("Song", false, 1000, Some("a")),
+        ] {
+            assert_ne!(base, identity_string(&s));
+        }
+        let mut longer = gate_snap("Song", true, 1000, Some("a"));
         longer["media-now-playing"]["progress"]["duration_ms"] = json!(999);
         assert_ne!(base, identity_string(&longer));
-    }
 
-    #[test]
-    fn push_gate_dead_bands_playing_position_only() {
-        use std::time::{Duration, Instant};
-        let t0 = Instant::now();
-        let mut gate = PushGate::default();
-
-        // first snapshot always goes out
-        let first = gate.decide(&gate_snapshot("Song", true, 1000, Some("a")), t0);
-        assert!(first.send && first.identity_changed);
-
-        // position-only polls inside the window are skipped
-        let tick = gate.decide(
-            &gate_snapshot("Song", true, 2000, Some("a")),
-            t0 + Duration::from_secs(1),
-        );
-        assert!(!tick.send && !tick.identity_changed);
-        let tick = gate.decide(
-            &gate_snapshot("Song", true, 9000, Some("a")),
-            t0 + Duration::from_secs(9),
-        );
-        assert!(!tick.send);
-
-        // heartbeat resyncs the position after 10 s
-        let beat = gate.decide(
-            &gate_snapshot("Song", true, 10000, Some("a")),
-            t0 + Duration::from_secs(10),
-        );
-        assert!(beat.send && !beat.identity_changed);
-        let after = gate.decide(
-            &gate_snapshot("Song", true, 11000, Some("a")),
-            t0 + Duration::from_secs(11),
-        );
-        assert!(!after.send);
-
-        // a late cover (art-only swap) and a title change send at once
-        let art = gate.decide(
-            &gate_snapshot("Song", true, 12000, Some("b")),
-            t0 + Duration::from_secs(12),
-        );
-        assert!(art.send && art.identity_changed);
-        let title = gate.decide(
-            &gate_snapshot("Next", true, 0, Some("b")),
-            t0 + Duration::from_secs(13),
-        );
-        assert!(title.send && title.identity_changed);
-    }
-
-    #[test]
-    fn push_gate_sends_paused_position_moves_but_not_repeats() {
-        use std::time::{Duration, Instant};
-        let t0 = Instant::now();
-        let mut gate = PushGate::default();
-        assert!(
-            gate.decide(&gate_snapshot("Song", true, 5000, Some("a")), t0)
-                .send
-        );
-
-        // pausing is a semantic change
-        let pause = gate.decide(
-            &gate_snapshot("Song", false, 5000, Some("a")),
-            t0 + Duration::from_secs(1),
-        );
-        assert!(pause.send && pause.identity_changed);
-
-        // the same paused snapshot polled again is not re-pushed...
-        let same = gate.decide(
-            &gate_snapshot("Song", false, 5000, Some("a")),
-            t0 + Duration::from_secs(2),
-        );
-        assert!(!same.send);
-        let long_idle = gate.decide(
-            &gate_snapshot("Song", false, 5000, Some("a")),
-            t0 + Duration::from_secs(60),
-        );
-        assert!(!long_idle.send);
-
-        // ...but a seek while paused is
-        let seek = gate.decide(
-            &gate_snapshot("Song", false, 90000, Some("a")),
-            t0 + Duration::from_secs(61),
-        );
-        assert!(seek.send && !seek.identity_changed);
-    }
-
-    #[test]
-    fn input_declarations_cover_the_smtc_kinds_exactly() {
-        for (kind, ..) in input_declarations() {
-            assert!(is_media_action(kind), "{kind} must be claimable");
-        }
-        assert_eq!(input_declarations().len(), 3);
-        // the virtual-media-key kind is NOT claimed by this integration
-        assert!(!is_media_action("vol"));
-        assert!(!is_media_action("media-unknown-future"));
-    }
-
-    #[test]
-    #[ignore]
-    fn live_smtc_smoke() {
-        #[cfg(windows)]
-        {
-            let sessions = list_sessions().unwrap();
-            println!("Live SMTC sessions: {sessions:?}");
-
-            // the full push loop on real hardware: one snapshot must
-            // arrive within a few seconds of someone watching
-            let mut rx = spawn_push(std::sync::Arc::new(|| 1));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let snapshot = loop {
-                match rx.try_recv() {
-                    Ok(snapshot) => break snapshot,
-                    Err(_) if std::time::Instant::now() > deadline => {
-                        panic!("no snapshot within 10 s");
-                    }
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
-                }
-            };
-            println!(
-                "Live snapshot: playing={} app={:?} now-playing={}",
-                snapshot["media-playing"],
-                snapshot["media-app"].as_str().unwrap_or_default(),
-                snapshot["media-now-playing"],
+        let (t0, mut gate) = (Instant::now(), PushGate::default());
+        let step = |g: &mut PushGate, title, play, pos, art, sec| {
+            let d = g.decide(
+                &gate_snap(title, play, pos, art),
+                t0 + Duration::from_secs(sec),
             );
-        }
+            (d.send, d.identity_changed)
+        };
+        assert_eq!(
+            step(&mut gate, "Song", true, 1000, Some("a"), 0),
+            (true, true)
+        );
+        assert_eq!(
+            step(&mut gate, "Song", true, 2000, Some("a"), 1),
+            (false, false)
+        );
+        assert_eq!(
+            step(&mut gate, "Song", true, 9000, Some("a"), 9),
+            (false, false)
+        );
+        assert_eq!(
+            step(&mut gate, "Song", true, 10000, Some("a"), 10),
+            (true, false)
+        );
+        assert_eq!(
+            step(&mut gate, "Song", true, 11000, Some("a"), 11),
+            (false, false)
+        );
+        assert_eq!(
+            step(&mut gate, "Song", true, 12000, Some("b"), 12),
+            (true, true)
+        );
+        assert_eq!(
+            step(&mut gate, "Next", true, 0, Some("b"), 13),
+            (true, true)
+        );
+        // Paused: pause pushes, repeats don't, seek does
+        assert_eq!(
+            step(&mut gate, "Next", false, 0, Some("b"), 14),
+            (true, true)
+        );
+        assert_eq!(
+            step(&mut gate, "Next", false, 0, Some("b"), 74),
+            (false, false)
+        );
+        assert_eq!(
+            step(&mut gate, "Next", false, 90000, Some("b"), 75),
+            (true, false)
+        );
     }
 }

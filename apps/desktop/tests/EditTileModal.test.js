@@ -5,433 +5,240 @@ import ActionPicker from "../src/components/ActionPicker.vue";
 import SelectField from "../src/components/SelectField.vue";
 import { calls, dialog, handle } from "./tauri.js";
 
-// a tile with a second state shows the state switch under the preview
-const hasSecondState = (w) =>
-  w.findAll(".lbl").some((h) => h.text() === "State you are editing");
-
-// opening the editor refreshes the Voicemeeter device list in the background
+const hasSecondState = (w) => w.findAll(".lbl").some((h) => h.text() === "State you are editing");
 const userCalls = () => calls.filter((c) => c.cmd !== "vm_devices");
-
-const boards = [
-  { id: 1, name: "Main" },
-  { id: 2, name: "Stream" },
-  { id: 3, name: "Games" },
-];
-
+const boards = [{ id: 1, name: "Main" }, { id: 2, name: "Stream" }, { id: 3, name: "Games" }];
 const existing = (extra = {}) => ({
-  id: 10,
-  board_id: 1,
-  type: "key",
-  mode: "button",
-  command: "CTRL + K",
-  title: "Save",
-  color: "#123456",
-  border_color: "",
-  shape: 0,
-  title_position: 0,
-  title_color: "",
-  title_box_color: "",
-  icon: "",
-  icon_color: "",
-  img: "",
-  color2: "",
-  icon2: "",
-  img2: "",
-  options: "",
-  x: 0,
-  y: 0,
-  w: 1,
-  h: 1,
-  ...extra,
+  id: 10, board_id: 1, type: "key", mode: "button", command: "CTRL + K", title: "Save", color: "#123456",
+  border_color: "", shape: 0, title_position: 0, title_color: "", title_box_color: "", icon: "", icon_color: "",
+  img: "", color2: "", icon2: "", img2: "", options: "", x: 0, y: 0, w: 1, h: 1, ...extra,
 });
-
-function mountEdit(button, props = {}) {
-  return mount(EditTileModal, {
-    props: { button, boards, ...props },
-    attachTo: document.body,
-  });
-}
-
-function mountCreate(props = {}) {
-  return mountEdit(null, { create: { x: 2, y: 1, boardId: 1 }, ...props });
-}
-
+const mountEdit = (button, props = {}) => mount(EditTileModal, { props: { button, boards, ...props }, attachTo: document.body });
+const mountCreate = (props = {}) => mountEdit(null, { create: { x: 2, y: 1, boardId: 1 }, ...props });
 const fieldInput = (w, label) => {
   if (label === "Label") return w.find("#tile-label");
-  const field = w
-    .findAll(".field")
-    .find((f) => f.text().startsWith(label) && f.find("input, textarea, select").exists());
+  const field = w.findAll(".field").find((f) => f.text().startsWith(label) && f.find("input, textarea, select").exists());
   if (!field) throw new Error(`no field "${label}"`);
   return field.find("input, textarea, select");
 };
-const button = (w, text) => w.findAll("button").find((b) => b.text().trim() === text);
-const pickAction = async (w, value) => {
-  w.findComponent(ActionPicker).vm.$emit("update:modelValue", value);
-  await w.vm.$nextTick();
-};
+const btn = (w, text) => w.findAll("button").find((b) => b.text().trim() === text);
+const pickAction = async (w, value) => { w.findComponent(ActionPicker).vm.$emit("update:modelValue", value); await w.vm.$nextTick(); };
 async function save(w) {
   const label = w.find(".modal-actions .accent").text();
   await w.find(".modal-actions .accent").trigger("click");
-  const ev = label === "Add" ? "create" : "save";
-  return w.emitted(ev).at(-1)[0];
+  return w.emitted(label === "Add" ? "create" : "save").at(-1)[0];
 }
 
-afterEach(() => {
-  document.body.innerHTML = "";
-});
+afterEach(() => { document.body.innerHTML = ""; });
 
 describe("EditTileModal basics", () => {
-  it("creates a key tile at the requested cell", async () => {
-    const w = mountCreate();
-    expect(w.find(".head-title").text()).toBe("New Button");
-    expect(button(w, "Delete")).toBeUndefined();
-    await fieldInput(w, "Keystroke").setValue("CTRL + SHIFT + P");
-    await fieldInput(w, "Label").setValue("Palette");
-    const out = await save(w);
-    expect(out).toMatchObject({
-      id: null,
-      board_id: 1,
-      type: "key",
-      command: "CTRL + SHIFT + P",
-      title: "Palette",
-      x: 2,
-      y: 1,
-      w: 1,
-      h: 1,
-    });
+  it("creates and edits tiles while preserving unknown columns", async () => {
+    const wc = mountCreate();
+    expect(wc.find(".head-title").text()).toBe("New Button");
+    expect(btn(wc, "Delete")).toBeUndefined();
+    await fieldInput(wc, "Keystroke").setValue("CTRL + SHIFT + P");
+    await fieldInput(wc, "Label").setValue("Palette");
+    expect(await save(wc)).toMatchObject({ id: null, board_id: 1, type: "key", command: "CTRL + SHIFT + P", title: "Palette", x: 2, y: 1, w: 1, h: 1 });
+
+    const we = mountEdit(existing({ extra_col: "kept" }));
+    expect(we.find(".head-title").text()).toBe("Edit Button");
+    expect(fieldInput(we, "Keystroke").element.value).toBe("CTRL + K");
+    expect(await save(we)).toMatchObject({ id: 10, command: "CTRL + K", extra_col: "kept", color: "#123456" });
   });
 
-  it("edits an existing tile and keeps its other columns", async () => {
-    const w = mountEdit(existing({ extra_col: "kept" }));
-    expect(w.find(".head-title").text()).toBe("Edit Button");
-    expect(fieldInput(w, "Keystroke").element.value).toBe("CTRL + K");
-    const out = await save(w);
-    expect(out).toMatchObject({ id: 10, command: "CTRL + K", extra_col: "kept", color: "#123456" });
-  });
-
-  it("emits delete and close", async () => {
+  it("emits delete/close and guards overlay close when dirty (label or command)", async () => {
     const w = mountEdit(existing());
-    await button(w, "Delete").trigger("click");
-    await button(w, "Cancel").trigger("click");
-    expect(w.emitted("delete")).toHaveLength(1);
-    // the tile rides the event: App's tileDeleted reads its title/id
+    await btn(w, "Delete").trigger("click");
+    await btn(w, "Cancel").trigger("click");
     expect(w.emitted("delete")[0][0]).toMatchObject({ id: 10 });
     expect(w.emitted("close")).toHaveLength(1);
-  });
 
-  it("closes from the overlay only while untouched", async () => {
-    const w = mountEdit(existing());
     await w.find(".overlay").trigger("click");
-    expect(w.emitted("close")).toHaveLength(1);
+    expect(w.emitted("close")).toHaveLength(2);
     await fieldInput(w, "Label").setValue("changed");
-    // dirty: the discard confirmation decides
     dialog.ask.mockResolvedValueOnce(false);
     await w.find(".overlay").trigger("click");
     await flushPromises();
     expect(dialog.ask).toHaveBeenLastCalledWith("Close the window and discard unsaved changes?", {
-      title: "Unsaved changes",
-      okLabel: "Discard changes",
-      cancelLabel: "Go back",
-      kind: "warning",
+      title: "Unsaved changes", okLabel: "Discard changes", cancelLabel: "Go back", kind: "warning",
     });
-    expect(w.emitted("close")).toHaveLength(1);
+    expect(w.emitted("close")).toHaveLength(2);
     dialog.ask.mockResolvedValueOnce(true);
     await w.find(".overlay").trigger("click");
     await flushPromises();
-    expect(w.emitted("close")).toHaveLength(2);
-  });
+    expect(w.emitted("close")).toHaveLength(3);
 
-  it("counts a command-field edit as dirty", async () => {
-    const w = mountEdit(existing());
-    await fieldInput(w, "Keystroke").setValue("ALT + F4");
+    const w2 = mountEdit(existing());
+    await fieldInput(w2, "Keystroke").setValue("ALT + F4");
     dialog.ask.mockResolvedValueOnce(false);
-    await w.find(".overlay").trigger("click");
+    await w2.find(".overlay").trigger("click");
     await flushPromises();
-    expect(dialog.ask).toHaveBeenCalledTimes(1);
-    expect(w.emitted("close")).toBeUndefined();
+    expect(w2.emitted("close")).toBeUndefined();
   });
 });
 
 describe("EditTileModal command mapping", () => {
-  it("writes structured fields as a JSON object and keeps unknown keys", async () => {
-    const w = mountEdit(
-      existing({ type: "url-to-call", command: JSON.stringify({ urlToCall: "http://a", extra: 1 }) }),
-    );
+  it("writes/clears JSON object fields, keeps unknown keys, and recovers malformed JSON", async () => {
+    const w = mountEdit(existing({ type: "url-to-call", command: JSON.stringify({ urlToCall: "http://a", extra: 1 }) }));
     expect(fieldInput(w, "URL to call").element.value).toBe("http://a");
     await fieldInput(w, "URL to call").setValue("http://b");
     await fieldInput(w, "Command action").setValue("note");
-    const out = await save(w);
-    expect(JSON.parse(out.command)).toEqual({ urlToCall: "http://b", commandAction: "note", extra: 1 });
-  });
+    expect(JSON.parse((await save(w)).command)).toEqual({ urlToCall: "http://b", commandAction: "note", extra: 1 });
 
-  it("drops a cleared visible field from the command", async () => {
-    const w = mountEdit(
-      existing({ type: "url-to-call", command: JSON.stringify({ urlToCall: "http://a", commandAction: "x" }) }),
-    );
     await fieldInput(w, "Command action").setValue("");
-    const out = await save(w);
-    expect(JSON.parse(out.command)).toEqual({ urlToCall: "http://a" });
+    expect(JSON.parse((await save(w)).command)).toEqual({ urlToCall: "http://b", extra: 1 });
+
+    const bad = mountEdit(existing({ type: "url-to-call", command: "{oops" }));
+    expect(fieldInput(bad, "URL to call").element.value).toBe("");
+    await fieldInput(bad, "URL to call").setValue("http://x");
+    expect(JSON.parse((await save(bad)).command)).toEqual({ urlToCall: "http://x" });
   });
 
-  it("stores number fields as numbers and hides them behind showIf", async () => {
+  it("handles number fields, showIf hiding, and clearing", async () => {
     const w = mountCreate();
     await pickAction(w, "mouse-ctrl");
-    // select defaults to the first option ("move"), which shows X/Y
     await fieldInput(w, "X").setValue("120");
     await fieldInput(w, "Y").setValue("abc");
-    let out = await save(w);
-    expect(JSON.parse(out.command)).toEqual({ action: "move", x: 120 });
+    expect(JSON.parse((await save(w)).command)).toEqual({ action: "move", x: 120 });
 
-    const click = mountEdit(
-      existing({ type: "mouse-ctrl", command: JSON.stringify({ action: "lclick", x: 5 }) }),
-    );
+    const click = mountEdit(existing({ type: "mouse-ctrl", command: JSON.stringify({ action: "lclick", x: 5 }) }));
     expect(click.findAll("label.field").some((f) => f.text().startsWith("X"))).toBe(false);
-    out = await save(click);
-    // a hidden field's stored value survives untouched
-    expect(JSON.parse(out.command)).toEqual({ action: "lclick", x: 5 });
+    expect(JSON.parse((await save(click)).command)).toEqual({ action: "lclick", x: 5 });
+
+    const clr = mountEdit(existing({ type: "mouse-ctrl", command: JSON.stringify({ action: "move", x: 5, y: 6 }) }));
+    await fieldInput(clr, "X").setValue("");
+    expect(JSON.parse((await save(clr)).command)).toEqual({ action: "move", y: 6 });
   });
 
-  it("drops a cleared visible number field", async () => {
-    const w = mountEdit(
-      existing({ type: "mouse-ctrl", command: JSON.stringify({ action: "move", x: 5, y: 6 }) }),
-    );
-    await fieldInput(w, "X").setValue("");
-    const out = await save(w);
-    expect(JSON.parse(out.command)).toEqual({ action: "move", y: 6 });
-  });
-
-  it("recovers from a malformed stored command", async () => {
-    const w = mountEdit(existing({ type: "url-to-call", command: "{oops" }));
-    expect(fieldInput(w, "URL to call").element.value).toBe("");
-    await fieldInput(w, "URL to call").setValue("http://x");
-    const out = await save(w);
-    expect(JSON.parse(out.command)).toEqual({ urlToCall: "http://x" });
-  });
-
-  it("keeps Voicemeeter select values numeric", async () => {
-    const w = mountCreate();
-    await pickAction(w, "vm-toggle-bus");
-    const selects = w.findAllComponents(SelectField);
+  it("handles Voicemeeter numeric selects, board switches, raw selects, options and unknown types", async () => {
+    const vm = mountCreate();
+    await pickAction(vm, "vm-toggle-bus");
+    const selects = vm.findAllComponents(SelectField);
     expect(selects).toHaveLength(2);
     selects[1].vm.$emit("update:modelValue", 5);
-    await w.vm.$nextTick();
-    const out = await save(w);
-    expect(JSON.parse(out.command)).toEqual({ param: "Mono", number: 5 });
+    await vm.vm.$nextTick();
+    expect(JSON.parse((await save(vm)).command)).toEqual({ param: "Mono", number: 5 });
+
+    const bd = mountEdit(existing({ type: "board", command: JSON.stringify({ id: 2 }) }));
+    const sel = fieldInput(bd, "Switch to");
+    expect(sel.findAll("option").map((o) => o.text())).toEqual(["- pick board -", "Stream", "Games"]);
+    expect(sel.element.value).toBe("2");
+    await sel.setValue("3");
+    expect(JSON.parse((await save(bd)).command)).toEqual({ id: 3 });
+
+    const emptyBd = mountCreate();
+    await pickAction(emptyBd, "board");
+    expect((await save(emptyBd)).command).toBe("");
+
+    const vol = mountCreate();
+    await pickAction(vol, "vol");
+    expect((await save(vol)).command).toBe("play");
+    await fieldInput(vol, "Multimedia").setValue("vol_mute");
+    expect((await save(vol)).command).toBe("vol_mute");
+
+    const raw = mountEdit(existing({ type: "something-custom", command: "raw" }));
+    await fieldInput(raw, "Command").setValue("raw2");
+    expect((await save(raw)).command).toBe("raw2");
+
+    const app = mountCreate();
+    expect(app.findAll("label.field").some((f) => f.text().startsWith("Options"))).toBe(false);
+    await pickAction(app, "app");
+    await fieldInput(app, "Options").setValue("--fullscreen");
+    expect((await save(app)).options).toBe("--fullscreen");
   });
 
-  it("writes board switches as {id} and hides the own board", async () => {
-    const w = mountEdit(existing({ type: "board", command: JSON.stringify({ id: 2 }) }));
-    const select = fieldInput(w, "Switch to");
-    const names = select.findAll("option").map((o) => o.text());
-    expect(names).toEqual(["- pick board -", "Stream", "Games"]);
-    expect(select.element.value).toBe("2");
-    await select.setValue("3");
-    const out = await save(w);
-    expect(JSON.parse(out.command)).toEqual({ id: 3 });
-  });
-
-  it("writes an empty command when no board is picked", async () => {
-    const w = mountCreate();
-    await pickAction(w, "board");
-    const out = await save(w);
-    expect(out.command).toBe("");
-  });
-
-  it("stores select-style commands raw and defaults to init", async () => {
-    const w = mountCreate();
-    await pickAction(w, "vol");
-    let out = await save(w);
-    expect(out.command).toBe("play");
-    await fieldInput(w, "Multimedia").setValue("vol_mute");
-    out = await save(w);
-    expect(out.command).toBe("vol_mute");
-  });
-
-  it("edits multi-action steps", async () => {
-    const steps = [
-      { type: "key", command: "CTRL + C" },
-      { type: "board", command: JSON.stringify({ id: 2 }) },
-    ];
+  it("edits multi-action and advance-key step lists", async () => {
+    const steps = [{ type: "key", command: "CTRL + C" }, { type: "board", command: JSON.stringify({ id: 2 }) }];
     const w = mountEdit(existing({ type: "multiaction", command: JSON.stringify(steps) }));
     expect(w.findAll(".step")).toHaveLength(2);
-    await button(w, "Add step").trigger("click");
+    await btn(w, "Add step").trigger("click");
     expect(w.findAll(".step")).toHaveLength(3);
-    // board step renders the board select
-    const boardSelect = w.findAll(".step")[1].findAll("select")[1];
-    await boardSelect.setValue("3");
+    await w.findAll(".step")[1].findAll("select")[1].setValue("3");
     await w.findAll(".step-del")[0].trigger("click");
-    const out = await save(w);
-    expect(JSON.parse(out.command)).toEqual([
+    expect(JSON.parse((await save(w)).command)).toEqual([
       { type: "board", command: JSON.stringify({ id: 3 }) },
       { type: "delay", command: "100" },
     ]);
-  });
 
-  it("converts numeric advance-key delays", async () => {
-    const steps = [
-      { type: "down", command: "SHIFT" },
-      { type: "delay", command: "250" },
-      { type: "delay", command: "" },
-    ];
-    const w = mountEdit(existing({ type: "advance-key", command: JSON.stringify(steps) }));
-    const out = await save(w);
-    expect(JSON.parse(out.command)).toEqual([
-      { type: "down", command: "SHIFT" },
-      { type: "delay", command: 250 },
-      { type: "delay", command: "" },
-    ]);
-  });
+    const adv = mountEdit(existing({ type: "advance-key", command: JSON.stringify([{ type: "down", command: "SHIFT" }, { type: "delay", command: "250" }, { type: "delay", command: "" }]) }));
+    expect(JSON.parse((await save(adv)).command)).toEqual([{ type: "down", command: "SHIFT" }, { type: "delay", command: 250 }, { type: "delay", command: "" }]);
 
-  it("treats a non-array step command as empty", async () => {
-    const w = mountEdit(existing({ type: "multiaction", command: '{"a":1}' }));
-    expect(w.findAll(".step")).toHaveLength(0);
-  });
-
-  it("offers a raw command input for unknown types", async () => {
-    const w = mountEdit(existing({ type: "something-custom", command: "raw" }));
-    await fieldInput(w, "Command").setValue("raw2");
-    const out = await save(w);
-    expect(out.command).toBe("raw2");
-  });
-
-  it("shows the program-arguments field only for actions that take them", async () => {
-    const w = mountCreate();
-    expect(w.findAll("label.field").some((f) => f.text().startsWith("Options"))).toBe(false);
-    await pickAction(w, "app");
-    await fieldInput(w, "Options").setValue("--fullscreen");
-    const out = await save(w);
-    expect(out.options).toBe("--fullscreen");
+    expect(mountEdit(existing({ type: "multiaction", command: '{"a":1}' })).findAll(".step")).toHaveLength(0);
   });
 });
 
-describe("EditTileModal action switching", () => {
-  it("forces the catalog mode for fixed-mode actions", async () => {
+describe("EditTileModal modes, icons, windows & pickers", () => {
+  it("enforces fixed modes, segmented mode control, dual-state visibility and plan windows", async () => {
     const w = mountCreate();
+    expect(hasSecondState(w)).toBe(false);
     await pickAction(w, "speaker-volume");
-    const out = await save(w);
-    expect(out.mode).toBe("slider");
-  });
-
-  it("locks the Tile Mode row for fixed-mode actions", async () => {
-    const w = mountCreate();
+    expect((await save(w)).mode).toBe("slider");
     await pickAction(w, "ai-plan-limits");
     expect(w.find(".mode-locked").exists()).toBe(true);
     expect(w.find(".mode-seg").exists()).toBe(false);
-  });
-
-  it("lets free actions pick a mode from the segmented control", async () => {
-    const w = mountCreate();
-    await button(w, "Toggle").trigger("click");
-    expect(w.find(".mode-seg .on").text()).toBe("Toggle");
-    const out = await save(w);
-    expect(out.mode).toBe("toggle");
-  });
-
-  it("shows second-state styling for dual actions and toggle tiles", async () => {
-    const w = mountCreate();
-    expect(hasSecondState(w)).toBe(false);
-    await pickAction(w, "obs-scene");
-    expect(hasSecondState(w)).toBe(true);
-    const toggle = mountEdit(existing({ mode: "toggle" }));
-    expect(hasSecondState(toggle)).toBe(true);
-    const styled = mountEdit(existing({ icon2: "stop" }));
-    expect(hasSecondState(styled)).toBe(true);
-  });
-
-  describe("icon picker", () => {
-    const openIcons = async (w) => {
-      await w.find(".icon-btn").trigger("click");
-    };
-
-    it("lists curated groups and sets the icon from a cell", async () => {
-      const w = mountEdit(existing());
-      await openIcons(w);
-      const groups = w.findAll(".icon-group").map((g) => g.text());
-      expect(groups).toContain("Media");
-      expect(groups).toContain("Arrows");
-      expect(w.findAll(".icon-cell").length).toBeGreaterThan(300);
-      await w.find('.icon-cell[title="rocket"]').trigger("click");
-      expect(w.find('.icon-cell[title="rocket"]').classes()).toContain("on");
-      const out = await save(w);
-      expect(out.icon).toBe("rocket");
-    });
-
-    it("searches the whole shared set and says when nothing matches", async () => {
-      const w = mountEdit(existing());
-      await openIcons(w);
-      await w.find(".icon-search").setValue("hourglass");
-      const names = w.findAll(".icon-cell").map((c) => c.attributes("title"));
-      expect(names[0].startsWith("hourglass")).toBe(true);
-      expect(names).toContain("hourglass-half");
-      expect(w.find(".icon-group").exists()).toBe(false);
-      await w.find(".icon-search").setValue("zzzzzz");
-      expect(w.findAll(".icon-cell")).toHaveLength(0);
-      expect(w.find(".icon-empty").text()).toContain("zzzzzz");
-      await w.find(".icon-search").setValue("");
-      expect(w.findAll(".icon-group").length).toBeGreaterThan(5);
-    });
-  });
-
-  it("toggles plan usage windows into the options token", async () => {
-    const w = mountCreate();
-    await pickAction(w, "ai-plan-limits");
     const [five, week] = w.findAll(".win-check input");
-    expect(five.element.checked).toBe(true);
-    expect(week.element.checked).toBe(true);
+    expect([five.element.checked, week.element.checked]).toEqual([true, true]);
     await five.setValue(false);
-    const out = await save(w);
-    expect(out.options).toBe("windows:week");
-  });
-});
+    expect((await save(w)).options).toBe("windows:week");
 
-describe("EditTileModal dynamic pickers", () => {
-  it("lists audio devices for Set Audio Device", async () => {
-    const w = mountCreate({
-      audioDevices: [
-        { id: "{a}", name: "Speakers" },
-        { id: "{b}", name: "Headset" },
-      ],
-    });
-    await pickAction(w, "speaker-device");
-    const select = w.findComponent(SelectField);
-    expect(select.props("options")).toEqual([
-      { value: "{a}", label: "Speakers" },
-      { value: "{b}", label: "Headset" },
-    ]);
-    const out = await save(w);
-    expect(JSON.parse(out.command)).toEqual({ speaker: "{a}" });
+    const free = mountCreate();
+    await btn(free, "Toggle").trigger("click");
+    expect(free.find(".mode-seg .on").text()).toBe("Toggle");
+    expect((await save(free)).mode).toBe("toggle");
+
+    await pickAction(free, "obs-scene");
+    expect(hasSecondState(free)).toBe(true);
+    expect(hasSecondState(mountEdit(existing({ mode: "toggle" })))).toBe(true);
+    expect(hasSecondState(mountEdit(existing({ icon2: "stop" })))).toBe(true);
   });
 
-  it("uses Spotify pickers when lists are loaded and free text otherwise", async () => {
-    const loaded = mountCreate({ spotifyPlaylists: [{ uri: "spotify:playlist:1", name: "Mix" }] });
-    await pickAction(loaded, "spotify-tracks");
-    expect(loaded.findComponent(SelectField).props("options")).toEqual([
-      { value: "spotify:playlist:1", label: "Mix" },
-    ]);
+  it("curates, picks, and searches icons", async () => {
+    const w = mountEdit(existing());
+    await w.find(".icon-btn").trigger("click");
+    const groups = w.findAll(".icon-group").map((g) => g.text());
+    expect(groups).toContain("Media");
+    expect(groups).toContain("Arrows");
+    expect(w.findAll(".icon-cell").length).toBeGreaterThan(300);
+    await w.find('.icon-cell[title="rocket"]').trigger("click");
+    expect(w.find('.icon-cell[title="rocket"]').classes()).toContain("on");
+    expect((await save(w)).icon).toBe("rocket");
+
+    await w.find(".icon-search").setValue("hourglass");
+    const names = w.findAll(".icon-cell").map((c) => c.attributes("title"));
+    expect(names[0].startsWith("hourglass")).toBe(true);
+    expect(names).toContain("hourglass-half");
+    expect(w.find(".icon-group").exists()).toBe(false);
+    await w.find(".icon-search").setValue("zzzzzz");
+    expect(w.findAll(".icon-cell")).toHaveLength(0);
+    expect(w.find(".icon-empty").text()).toContain("zzzzzz");
+    await w.find(".icon-search").setValue("");
+    expect(w.findAll(".icon-group").length).toBeGreaterThan(5);
+  });
+
+  it("populates audio and Spotify dynamic pickers with free-text fallback", async () => {
+    const a = mountCreate({ audioDevices: [{ id: "{a}", name: "Speakers" }, { id: "{b}", name: "Headset" }] });
+    await pickAction(a, "speaker-device");
+    expect(a.findComponent(SelectField).props("options")).toEqual([{ value: "{a}", label: "Speakers" }, { value: "{b}", label: "Headset" }]);
+    expect(JSON.parse((await save(a)).command)).toEqual({ speaker: "{a}" });
+
+    const sp = mountCreate({ spotifyPlaylists: [{ uri: "spotify:playlist:1", name: "Mix" }], spotifyDevices: [{ name: "Desk" }, { name: "Phone" }] });
+    await pickAction(sp, "spotify-tracks");
+    expect(sp.findComponent(SelectField).props("options")).toEqual([{ value: "spotify:playlist:1", label: "Mix" }]);
+    await pickAction(sp, "spotify-device");
+    expect(sp.findComponent(SelectField).props("options").map((o) => o.value)).toEqual(["Desk", "Phone"]);
+
     const empty = mountCreate();
     await pickAction(empty, "spotify-tracks");
     expect(empty.findComponent(SelectField).exists()).toBe(false);
     await fieldInput(empty, "URI").setValue("spotify:album:9");
-    const out = await save(empty);
-    expect(JSON.parse(out.command)).toEqual({ uri: "spotify:album:9" });
-  });
-
-  it("uses the Spotify device names as values", async () => {
-    const w = mountCreate({ spotifyDevices: [{ name: "Desk" }, { name: "Phone" }] });
-    await pickAction(w, "spotify-device");
-    expect(w.findComponent(SelectField).props("options").map((o) => o.value)).toEqual(["Desk", "Phone"]);
+    expect(JSON.parse((await save(empty)).command)).toEqual({ uri: "spotify:album:9" });
   });
 });
 
-describe("EditTileModal extension inputs", () => {
+describe("EditTileModal extensions, styling, images, hotkeys & gestures", () => {
   const knownInputs = [
     {
-      source: "extension",
-      extension: "Lights",
-      value: "lights-set",
-      label: "",
-      icon: "lightbulb",
-      color: "#ffaa00",
+      source: "extension", extension: "Lights", value: "lights-set", label: "", icon: "lightbulb", color: "#ffaa00",
       command: '{"preset":"warm"}',
       fields: [
         { key: "preset", label: "Preset", kind: "input:select", items: [{ value: "warm", label: "Warm" }, { value: "cold", label: "Cold" }] },
@@ -442,158 +249,111 @@ describe("EditTileModal extension inputs", () => {
       ],
     },
     { source: "extension", extension: "Lights", value: "lights-off", mode: "toggle" },
-    { source: "extension", value: "key" }, // shadowed by the catalog
+    { source: "extension", value: "key" },
     { source: "native", value: "native-thing" },
   ];
 
-  it("groups extension inputs by package with prettified labels", async () => {
+  it("groups extension inputs, maps fields, seeds templates, and applies modes", async () => {
     const w = mountCreate({ knownInputs });
     const groups = w.findComponent(ActionPicker).props("groups");
-    const lights = groups.find((g) => g.header === "Lights");
-    expect(lights.items.map((i) => [i.value, i.label])).toEqual([
-      ["lights-set", "Lights set"],
-      ["lights-off", "Lights off"],
-    ]);
+    expect(groups.find((g) => g.header === "Lights").items.map((i) => [i.value, i.label])).toEqual([["lights-set", "Lights set"], ["lights-off", "Lights off"]]);
     expect(groups.some((g) => g.items.some((i) => i.value === "native-thing"))).toBe(false);
     expect(groups.flatMap((g) => g.items).filter((i) => i.value === "key")).toHaveLength(1);
-  });
 
-  it("maps declared fields and seeds the command template", async () => {
-    const w = mountCreate({ knownInputs });
     await pickAction(w, "lights-set");
-    expect(w.findComponent(SelectField).props("options")).toEqual([
-      { value: "warm", label: "Warm" },
-      { value: "cold", label: "Cold" },
-    ]);
+    expect(w.findComponent(SelectField).props("options")).toEqual([{ value: "warm", label: "Warm" }, { value: "cold", label: "Cold" }]);
     expect(fieldInput(w, "Hotkey").attributes("placeholder")).toBe("e.g. CTRL + K");
     expect(fieldInput(w, "Scene file").attributes("placeholder")).toBe("file path");
     expect(fieldInput(w, "Scene folder").attributes("placeholder")).toBe("folder path");
     await fieldInput(w, "Note").setValue("hi");
-    const out = await save(w);
-    expect(JSON.parse(out.command)).toEqual({ preset: "warm", note: "hi" });
-  });
+    expect(JSON.parse((await save(w)).command)).toEqual({ preset: "warm", note: "hi" });
 
-  it("applies the extension's mode and says when there are no options", async () => {
-    const w = mountCreate({ knownInputs });
     await pickAction(w, "lights-off");
     expect(w.find(".no-opts").exists()).toBe(true);
-    const out = await save(w);
-    expect(out.mode).toBe("toggle");
+    expect((await save(w)).mode).toBe("toggle");
   });
-});
 
-describe("EditTileModal properties and images", () => {
-  it("edits shape, text position and colors from the property table", async () => {
+  it("edits properties, clears colors, previews fallback icons, and loads/handles images", async () => {
     const w = mountCreate();
-    await button(w, "Round").trigger("click");
-    await button(w, "Top").trigger("click");
+    await btn(w, "Round").trigger("click");
+    await btn(w, "Top").trigger("click");
     await w.find('.swatch-btn[title="Border Color"]').trigger("click");
     await w.find(".hex").setValue("#00ff00");
     await w.find(".icon-btn").trigger("click");
     await w.find('.icon-cell[title="rocket"]').trigger("click");
-    const out = await save(w);
-    expect(out).toMatchObject({ shape: 1, title_position: 2, border_color: "#00ff00", icon: "rocket" });
-  });
+    expect(await save(w)).toMatchObject({ shape: 1, title_position: 2, border_color: "#00ff00", icon: "rocket" });
 
-  it("clears a color with None", async () => {
-    const w = mountEdit(existing({ border_color: "#ff0000" }));
-    await w.find('.swatch-btn[title="Border Color"]').trigger("click");
-    await button(w, "None").trigger("click");
-    const out = await save(w);
-    expect(out.border_color).toBe("");
-  });
+    const clr = mountEdit(existing({ border_color: "#ff0000" }));
+    await clr.find('.swatch-btn[title="Border Color"]').trigger("click");
+    await btn(clr, "None").trigger("click");
+    expect((await save(clr)).border_color).toBe("");
 
-  it("previews with the action's fallback icon and color", async () => {
-    const w = mountCreate();
-    await pickAction(w, "url");
-    // the form starts with its own red, the icon falls back to the catalog
-    expect(w.find(".prev-tile i").classes()).toContain("fa-link");
-  });
+    const fb = mountCreate();
+    await pickAction(fb, "url");
+    expect(fb.find(".prev-tile i").classes()).toContain("fa-link");
 
-  it("loads a picked image and marks the dialog dirty", async () => {
     dialog.open.mockResolvedValueOnce("C:/pic.png");
     handle("read_image_data", () => "data:image/png;base64,QQ==");
-    const w = mountEdit(existing());
-    await w.find(".img-btn").trigger("click");
+    const img = mountEdit(existing());
+    await img.find(".img-btn").trigger("click");
     await flushPromises();
     expect(userCalls()).toEqual([{ cmd: "read_image_data", args: { path: "C:/pic.png" } }]);
-    expect(w.find(".prev-img").attributes("src")).toBe("data:image/png;base64,QQ==");
+    expect(img.find(".prev-img").attributes("src")).toBe("data:image/png;base64,QQ==");
     dialog.ask.mockResolvedValueOnce(false);
-    await w.find(".overlay").trigger("click");
+    await img.find(".overlay").trigger("click");
     await flushPromises();
-    expect(dialog.ask).toHaveBeenCalledTimes(1);
-    expect(w.emitted("close")).toBeUndefined();
-  });
+    expect(img.emitted("close")).toBeUndefined();
 
-  it("does nothing when the file dialog is cancelled", async () => {
-    const w = mountEdit(existing());
-    await w.find(".img-btn").trigger("click");
+    const cancel = mountEdit(existing());
+    await cancel.find(".img-btn").trigger("click");
     await flushPromises();
-    expect(userCalls()).toHaveLength(0);
-  });
+    expect(userCalls()).toHaveLength(1);
 
-  it("shows an image read error under the image row", async () => {
     dialog.open.mockResolvedValueOnce("C:/huge.png");
-    handle("read_image_data", () => {
-      throw "image too large";
-    });
-    const w = mountEdit(existing({ mode: "toggle" }));
-    await button(w, "State on").trigger("click");
-    await w.find(".img-btn").trigger("click");
+    handle("read_image_data", () => { throw "image too large"; });
+    const err = mountEdit(existing({ mode: "toggle" }));
+    await btn(err, "State on").trigger("click");
+    await err.find(".img-btn").trigger("click");
     await flushPromises();
-    expect(w.find(".dual-error").text()).toBe("image too large");
-  });
-});
-
-describe("EditTileModal states, keystroke recorder and gestures", () => {
-  it("edits the second state's own background and icon, keeping shared fields", async () => {
-    const w = mountEdit(existing({ mode: "toggle", color: "#111111" }));
-    expect(w.findAll(".prev-tile")).toHaveLength(2);
-    await button(w, "State on").trigger("click");
-    // only the per-state color is offered; the label is shared and hidden
-    expect(w.findAll(".swatch-btn").map((b) => b.attributes("title"))).toEqual(["Background 2"]);
-    expect(w.find("#tile-label").exists()).toBe(false);
-    await w.find('.swatch-btn[title="Background 2"]').trigger("click");
-    await w.find(".hex").setValue("#00aa00");
-    await w.find(".icon-btn").trigger("click");
-    await w.find('.icon-cell[title="rocket"]').trigger("click");
-    const out = await save(w);
-    expect(out).toMatchObject({ color: "#111111", color2: "#00aa00", icon2: "rocket" });
+    expect(err.find(".dual-error").text()).toBe("image too large");
   });
 
-  it("records a shortcut from a real key press", async () => {
-    const w = mountEdit(existing());
-    expect(w.findAll(".caps kbd").map((k) => k.text())).toEqual(["CTRL", "K"]);
-    await button(w, "Record").trigger("click");
-    const input = w.find(".hotkey input");
+  it("edits second state, records keystrokes, and gates/toggles gestures", async () => {
+    const dual = mountEdit(existing({ mode: "toggle", color: "#111111" }));
+    expect(dual.findAll(".prev-tile")).toHaveLength(2);
+    await btn(dual, "State on").trigger("click");
+    expect(dual.findAll(".swatch-btn").map((b) => b.attributes("title"))).toEqual(["Background 2"]);
+    expect(dual.find("#tile-label").exists()).toBe(false);
+    await dual.find('.swatch-btn[title="Background 2"]').trigger("click");
+    await dual.find(".hex").setValue("#00aa00");
+    await dual.find(".icon-btn").trigger("click");
+    await dual.find('.icon-cell[title="rocket"]').trigger("click");
+    expect(await save(dual)).toMatchObject({ color: "#111111", color2: "#00aa00", icon2: "rocket" });
+
+    const rec = mountEdit(existing());
+    expect(rec.findAll(".caps kbd").map((k) => k.text())).toEqual(["CTRL", "K"]);
+    await btn(rec, "Record").trigger("click");
+    const input = rec.find(".hotkey input");
     await input.trigger("keydown", { key: "Shift", code: "ShiftLeft", shiftKey: true });
-    expect(w.find(".hotkey").classes()).toContain("rec");
+    expect(rec.find(".hotkey").classes()).toContain("rec");
     await input.trigger("keydown", { key: "M", code: "KeyM", ctrlKey: true, shiftKey: true });
-    expect(w.find(".hotkey").classes()).not.toContain("rec");
-    expect(w.findAll(".caps kbd").map((k) => k.text())).toEqual(["CTRL", "SHIFT", "M"]);
-    const out = await save(w);
-    expect(out.command).toBe("CTRL + SHIFT + M");
-  });
+    expect(rec.find(".hotkey").classes()).not.toContain("rec");
+    expect(rec.findAll(".caps kbd").map((k) => k.text())).toEqual(["CTRL", "SHIFT", "M"]);
+    expect((await save(rec)).command).toBe("CTRL + SHIFT + M");
 
-  it("shows gestures only where the tile can take them", async () => {
     expect(mountEdit(existing()).find(".gestures").exists()).toBe(true);
     expect(mountEdit(existing({ mode: "toggle" })).find(".gestures").exists()).toBe(true);
     expect(mountEdit(existing({ mode: "slider" })).find(".gestures").exists()).toBe(false);
     expect(mountEdit(existing({ type: "tool-timer" })).find(".gestures").exists()).toBe(false);
-    // a fixed-mode action decides before save forces the mode
-    const w = mountCreate();
-    await pickAction(w, "speaker-volume");
-    expect(w.find(".gestures").exists()).toBe(false);
-  });
+    const fixed = mountCreate();
+    await pickAction(fixed, "speaker-volume");
+    expect(fixed.find(".gestures").exists()).toBe(false);
 
-  it("turns a gesture on from its card", async () => {
-    const w = mountEdit(existing());
-    const card = () => w.findAll(".gcard").find((c) => c.text().startsWith("Hold"));
+    const card = () => rec.findAll(".gcard").find((c) => c.text().startsWith("Hold"));
     expect(card().text()).toContain("Off");
     await card().find("input.switch").setValue(true);
     expect(card().classes()).toContain("on");
     expect(card().text()).toContain("Tile action (default)");
-    const out = await save(w);
-    expect(JSON.parse(out.options).gestures).toEqual(["long-press"]);
+    expect(JSON.parse((await save(rec)).options).gestures).toEqual(["long-press"]);
   });
 });

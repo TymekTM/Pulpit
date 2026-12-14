@@ -5,32 +5,4 @@ import type { Style } from "./Style";
 import type { WidgetKind } from "./WidgetKind";
 import type { JsonValue } from "./serde_json/JsonValue";
 
-/**
- * Declarative widget manifest stored inside a board layout.
- */
-export type WidgetManifest = { kind: WidgetKind, params: JsonValue, 
-/**
- * State channel this widget reads (e.g. `"vm.volume"`), with shape.
- */
-state: StateRef | null, 
-/**
- * Optional second channel carrying a text label (e.g. a member
- * volume slider's "Name · 85%"): rendered alongside the widget
- * value. Scalars only; clients without the field keep rendering the
- * static style title.
- */
-text_state?: StateRef | null, interactions?: Array<Interaction>, style: Style | null, 
-/**
- * Web widgets only: package id of the HTML bundle to render.
- */
-web_package: string | null, 
-/**
- * Content hash of the tile's image asset (button image, photo,
- * video), served from `/assets/<hash>`.
- */
-asset_hash: string | null, 
-/**
- * Active-state image (legacy `img2`); shown instead of `asset_hash`
- * while the tile's channel reports its active value.
- */
-asset_hash2: string | null, };
+export type WidgetManifest = { kind: WidgetKind, params: JsonValue, state: StateRef | null, text_state?: StateRef | null, interactions?: Array<Interaction>, style: Style | null, web_package: string | null, asset_hash: string | null, asset_hash2: string | null, };

@@ -2,7 +2,4 @@
 import type { Interaction } from "./Interaction";
 import type { InteractionArgs } from "./InteractionArgs";
 
-/**
- * Client -> server user gesture on a tile.
- */
 export type InteractionPayload = { board: bigint, tile: bigint, interaction: Interaction, args: InteractionArgs, };
