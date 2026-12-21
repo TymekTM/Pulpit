@@ -1,5 +1,6 @@
 package app.pulpit.mobile.ui
 
+import app.pulpit.mobile.proto.ChannelInfo
 import app.pulpit.mobile.proto.PULPIT_JSON
 import app.pulpit.mobile.proto.Tile
 import org.junit.Assert.*
@@ -89,6 +90,22 @@ class WidgetsTest {
         for ((ms, exp) in listOf(0L to "0:00", 5_400L to "0:05", 61_000L to "1:01", 201_000L to "3:21", -1L to "0:00")) {
             assertEquals(exp, mmss(ms))
         }
+    }
+
+    @Test
+    fun boundedGraphKeepsItsScaleAndTimeAxis() {
+        assertEquals(100.0, graphMax(ChannelInfo("series", suffix = "%"))!!, 0.0)
+        assertEquals(31.9, graphMax(ChannelInfo("series", suffix = "GB", max = 31.9))!!, 0.0)
+        assertNull(graphMax(ChannelInfo("series", suffix = "k"))); assertNull(graphMax(null))
+        assertEquals("37", pointText(37.0)); assertEquals("12.4", pointText(12.4))
+
+        val idle = gaugePoints(listOf(1.0, 3.0), 100.0)
+        assertTrue("idle noise stays at the bottom", idle.all { it.second > 0.9 })
+        assertEquals(1.0, idle.last().first, 1e-9); assertEquals(1.0 - 1.0 / 59, idle.first().first, 1e-9)
+        assertEquals(0.02, gaugePoints(listOf(100.0), 100.0).single().second, 1e-9)
+        val full = gaugePoints(List(120) { 50.0 }, 100.0)
+        assertEquals(GAUGE_SLOTS, full.size); assertEquals(0.0, full.first().first, 1e-9)
+        assertTrue(gaugePoints(listOf(80.0, 160.0), 100.0).all { it.second in 0.0..1.0 })
     }
 
     @Test

@@ -36,7 +36,7 @@ data class Hello(val client: String, val version: String, val name: String? = nu
 data class Device(val id: String, val name: String)
 
 @Serializable
-data class ChannelInfo(val shape: String, val cap: Int? = null, val title: String? = null, val suffix: String? = null)
+data class ChannelInfo(val shape: String, val cap: Int? = null, val title: String? = null, val suffix: String? = null, val max: Double? = null)
 
 @Serializable
 data class Welcome(

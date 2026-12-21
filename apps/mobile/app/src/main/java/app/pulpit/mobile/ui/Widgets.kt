@@ -99,29 +99,55 @@ fun ClockTile(tile: Tile, icon: String, iconFamily: FontFamily, titleColor: Colo
 
 @Composable
 fun GraphTile(tile: Tile, history: SeriesWindow, liveText: String?, channel: ChannelInfo?, titleColor: Color, modifier: Modifier = Modifier) {
-    val lineColor = titleColor.copy(alpha = 0.9f)
+    val lineColor = titleColor.copy(alpha = 0.95f)
     val title = tile.style?.title ?: channel?.title
-    val lastStr = history.points.lastOrNull()?.let { if (it == floor(it) && !it.isInfinite()) it.toLong().toString() else it.toString() }
+    val max = graphMax(channel); val suffix = channel?.suffix.orEmpty()
+    val value = history.points.lastOrNull()?.let(::pointText) ?: liveText.orEmpty()
     Column(modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxWidth().padding(start = 8.dp, top = 6.dp, end = 8.dp)) {
-            if (!title.isNullOrEmpty()) OneLine(title, 12.sp, titleColor, weight = FontWeight.Bold)
-            OneLine((liveText ?: lastStr.orEmpty()) + channel?.suffix.orEmpty(), 19.sp, titleColor, weight = FontWeight.Bold)
+        Column(Modifier.fillMaxWidth().padding(start = 8.dp, top = 6.dp, end = 8.dp, bottom = 4.dp)) {
+            if (!title.isNullOrEmpty()) OneLine(title, 12.sp, titleColor.copy(alpha = 0.85f), weight = FontWeight.Medium)
+            Row {
+                OneLine(value + if (max != null && suffix != "%") "" else suffix, 22.sp, titleColor, Modifier.alignByBaseline(), FontWeight.Bold)
+                if (max != null && suffix != "%") OneLine(" / ${pointText(max)} $suffix", 12.sp, titleColor.copy(alpha = 0.85f), Modifier.alignByBaseline())
+            }
         }
-        Canvas(Modifier.fillMaxWidth().fillMaxHeight()) {
-            val pts = downsample(history.points, 40)
+        Canvas(Modifier.fillMaxWidth().weight(1f)) {
+            val pts = if (max != null) gaugePoints(history.points, max) else sparkPoints(history.points)
+            if (max != null) drawRect(titleColor.copy(alpha = 0.10f))
             if (pts.size < 2) return@Canvas
-            val minV = pts.min(); val span = (pts.max() - minV).takeIf { it != 0.0 } ?: 1.0
-            val stepX = size.width / (pts.size - 1)
             val line = Path().apply {
-                pts.forEachIndexed { i, v ->
-                    val x = i * stepX; val y = size.height - (sparkY(v, minV, span) * size.height).toFloat()
+                pts.forEachIndexed { i, (px, py) ->
+                    val x = (px * size.width).toFloat(); val y = (py * size.height).toFloat()
                     if (i == 0) moveTo(x, y) else lineTo(x, y)
                 }
             }
-            drawPath(Path().apply { addPath(line); lineTo(size.width, size.height); lineTo(0f, size.height); close() }, lineColor.copy(alpha = 0.35f))
-            drawPath(line, lineColor, style = Stroke(3f, cap = StrokeCap.Round))
+            val startX = (pts.first().first * size.width).toFloat()
+            drawPath(Path().apply { addPath(line); lineTo(size.width, size.height); lineTo(startX, size.height); close() }, titleColor.copy(alpha = 0.30f))
+            drawPath(line, lineColor, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
     }
+}
+
+/** Samples a bounded graph shows; the slots are fixed so the line scrolls instead of being re-stretched. */
+internal const val GAUGE_SLOTS = 60
+
+/** Full scale of a bounded channel, null when the graph has to fit its own samples. */
+internal fun graphMax(channel: ChannelInfo?): Double? = channel?.max?.takeIf { it > 0 } ?: if (channel?.suffix == "%") 100.0 else null
+
+internal fun pointText(v: Double): String = if (v == floor(v) && !v.isInfinite()) v.toLong().toString() else v.toString()
+
+/** 0..max against a time axis pinned to the right edge, as x/y fractions of the canvas. */
+internal fun gaugePoints(history: List<Double>, max: Double): List<Pair<Double, Double>> {
+    val pts = history.takeLast(GAUGE_SLOTS)
+    val top = maxOf(max, pts.maxOrNull() ?: max)
+    return pts.mapIndexed { i, v -> 1.0 - (pts.size - 1 - i) / (GAUGE_SLOTS - 1.0) to 0.98 - (v / top).coerceIn(0.0, 1.0) * 0.96 }
+}
+
+internal fun sparkPoints(history: List<Double>): List<Pair<Double, Double>> {
+    val pts = downsample(history, 40)
+    if (pts.size < 2) return emptyList()
+    val min = pts.min(); val span = (pts.max() - min).takeIf { it != 0.0 } ?: 1.0
+    return pts.mapIndexed { i, v -> i / (pts.size - 1.0) to sparkY(v, min, span) }
 }
 
 internal fun sparkY(v: Double, min: Double, span: Double) = 0.95 - ((v - min) / span) * 0.90

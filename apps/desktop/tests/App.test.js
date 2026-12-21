@@ -61,7 +61,7 @@ describe("App startup", () => {
 });
 
 describe("App live state", () => {
-  it("stores scalars, ignores bad payloads, keeps 10 graph samples & identity, dedupes snapshots", async () => {
+  it("stores scalars, ignores bad payloads, keeps 60 graph samples & identity, dedupes snapshots", async () => {
     seed();
     const w = await mountApp();
     await push(w, "APP_OBS", { scene: "x" });
@@ -74,8 +74,8 @@ describe("App live state", () => {
     await push(w, "THIRD_PARTY_APP", { "speaker-device": "{a}" });
     expect(w.vm.customValues).toMatchObject({ cpu: 42, "speaker-muted": true, "speaker-device": "{a}" });
 
-    for (let i = 1; i <= 12; i++) await push(w, "APP_CUSTOM_VALUE", { g: { value: i, suffix: "%" } });
-    expect(w.vm.customValues.g.values).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    for (let i = 1; i <= 62; i++) await push(w, "APP_CUSTOM_VALUE", { g: { value: i, suffix: "%" } });
+    expect(w.vm.customValues.g.values).toEqual(Array.from({ length: 60 }, (_, i) => i + 3));
 
     await push(w, "APP_CUSTOM_VALUE", { "si-load-cpu": { title: "CPU Load", value: "12.0", suffix: "%" } });
     await push(w, "APP_CUSTOM_VALUE", { "si-load-cpu": { title: "CPU Load", value: "30.5", suffix: "%" } });

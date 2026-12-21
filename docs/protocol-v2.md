@@ -124,12 +124,14 @@ QR payload: `pulpit://<host>:<port>?pair=<CODE>`.
                "min_client": "0.0.0", "generation": 7,
                "device": { "id": "9ab...", "name": "Tablet salon" },
                "token": "64-hex-chars...",
-               "channels": { "ext.si-cpu-usage": { "shape": "series", "cap": 120 } },
+               "channels": { "ext.si-cpu-usage": { "shape": "series", "cap": 120, "title": "CPU Load", "suffix": "%", "max": 100 } },
                "capabilities": ["series", "state.patch", "assets", "assets2", "gestures"] } }
 ```
 
 - `channels` is the full catalog of live state channels: name →
-  `{shape, cap?}` (`cap` only for `series`; the server's ring-buffer size).
+  `{shape, cap?, title?, suffix?, max?}` (`cap` only for `series`; the
+  server's ring-buffer size). `max` is the full scale of a bounded series:
+  graphs plot `0..max`; without it they fit the visible samples.
 - `min_client`: below this client version the server closes with
   `outdated-client` after `hello` (enforcement is a server config; M1
   ships `0.0.0` = never block - we publish both ends).

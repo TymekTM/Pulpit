@@ -81,6 +81,19 @@ describe("TileCell live values, status & media", () => {
     expect(hr.find(".tile-spark").exists()).toBe(true);
   });
 
+  it("plots bounded graphs on a fixed scale and time axis", () => {
+    const graph = (data, tile = {}) => mountTile({ mode: "graph", type: "si-cpu", command: "k", ...tile }, { customValues: { k: data } });
+    const line = (w) => w.find("polyline").attributes("points").split(" ").map((p) => p.split(",").map(Number));
+    const cpu = graph({ values: ["1", "3"], suffix: "%", max: 100, title: "CPU Load" }, { title: "Procesor" });
+    expect(cpu.find(".tile-graph-val").text()).toBe("3%");
+    expect(cpu.text().match(/Procesor/g)).toHaveLength(1);
+    expect(line(cpu)).toEqual([[98.3, 97], [100, 95.1]]);
+    expect(line(graph({ values: ["100"], suffix: "%" }))).toEqual([[100, 2]]);
+    expect(line(graph({ values: Array(80).fill("50"), max: 100 }))).toHaveLength(60);
+    const ram = graph({ values: ["12.4"], suffix: "GB", max: 31.9 });
+    expect(ram.find(".tile-graph-val").text()).toBe("12.4 / 31.9 GB");
+  });
+
   it("renders status rows, windows filter, logo/mini/compact views, headers, empty fallback", () => {
     const w = status({ rows: [...planRows, { label: "X", percent: 150, state: "hot" }], summary: "s" });
     expect(w.findAll(".status-row")).toHaveLength(4);

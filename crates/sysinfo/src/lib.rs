@@ -1,10 +1,20 @@
 //! Native System Info source (replaces `deckboard-system-info`).
 
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 type S = &'static str;
+type Times = (u64, u64, u64);
+
+const TICK: Duration = Duration::from_secs(2);
+/// Short first measurement, so a real load is out before clients connect.
+const WARMUP: Duration = Duration::from_millis(250);
+/// CPU load is averaged over this many ticks: calm enough to read, still live.
+const WINDOW: usize = 3;
+/// Binary gigabytes, labelled "GB" the way Task Manager does.
+const GB: f64 = (1u64 << 30) as f64;
 
 pub fn input_declarations() -> Vec<(S, S, S, S, S)> {
     ["si-cpu", "si-ram"]
@@ -24,36 +34,57 @@ pub fn spawn_push() -> UnboundedReceiver<Value> {
         .name("sysinfo-push".into())
         .spawn(move || {
             let brand = os::cpu_brand();
-            let (mut times, mut load) = (os::cpu_times(), 0.0);
-            while send(&tx, &brand, load, os::mem_info()) {
-                std::thread::sleep(Duration::from_secs(10));
-                let next = os::cpu_times();
-                (load, times) = (cpu_load_pct(times, next), next);
+            let mut window = VecDeque::from([os::cpu_times()]);
+            std::thread::sleep(WARMUP);
+            while send(
+                &tx,
+                &brand,
+                windowed_load(&mut window, os::cpu_times()),
+                os::mem_info(),
+            ) {
+                std::thread::sleep(TICK);
             }
         })
         .expect("spawn sysinfo thread");
     rx
 }
 
+/// Mean load between the oldest reading in the window and `next`.
+fn windowed_load(window: &mut VecDeque<Times>, next: Times) -> f64 {
+    let load = window.front().map_or(0.0, |&old| cpu_load_pct(old, next));
+    window.push_back(next);
+    while window.len() > WINDOW {
+        window.pop_front();
+    }
+    load
+}
+
+/// `max` is the full scale of a graph: without it clients can only stretch the
+/// recent samples to the tile, which turns idle noise into cliffs.
 fn send(tx: &UnboundedSender<Value>, brand: &str, load: f64, (tot, avail): (u64, u64)) -> bool {
     let used = tot.saturating_sub(avail) as f64;
-    let frac = if tot == 0 { 0.0 } else { used / tot as f64 };
+    let pct = if tot == 0 {
+        0.0
+    } else {
+        100.0 * used / tot as f64
+    };
+    let total_gb: f64 = format!("{:.1}", tot as f64 / GB).parse().unwrap_or(0.0);
     tx.send(json!({
-        "si-load-cpu": {"title": "CPU Load", "description": brand, "value": format!("{load:.1}"), "suffix": "%"},
+        "si-load-cpu": {"title": "CPU Load", "description": brand, "value": format!("{load:.0}"), "suffix": "%", "max": 100},
         "si-temperature-cpu": {"title": "CPU Temperature", "description": brand, "value": null, "suffix": "°C"},
-        "si-load-p-ram": {"title": "RAM Usage", "value": format!("{frac:.1}"), "suffix": "%"},
-        "si-load-gb-ram": {"title": "RAM Usage", "value": format!("{:.1}", used * 1e-9), "suffix": "GB"},
+        "si-load-p-ram": {"title": "RAM Usage", "value": format!("{pct:.0}"), "suffix": "%", "max": 100},
+        "si-load-gb-ram": {"title": "RAM Usage", "value": format!("{:.1}", used / GB), "suffix": "GB", "max": total_gb},
     }))
     .is_ok()
 }
 
-fn cpu_load_pct(a: (u64, u64, u64), b: (u64, u64, u64)) -> f64 {
+fn cpu_load_pct(a: Times, b: Times) -> f64 {
     let s = |x: u64, y: u64| x.saturating_sub(y);
     let (i, k, u) = (s(b.0, a.0), s(b.1, a.1), s(b.2, a.2));
     if u + k == 0 {
         return 0.0;
     }
-    100.0 * (u + k - i) as f64 / (u + k) as f64
+    100.0 * (u + k).saturating_sub(i) as f64 / (u + k) as f64
 }
 
 #[cfg(windows)]
@@ -202,7 +233,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         drop(rx);
         assert!(!send(&tx, "CPU", 1.0, (8, 4)));
-        let p = one(12.345, (8_000_000_000, 2_000_000_000));
+        let p = one(12.345, (8 << 30, 2 << 30));
         let mut keys: Vec<_> = p.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
         let want = [
@@ -212,13 +243,16 @@ mod tests {
             "si-temperature-cpu",
         ];
         assert_eq!(keys, want);
-        assert_eq!(p["si-load-cpu"]["value"], "12.3");
+        assert_eq!(p["si-load-cpu"]["value"], "12");
         assert_eq!(p["si-load-cpu"]["description"], "Ryzen 7");
         assert!(p["si-temperature-cpu"]["value"].is_null());
-        assert_eq!(p["si-load-p-ram"]["value"], "0.8");
+        assert_eq!(p["si-load-p-ram"]["value"], "75");
         assert_eq!(p["si-load-gb-ram"]["value"], "6.0");
-        assert_eq!(one(0.0, (0, 0))["si-load-p-ram"]["value"], "0.0");
-        assert_eq!(one(0.0, (1_000, 5_000))["si-load-p-ram"]["value"], "0.0");
+        assert_eq!(p["si-load-cpu"]["max"], 100);
+        assert_eq!(p["si-load-p-ram"]["max"], 100);
+        assert_eq!(p["si-load-gb-ram"]["max"], 8.0);
+        assert_eq!(one(0.0, (0, 0))["si-load-p-ram"]["value"], "0");
+        assert_eq!(one(0.0, (1_000, 5_000))["si-load-p-ram"]["value"], "0");
         for (a, b, pct) in [
             ((0, 0, 0), (50, 60, 40), 50.0),
             ((100, 100, 0), (200, 200, 0), 0.0),
@@ -238,6 +272,17 @@ mod tests {
         assert!(!b.is_empty() && b == b.trim() && (av <= tot || tot == 0));
         assert!(i <= k || (i, k, u) == (0, 0, 0));
     }
+    #[test]
+    fn load_is_averaged_over_the_window() {
+        // One fully busy tick between idle ones is spread, not spiked to 100 %.
+        let mut w = VecDeque::from([(0, 0, 0)]);
+        let mut at = |idle, user| windowed_load(&mut w, (idle, idle, user));
+        assert_eq!(at(100, 0), 0.0);
+        assert_eq!(at(100, 100), 50.0);
+        assert_eq!(at(200, 100).round(), 33.0);
+        assert_eq!(at(300, 100).round(), 33.0);
+        assert_eq!(at(400, 100), 0.0);
+    }
     #[tokio::test]
     async fn spawn_push_delivers_initial_sample() {
         let mut rx = spawn_push();
@@ -245,7 +290,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(p["si-load-cpu"]["value"], "0.0");
+        let load: f64 = p["si-load-cpu"]["value"].as_str().unwrap().parse().unwrap();
+        assert!((0.0..=100.0).contains(&load));
         assert!(p["si-load-gb-ram"]["value"].is_string());
     }
     #[cfg(target_os = "linux")]
