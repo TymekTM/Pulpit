@@ -29,6 +29,7 @@ class ProtoFixturesTest {
         val w = typed<Welcome>(wf, V2.TYPE_WELCOME)
         assertEquals(2, w.protocol); assertEquals(7L, w.generation); assertEquals("Tablet salon", w.device.name); assertNull(w.token)
         assertEquals(V2.SHAPE_SERIES, w.channels["ext.si-cpu-usage"]!!.shape); assertEquals(120, w.channels["ext.si-cpu-usage"]!!.cap)
+        assertEquals(100.0, w.channels["ext.si-cpu-usage"]!!.max!!, 0.0); assertNull(w.channels["ext.speaker-muted"]!!.max)
         assertEquals(V2.SHAPE_SCALAR, w.channels["ext.speaker-muted"]!!.shape); assertTrue("series" in w.capabilities && "gestures" in w.capabilities)
 
         val err = typed<ErrorPayload>(fixture("error.json"), V2.TYPE_ERROR)

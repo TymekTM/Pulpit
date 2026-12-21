@@ -106,6 +106,9 @@ wire! {
         pub title: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub suffix: Option<String>,
+        /// Full scale of a bounded series (graphs then plot 0..max).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub max: Option<f64>,
     }
 
     pub struct Welcome {

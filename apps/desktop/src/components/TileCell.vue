@@ -52,7 +52,10 @@ const liveVal = computed(() => props.customValues[props.tile.command || props.ti
 const customValueLabel = computed(() => (liveVal.value == null || typeof liveVal.value === "object" ? "" : String(liveVal.value)));
 const graphData = computed(() => (props.tile.mode === "graph" && liveVal.value?.values?.length ? liveVal.value : null));
 const hourExpanded = ref(false);
-const graphLast = () => graphData.value.value_label || `${graphData.value.values.at(-1) ?? ""}${graphData.value.suffix || ""}`;
+// Full scale of a bounded graph; without one the graph has to fit its own samples.
+const graphMax = computed(() => { const g = graphData.value, m = Number(g?.max); return m > 0 ? m : g?.suffix === "%" ? 100 : null; });
+const graphScale = computed(() => (graphMax.value && graphData.value.suffix !== "%" ? ` / ${graphMax.value} ${graphData.value.suffix || ""}` : ""));
+const graphLast = () => graphData.value.value_label || `${graphData.value.values.at(-1) ?? ""}${graphScale.value ? "" : graphData.value.suffix || ""}`;
 
 const statusData = computed(() => (props.tile.mode === "status" && liveVal.value?.rows?.length ? liveVal.value : null));
 const statusCompact = computed(() => {
@@ -130,6 +133,17 @@ const PROVIDER_GLYPHS = {
   antigravity: "M0.0 21.11 1.62 19.49 3.25 16.78 4.69 12.81 6.68 5.41 8.12 2.35 9.38 0.9 10.83 0.18 12.63 0.0 14.26 0.54 15.34 1.44 16.96 4.15 20.21 15.16 21.65 18.23 23.1 19.85 23.1 20.21 24.0 20.93 24.0 22.02 22.38 22.2 21.11 21.11 20.75 21.11 18.77 18.95 15.7 13.71 14.8 12.81 13.35 12.09 10.83 12.09 9.38 12.81 7.76 14.62 5.23 19.13 2.71 21.65 1.8 22.2 0.54 22.38 0.0 22.02Z",
 };
 const providerSvg = (p) => (PROVIDER_GLYPHS[p] ? `<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="${PROVIDER_GLYPHS[p]}"/></svg>` : "");
+
+// Bounded graphs plot 0..max on a fixed time axis pinned to the right edge, so
+// the line scrolls and its height means the same thing on every sample.
+const GAUGE_SLOTS = 60;
+function gaugePoints(values, max, close) {
+  const shown = values.slice(-GAUGE_SLOTS).map(Number), top = Math.max(max, ...shown);
+  const x = (i) => (100 - ((shown.length - 1 - i) / (GAUGE_SLOTS - 1)) * 100).toFixed(1);
+  const pts = shown.map((v, i) => `${x(i)},${(98 - clamp(v / top, 0, 1) * 96).toFixed(1)}`).join(" ");
+  return close ? `${x(0)},100 ${pts} 100,100` : pts;
+}
+const graphPoints = (close) => (graphMax.value ? gaugePoints(graphData.value.values, graphMax.value, close) : sparkPoints(graphData.value.values, close));
 
 function sparkPoints(values, close) {
   const min = Math.min(...values), span = Math.max(...values) - min || 1;
@@ -322,9 +336,9 @@ function onTileKeydown(event) {
       <span v-if="tile.mode === 'custom-value' && !tile.title && customValueLabel" class="tile-value">{{ customValueLabel }}</span>
 
       <template v-if="graphData">
-        <div class="tile-graph-head">
+        <div class="tile-graph-head" :style="{ color: pick('title_color', 'title_color2') || '#ffffff' }">
           <b v-if="tile.title || graphData.title">{{ tile.title || graphData.title }}</b>
-          <span class="tile-graph-val">{{ graphLast() }}</span>
+          <span class="tile-graph-val">{{ graphLast() }}<small v-if="graphScale">{{ graphScale }}</small></span>
         </div>
         <div v-if="hourExpanded && graphData.rows?.length" class="tile-status tile-hour-rows">
           <div v-for="(row, i) in graphData.rows" :key="i" class="status-row">
@@ -333,9 +347,9 @@ function onTileKeydown(event) {
             <span v-if="row.value" class="status-val">{{ row.value }}</span>
           </div>
         </div>
-        <svg v-else class="tile-spark" viewBox="0 0 100 100" preserveAspectRatio="none">
-          <polygon :points="sparkPoints(graphData.values, true)" fill="rgba(255, 255, 255, 0.35)" />
-          <polyline :points="sparkPoints(graphData.values)" fill="none" stroke="rgba(255, 255, 255, 0.9)" stroke-width="2.5" />
+        <svg v-else class="tile-spark" :class="{ gauge: graphMax }" :style="{ color: pick('title_color', 'title_color2') || '#ffffff' }" viewBox="0 0 100 100" preserveAspectRatio="none">
+          <polygon :points="graphPoints(true)" fill="currentColor" fill-opacity="0.3" />
+          <polyline :points="graphPoints(false)" fill="none" stroke="currentColor" stroke-opacity="0.95" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
         </svg>
       </template>
 
@@ -384,7 +398,7 @@ function onTileKeydown(event) {
       </div>
 
       <span
-        v-if="boardTileTitle && !isTool && !isPet"
+        v-if="boardTileTitle && !isTool && !isPet && !graphData"
         class="tile-title"
         :class="`pos-${pick('title_position', 'title_position2') ?? 0}`"
         :style="{ color: pick('title_color', 'title_color2') || '#ffffff', background: pick('title_box_color', 'title_box_color2') || 'transparent' }"
@@ -426,10 +440,13 @@ function onTileKeydown(event) {
 .tile-title.pos-2 { top: 0; }
 .tile-badge { position: absolute; top: 4px; right: 6px; font-size: 12px; opacity: 0.85; }
 .tile-value { font-size: 21px; font-weight: 700; color: #ffffff; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); pointer-events: none; }
-.tile-graph-head { position: absolute; inset: 4px 6px auto; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; color: #ffffff; pointer-events: none; }
-.tile-graph-head b { font-size: 11px; font-weight: 600; opacity: 0.9; }
-.tile-graph-val { font-size: 18px; font-weight: 700; }
+.tile-graph-head { position: absolute; inset: 4px 6px auto; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; pointer-events: none; }
+.tile-graph-head > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile-graph-head b { font-size: 11px; font-weight: 500; opacity: 0.85; }
+.tile-graph-val { font-size: 21px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.tile-graph-val small { font-size: 11px; font-weight: 500; opacity: 0.85; }
 .tile-spark { position: absolute; left: 0; right: 0; bottom: 0; width: 100%; height: 50%; pointer-events: none; }
+.tile-spark.gauge { background: color-mix(in srgb, currentColor 10%, transparent); }
 .tile-status { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 5px; padding: 6px 9px; pointer-events: none; }
 .status-row .provider-glyph svg { width: 17px; height: 17px; }
 .status-row { position: relative; display: flex; align-items: center; gap: 7px; min-width: 0; }

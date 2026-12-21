@@ -274,6 +274,7 @@ async function applyBulkColor(color) {
 let hidden = document.hidden;
 let pendingStatus = {};
 const jsonEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const GRAPH_SAMPLES = 60;
 const isGraphSample = (s) => typeof s === "number" || (typeof s === "string" && s.trim() !== "" && Number.isFinite(Number(s)));
 
 function onStatusUpdate(payload) {
@@ -302,9 +303,9 @@ function applyStatusUpdate(payload) {
       const prev = customValues[key];
       if (prev && Array.isArray(prev.values) && jsonEqual({ ...value, values: [] }, { ...prev, values: [] })) {
         prev.values.push(value.value);
-        if (prev.values.length > 10) prev.values.shift();
+        if (prev.values.length > GRAPH_SAMPLES) prev.values.shift();
       } else {
-        customValues[key] = { ...value, values: [...(prev?.values ?? []), value.value].slice(-10) };
+        customValues[key] = { ...value, values: [...(prev?.values ?? []), value.value].slice(-GRAPH_SAMPLES) };
       }
     } else if (!jsonEqual(value, customValues[key])) {
       customValues[key] = value;

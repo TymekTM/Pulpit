@@ -42,9 +42,10 @@ fn handshake_and_control_frames() {
     assert_eq!((cpu.shape, cpu.cap), (StateShape::Series, Some(SERIES_CAP)));
     assert_eq!(cpu.title.as_deref(), Some("CPU Load"));
     assert_eq!(cpu.suffix.as_deref(), Some("%"));
+    assert_eq!(cpu.max, Some(100.0));
     let spk = &w.channels["ext.speaker-muted"];
     assert_eq!((spk.shape, spk.cap), (StateShape::Scalar, None));
-    assert_eq!(spk.title, None);
+    assert_eq!((spk.title.as_deref(), spk.max), (None, None));
 
     let (_, e) = pinned::<ErrorPayload>("error", TYPE_ERROR);
     assert_eq!(e.code, error_code::UNKNOWN_TILE);

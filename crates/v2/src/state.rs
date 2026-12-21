@@ -16,6 +16,7 @@ pub struct ChannelMeta {
     pub cap: u32,
     pub title: Option<String>,
     pub suffix: Option<String>,
+    pub max: Option<f64>,
 }
 
 #[derive(Default)]
@@ -59,9 +60,9 @@ impl StateEngine {
         match inner
             .channels
             .get(channel)
-            .map(|m| (m.shape, m.title.clone(), m.suffix.clone()))
+            .map(|m| (m.shape, m.title.clone(), m.suffix.clone(), m.max))
         {
-            Some((old, title, suffix)) if old == shape => {
+            Some((old, title, suffix, max)) if old == shape => {
                 inner.channels.insert(
                     channel.into(),
                     ChannelMeta {
@@ -69,10 +70,11 @@ impl StateEngine {
                         cap,
                         title,
                         suffix,
+                        max,
                     },
                 );
             }
-            Some((old, _, _)) => {
+            Some((old, ..)) => {
                 inner.channels.insert(
                     channel.into(),
                     ChannelMeta {
@@ -80,6 +82,7 @@ impl StateEngine {
                         cap,
                         title: None,
                         suffix: None,
+                        max: None,
                     },
                 );
                 tracing::debug!(channel, from = ?old, to = ?shape, "channel shape changed, migrating value");
@@ -101,6 +104,7 @@ impl StateEngine {
                         cap,
                         title: None,
                         suffix: None,
+                        max: None,
                     },
                 );
             }
@@ -117,6 +121,7 @@ impl StateEngine {
                 cap: self.default_cap,
                 title: None,
                 suffix: None,
+                max: None,
             })
             .clone();
         if let Some(obj) = value.as_object() {
@@ -130,9 +135,14 @@ impl StateEngine {
                         .and_then(Value::as_str)
                         .map(str::to_string);
                 }
+                if let Some(max) = obj.get("max").and_then(Value::as_f64) {
+                    entry.max = Some(max);
+                }
             }
         }
         match meta.shape {
+            // A producer with no reading yet (e.g. no temperature sensor) says null.
+            StateShape::Series if value.get("value").is_some_and(Value::is_null) => return,
             StateShape::Series => {
                 let Some(pt) = series_point(&value) else {
                     tracing::warn!(channel, "non-numeric value for series channel dropped");
@@ -168,6 +178,7 @@ impl StateEngine {
                         cap: (m.shape == StateShape::Series).then_some(m.cap),
                         title: m.title.clone(),
                         suffix: m.suffix.clone(),
+                        max: m.max,
                     },
                 )
             })
@@ -216,6 +227,19 @@ impl StateEngine {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn series_max_reaches_the_catalog_and_null_readings_are_skipped() {
+        let e = StateEngine::new(120);
+        e.register("ext.ram", StateShape::Series, None);
+        e.set("ext.ram", json!({"value": "12.4", "max": 31.9}));
+        e.register("ext.ram", StateShape::Series, None);
+        assert_eq!(e.catalog()["ext.ram"].max, Some(31.9));
+        e.drain_dirty();
+        e.set("ext.ram", json!({"value": null}));
+        assert_eq!(e.snapshot().series["ext.ram"], vec![12.4]);
+        assert!(e.drain_dirty().is_empty());
+    }
 
     #[test]
     fn scalars_series_metadata_migration_and_dirty_tracking() {
