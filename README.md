@@ -85,7 +85,8 @@ the top is an illustration.
   the desktop touch mode show the same value. A finished timer can play a
   sound on the PC or switch the board, and the tile flashes on every
   surface.
-- **System info**: native CPU and RAM load tiles.
+- **System info**: CPU load and RAM usage graphs on a fixed scale (0 to
+  100 %, or up to the installed memory), covering the last two minutes.
 - **AI usage**: plan-limit tiles with usage bars and reset countdowns for
   z.ai GLM, Claude, Codex and OpenRouter, plus any custom JSON endpoint set
   up in `aidev.json`. Settings → AI usage picks the rows and the look.

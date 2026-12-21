@@ -110,6 +110,16 @@ describe("EditTileModal command mapping", () => {
     expect(JSON.parse((await save(clr)).command)).toEqual({ action: "move", y: 6 });
   });
 
+  it("creates system resource graphs bound to a live channel", async () => {
+    const cpu = mountCreate();
+    await pickAction(cpu, "si-cpu");
+    expect(await save(cpu)).toMatchObject({ type: "si-cpu", mode: "graph", command: "si-load-cpu" });
+    const ram = mountCreate();
+    await pickAction(ram, "si-ram");
+    await fieldInput(ram, "RAM Usage (graph)").setValue("si-load-gb-ram");
+    expect(await save(ram)).toMatchObject({ type: "si-ram", mode: "graph", command: "si-load-gb-ram" });
+  });
+
   it("handles Voicemeeter numeric selects, board switches, raw selects, options and unknown types", async () => {
     const vm = mountCreate();
     await pickAction(vm, "vm-toggle-bus");

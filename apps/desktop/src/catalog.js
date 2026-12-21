@@ -80,6 +80,8 @@ export const CATALOG = [
   item("dir", "Open Folder", "folder", "#f39c12", { fields: [{ key: "", label: "Directory path" }] }),
   item("app", "Run Program", "cog", "#7f8c8d", { fields: [{ key: "", label: "Executable path" }], options: true }),
   item("file", "Open File", "file", "#7f8c8d", { fields: [{ key: "", label: "File path" }] }),
+  item("si-cpu", "CPU Load (graph)", "microchip", "#8E44AD", { mode: "graph", init: "si-load-cpu", select: opts([["si-load-cpu", "Load (%)"]]) }),
+  item("si-ram", "RAM Usage (graph)", "memory", "#8E44AD", { mode: "graph", init: "si-load-p-ram", select: opts([["si-load-p-ram", "Used (%)"], ["si-load-gb-ram", "Used (GB)"]]) }),
   item("screenshot", "Capture Screenshot", "camera", "#8e44ad", { fields: [{ key: "", label: "Save to folder" }] }),
   div, hdr("Multimedia"),
   item("vol", "Multimedia", "play", "#27ae60", {
