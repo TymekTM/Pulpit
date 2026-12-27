@@ -119,11 +119,12 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
         Plog.i(TAG, "offline cache: ${snap.boards.size} boards restored")
         _boards.value = snap.boards.sortedBy { it.order }; _currentBoard.value = _boards.value.firstOrNull()
         _values.value = snap.values; _series.value = snap.series
+        _channelMeta.value = snap.channels; seriesChannels = seriesChannelsOf(snap.channels)
     }
 
     private fun persistCache() {
         if (_boards.value.isEmpty()) return
-        val payload = CachePayload(_boards.value, _values.value, _series.value)
+        val payload = CachePayload(_boards.value, _values.value, _series.value, _channelMeta.value)
         scope.launch(Dispatchers.IO) { cache.save(payload) }
     }
 
@@ -201,7 +202,7 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
         _menuOpen.value = false; cancelPairRequest(); saveConfig(_config.value.copy(token = null)); keepAlive(false)
         disconnect(); cache.clear()
         _boards.value = emptyList(); _currentBoard.value = null
-        _values.value = emptyMap(); _series.value = emptyMap(); _channelMeta.value = emptyMap()
+        _values.value = emptyMap(); _series.value = emptyMap(); _channelMeta.value = emptyMap(); seriesChannels = emptySet()
         bitmapLru.clear(); _bitmaps.value = emptyMap(); assetFetches.clear()
     }
 
@@ -247,8 +248,8 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun handleEvent(ev: V2Event) = when (ev) {
         is V2Event.WelcomeReady -> {
-            seriesChannels = ev.welcome.channels.filterValues { it.shape == V2.SHAPE_SERIES }.keys
-            _channelMeta.value = ev.welcome.channels
+            val catalog = mergeChannelMeta(ev.welcome.channels, _channelMeta.value)
+            seriesChannels = seriesChannelsOf(catalog); _channelMeta.value = catalog
             ev.issuedToken?.let { Plog.i(TAG, "paired, storing device token"); saveConfig(_config.value.copy(token = it)); keepAlive(true) }
             _deviceName.value = ev.welcome.device.name; pendingPairCode = null
         }

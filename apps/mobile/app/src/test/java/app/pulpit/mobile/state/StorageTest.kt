@@ -1,7 +1,9 @@
 package app.pulpit.mobile.state
 
 import app.pulpit.mobile.proto.Board
+import app.pulpit.mobile.proto.ChannelInfo
 import app.pulpit.mobile.proto.Tile
+import app.pulpit.mobile.proto.V2
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Rule
@@ -23,18 +25,22 @@ class StorageTest {
             listOf(Board(7, "All In One", 6, 4, 2, tiles = listOf(tile))),
             mapOf("ext.volume" to JsonPrimitive(42), "ext.label" to JsonPrimitive("GLM 5h")),
             mapOf("ext.chart" to listOf(1.5, 2.5, 3.0)),
+            mapOf("ext.chart" to ChannelInfo(V2.SHAPE_SERIES, 120, "CPU Load", "%", 100.0)),
         )
         cache.save(payload)
         val loaded = cache.load()
         assertEquals(payload, loaded)
         assertEquals(42, loaded?.values?.get("ext.volume")?.jsonPrimitive?.content?.toInt())
         assertEquals(1, loaded?.boards?.single()?.tiles?.size)
+        assertEquals(100.0, loaded?.channels?.get("ext.chart")?.max!!, 0.0)
 
         cache.clear(); assertNull(cache.load())
         File(dir, "board-cache.json").writeText("{\"boards\": [torn")
         assertNull(cache.load())
         assertNull(BoardCache(tmp.newFolder()).load())
-        assertTrue(decodeCache("""{"boards":[],"values":{},"series":{},"futureField":1}""")?.boards?.isEmpty() == true)
+        // Caches written before the catalog was kept offline still decode.
+        val old = decodeCache("""{"boards":[],"values":{},"series":{},"futureField":1}""")!!
+        assertTrue(old.boards.isEmpty()); assertTrue(old.channels.isEmpty())
     }
 
     @Test

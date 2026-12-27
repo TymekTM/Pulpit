@@ -58,6 +58,33 @@ class StatePolicyTest {
     }
 
     @Test
+    fun welcomeCatalogFillsItsGapsFromTheOfflineCache() {
+        // A client that reaches the desktop before its producers push gets a
+        // catalog without graph labels; the labels the previous session
+        // cached fill the gaps, the server keeps the say on everything it sent.
+        val cached = mapOf(
+            "ext.si-load-cpu" to ChannelInfo(V2.SHAPE_SERIES, 120, "CPU Load", "%", 100.0),
+            "ext.si-load-gb-ram" to ChannelInfo(V2.SHAPE_SERIES, 120, "RAM Usage", "GB", 31.9),
+            "ext.gone" to ChannelInfo(V2.SHAPE_SCALAR, title = "Stale"),
+        )
+        val server = mapOf(
+            "ext.si-load-cpu" to ChannelInfo(V2.SHAPE_SERIES, 60),
+            "ext.si-load-gb-ram" to ChannelInfo(V2.SHAPE_SERIES, 120, "RAM", null, null),
+            "ext.speaker-muted" to ChannelInfo(V2.SHAPE_SCALAR),
+        )
+        assertEquals(
+            mapOf(
+                "ext.si-load-cpu" to ChannelInfo(V2.SHAPE_SERIES, 60, "CPU Load", "%", 100.0),
+                "ext.si-load-gb-ram" to ChannelInfo(V2.SHAPE_SERIES, 120, "RAM", "GB", 31.9),
+                "ext.speaker-muted" to ChannelInfo(V2.SHAPE_SCALAR),
+            ),
+            mergeChannelMeta(server, cached),
+        )
+        assertEquals(server, mergeChannelMeta(server, emptyMap()))
+        assertEquals(emptyMap<String, ChannelInfo>(), mergeChannelMeta(emptyMap(), cached))
+    }
+
+    @Test
     fun pairPollDecisionCancelErrorsDeadlineAndJobCancel() = runBlocking {
         var polls = 0
         assertEquals("approved", pollPairDecisionLoop(Long.MAX_VALUE, { 0L }, {}, { true }) { if (++polls < 2) "pending" else "approved" })

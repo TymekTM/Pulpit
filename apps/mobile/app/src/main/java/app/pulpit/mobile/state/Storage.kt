@@ -4,6 +4,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
 import app.pulpit.mobile.proto.Board
+import app.pulpit.mobile.proto.ChannelInfo
 import app.pulpit.mobile.proto.PULPIT_JSON
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -56,8 +57,12 @@ class BoundedLru<K, V>(private val maxWeight: Long, private val weightOf: (V) ->
     }
 }
 
+/** Last snapshot the server sent; `channels` is the welcome catalog the graphs scale by. */
 @Serializable
-data class CachePayload(val boards: List<Board>, val values: Map<String, JsonElement>, val series: Map<String, List<Double>>)
+data class CachePayload(
+    val boards: List<Board>, val values: Map<String, JsonElement>, val series: Map<String, List<Double>>,
+    val channels: Map<String, ChannelInfo> = emptyMap(),
+)
 
 fun decodeCache(text: String) = runCatching { PULPIT_JSON.decodeFromString<CachePayload>(text) }.getOrNull()
 
