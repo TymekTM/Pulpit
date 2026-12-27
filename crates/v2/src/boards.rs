@@ -152,7 +152,7 @@ pub fn slider_reset_value(kind: &str, params: &Value) -> Option<f64> {
         .get("slider_default")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-        .or_else(|| match kind {
+        .or(match kind {
             "vm-slider-strip" | "vm-slider-bus" => Some(60.0 / 72.0),
             "spotify-volume" | "user-volume" => Some(0.5),
             _ => None,
