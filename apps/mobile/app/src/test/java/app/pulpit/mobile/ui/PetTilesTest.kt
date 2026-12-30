@@ -1,6 +1,8 @@
 package app.pulpit.mobile.ui
 
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.PathParser
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -60,5 +62,32 @@ class PetTilesTest {
         assertFalse(petShowsZzz(PetState(stage = "baby", mood = "sleepy")))
         assertFalse(petShowsZzz(PetState(stage = "egg", activity = "sleep")))
         assertFalse(petShowsZzz(PetState(stage = "dead", activity = "sleep")))
+    }
+
+    @Test
+    fun framePacingSlowsDownOnceThePetSettles() {
+        val lively = 1000L / PET_FPS_ACTIVE; val idle = 1000L / PET_FPS_IDLE
+        assertTrue("idle stays gentle", idle in 40L..60L); assertTrue("active stays fluid", lively in 25L..40L); assertTrue(lively < idle)
+        for (a in listOf("play", "eat", "pet")) assertEquals(a, lively, petFramePeriodMs("baby", a, 10_000))
+        assertEquals(lively, petFramePeriodMs("hatching", "idle", 10_000)) // the egg wobbles fast whatever the activity
+        assertEquals(lively, petFramePeriodMs("hatching", "sleep", 10_000))
+        assertEquals(lively, petFramePeriodMs("adult", "idle", PET_ENTER_MS - 1)) // the pop-in
+        assertEquals(idle, petFramePeriodMs("adult", "idle", PET_ENTER_MS))
+        for ((st, a) in listOf("adult" to "idle", "adult" to "sleep", "baby" to "idle", "egg" to "idle", "dead" to "idle")) {
+            assertEquals("$st/$a", idle, petFramePeriodMs(st, a, 10_000))
+        }
+    }
+
+    @Test
+    fun spriteLayersStayTightAndStrokesAreReused() {
+        // The fade layer must cover the 200x200 viewport with a small margin - never the old -400..400 square.
+        assertEquals(Rect(-20f, -20f, 220f, 220f), PetLayerBounds)
+        assertTrue("an order of magnitude smaller than the old 800x800 layer", PetLayerBounds.width * PetLayerBounds.height * 10f < 800f * 800f)
+
+        val a = RoundStrokes.of(2.6f)
+        assertSame(a, RoundStrokes.of(2.6f)); assertNotSame(a, RoundStrokes.of(1.9f)); assertNotSame(a, RoundStrokes.of(2.6f * 0.85f))
+        for (i in 0 until 64) RoundStrokes.of(i + 0.5f) // grows past its initial table without losing entries
+        assertSame(a, RoundStrokes.of(2.6f)); assertSame(RoundStrokes.of(63.5f), RoundStrokes.of(63.5f))
+        assertTrue(RoundStrokes.of(3f) is Stroke)
     }
 }

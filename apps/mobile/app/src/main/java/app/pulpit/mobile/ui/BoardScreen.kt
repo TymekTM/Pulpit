@@ -30,15 +30,14 @@ import app.pulpit.mobile.R
 import app.pulpit.mobile.net.*
 import app.pulpit.mobile.proto.*
 import app.pulpit.mobile.state.PulpitViewModel
-import kotlinx.serialization.json.JsonElement
+import app.pulpit.mobile.state.SeriesFeed
 
 @Composable
 fun BoardScreen(vm: PulpitViewModel) {
     val board by vm.currentBoard.collectAsState(); val conn by vm.connState.collectAsState()
     val boards by vm.boards.collectAsState(); val attempt by vm.reconnectAttempt.collectAsState()
     val status = statusFor(conn, boards.isNotEmpty(), attempt)
-    val values = vm.values.collectAsState()
-    val season by remember { derivedStateOf { seasonOf(values.value) } }
+    val season = seasonOf(vm.channelValue(SEASON_CHANNEL).value)
 
     Box(Modifier.fillMaxSize().background(DeckColors.background).then(if (status != null) Modifier.blur(16.dp) else Modifier)) {
         ProvideTextStyle(TextStyle(fontFamily = FontFamily.Default)) {
@@ -142,17 +141,25 @@ private fun BoardChip(vm: PulpitViewModel, season: Season?) {
 @Composable private fun <V> rememberMapEntry(map: State<Map<String, V>>, key: String?) =
     remember(map, key) { derivedStateOf(structuralEqualityPolicy()) { key?.let { map.value[it] } } }.value
 
-@Composable private fun rememberAsset(vm: PulpitViewModel, bitmaps: State<Map<String, ImageBitmap>>, hash: String?, maxDim: Int = PulpitViewModel.ASSET_TILE_DIM): ImageBitmap? {
-    hash?.let { h -> LaunchedEffect(h) { vm.ensureAsset(h, maxDim) } }
+/** Subscribes to the feed's version and copies the ring once per change; a channel that did not move allocates nothing. */
+@Composable private fun seriesPoints(feed: SeriesFeed): List<Double> {
+    feed.version.value // the read subscribes this scope to appends
+    return feed.points()
+}
+
+/** Re-requests the asset whenever it or [epoch] changes, so tiles retry their assets after a reconnect. */
+@Composable
+private fun rememberAsset(vm: PulpitViewModel, epoch: Int, bitmaps: State<Map<String, ImageBitmap>>, hash: String?, maxDim: Int = PulpitViewModel.ASSET_TILE_DIM): ImageBitmap? {
+    hash?.let { h -> LaunchedEffect(h, epoch) { vm.ensureAsset(h, maxDim) } }
     return remember(bitmaps, hash) { derivedStateOf { hash?.let { bitmaps.value[it] } } }.value
 }
 
 @Composable
 private fun BoardGrid(vm: PulpitViewModel, board: Board, modifier: Modifier) {
-    val values = vm.values.collectAsState(); val series = vm.series.collectAsState()
     val channelMeta = vm.channelMeta.collectAsState(); val bitmaps = vm.bitmaps.collectAsState()
+    val assetEpoch by vm.assetEpoch.collectAsState()
     val positions = remember(board.id) { mutableStateMapOf<Long, Boolean>() }
-    val bgBitmap = rememberAsset(vm, bitmaps, board.background?.hash, PulpitViewModel.ASSET_BG_DIM)
+    val bgBitmap = rememberAsset(vm, assetEpoch, bitmaps, board.background?.hash, PulpitViewModel.ASSET_BG_DIM)
 
     BoxWithConstraints(modifier.background(hex(board.background?.color, DeckColors.background))) {
         bgBitmap?.let { Image(it, null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize()) }
@@ -160,31 +167,32 @@ private fun BoardGrid(vm: PulpitViewModel, board: Board, modifier: Modifier) {
         board.tiles.forEach { t ->
             key(t.id) {
                 Box(Modifier.offset(tw * t.x, th * t.y).width(tw * t.w).height(th * t.h)) {
-                    TileCell(vm, board.id, t, values, series, channelMeta, bitmaps, positions)
+                    TileCell(vm, board.id, t, assetEpoch, channelMeta, bitmaps, positions)
                 }
             }
         }
     }
 }
 
+/** Reads each channel through its own slot, so a patch recomposes only the tiles whose channels it carries. */
 @Composable
 private fun TileCell(
-    vm: PulpitViewModel, boardId: Long, t: Tile,
-    values: State<Map<String, JsonElement>>, series: State<Map<String, List<Double>>>,
+    vm: PulpitViewModel, boardId: Long, t: Tile, assetEpoch: Int,
     channelMeta: State<Map<String, ChannelInfo>>, bitmaps: State<Map<String, ImageBitmap>>,
     positions: SnapshotStateMap<Long, Boolean>,
 ) {
     val ch = t.state?.channel
-    val live = rememberMapEntry(values, ch); val liveLabel = rememberMapEntry(values, t.textState?.channel)
-    val points = rememberMapEntry(series, ch) ?: emptyList(); val meta = rememberMapEntry(channelMeta, ch)
+    val live = ch?.let { vm.channelValue(it).value }; val liveLabel = t.textState?.channel?.let { vm.channelValue(it).value }
+    val feed = ch?.let(vm::channelSeries); val points = if (feed == null) emptyList() else seriesPoints(feed)
+    val meta = rememberMapEntry(channelMeta, ch)
     val status = statusData(t, live); val haptics = LocalHaptics.current
     val active = if (ch != null) isActiveValue(live) else positions[t.id] ?: false
 
     Tile(
         tile = t, active = active, liveText = displayText(live), liveValue = numericValue(live),
         series = SeriesWindow(points), channel = meta, items = TileItems(listItems(t, live)), status = status,
-        image = rememberAsset(vm, bitmaps, t.assetHash), image2 = rememberAsset(vm, bitmaps, t.assetHash2),
-        statusImage = rememberAsset(vm, bitmaps, status?.image),
+        image = rememberAsset(vm, assetEpoch, bitmaps, t.assetHash), image2 = rememberAsset(vm, assetEpoch, bitmaps, t.assetHash2),
+        statusImage = rememberAsset(vm, assetEpoch, bitmaps, status?.image),
         statusReceivedAtMs = remember(live) { SystemClock.elapsedRealtime() }, liveElement = live, labelText = displayText(liveLabel),
         onPressStart = { vm.pressStart(boardId, t) },
         onPressEnd = {
