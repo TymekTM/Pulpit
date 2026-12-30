@@ -278,10 +278,18 @@ async fn asset_get(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    // Covers are memory-only and answered here; only board images touch the disk, on a
+    // blocking thread (their first read after a start may hash the whole file).
     let assets = state.assets.clone();
-    let Ok(Ok(body)) =
-        tokio::task::spawn_blocking(move || assets.read_for_serving(&hash, range.as_deref())).await
-    else {
+    let body = match state.assets.read_cover(&hash, range.as_deref()) {
+        Some(body) => Ok(body),
+        None => {
+            tokio::task::spawn_blocking(move || assets.read_for_serving(&hash, range.as_deref()))
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)))
+        }
+    };
+    let Ok(body) = body else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut head = HeaderMap::new();
@@ -513,6 +521,32 @@ mod tests {
         )
         .unwrap()
     }
+    async fn fetch_asset(
+        st: &Arc<V2State>,
+        tok: &str,
+        hash: &str,
+        range: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut headers = HeaderMap::new();
+        if let Some(r) = range {
+            headers.insert(header::RANGE, r.parse().unwrap());
+        }
+        let r = asset_get(
+            State(st.clone()),
+            Path(hash.into()),
+            Query(WsQuery {
+                token: Some(tok.into()),
+                pair: None,
+            }),
+            headers,
+        )
+        .await;
+        let (status, head) = (r.status(), r.headers().clone());
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, head, bytes.to_vec())
+    }
     async fn poll(state: &Arc<V2State>, id: &str) -> (StatusCode, serde_json::Value) {
         let r = pair_request_status(State(state.clone()), Path(id.into())).await;
         (r.status(), bjson(r).await)
@@ -681,7 +715,7 @@ mod tests {
         assert_eq!(
             asset_get(
                 State(st.clone()),
-                Path(hash),
+                Path(hash.clone()),
                 q(Some("bogus")),
                 HeaderMap::new()
             )
@@ -701,6 +735,36 @@ mod tests {
                 .await
                 .status(),
                 StatusCode::NOT_FOUND
+            );
+        }
+
+        // A board image and a memory-only cover are both served whole, by range and with a 416.
+        let cover = st.assets.import_cover_bytes(b"cover-bytes", "jpg").unwrap();
+        for (hash, ct, body) in [
+            (hash.as_str(), "image/png", b"png-bytes".as_slice()),
+            (cover.as_str(), "image/jpeg", b"cover-bytes".as_slice()),
+        ] {
+            let (s, h, b) = fetch_asset(&st, &tok, hash, None).await;
+            assert_eq!(
+                (s, h[header::CONTENT_TYPE].to_str().unwrap(), b.as_slice()),
+                (StatusCode::OK, ct, body)
+            );
+            let (s, h, b) = fetch_asset(&st, &tok, hash, Some("bytes=2-4")).await;
+            assert_eq!(
+                (s, b.as_slice(), h[header::CONTENT_RANGE].to_str().unwrap()),
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    &body[2..=4],
+                    format!("bytes 2-4/{}", body.len()).as_str()
+                )
+            );
+            let (s, h, _) = fetch_asset(&st, &tok, hash, Some("bytes=99-")).await;
+            assert_eq!(
+                (s, h[header::CONTENT_RANGE].to_str().unwrap()),
+                (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    format!("bytes */{}", body.len()).as_str()
+                )
             );
         }
 
