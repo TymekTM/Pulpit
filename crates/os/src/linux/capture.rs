@@ -1,12 +1,14 @@
 //! Screen capture via `grim` (Wayland) or ImageMagick `import` (X11).
 
+use std::path::Path;
 use std::time::Duration;
 
 use crate::linux::clipboard::{current_backend, SessionBackend};
 use crate::linux::run_tool;
 use crate::{OsError, Result};
 
-pub(crate) fn grab_screen_rgba() -> Result<image::RgbaImage> {
+/// PNG bytes of the primary screen, straight from the capture tool.
+pub(crate) fn grab_screen_png() -> Result<Vec<u8>> {
     let backend =
         current_backend().ok_or(OsError::Unsupported("screen capture: no display session"))?;
     let (prog, args, missing): (&str, &[&str], &'static str) = match backend {
@@ -17,14 +19,26 @@ pub(crate) fn grab_screen_rgba() -> Result<image::RgbaImage> {
             "screen capture: import not found",
         ),
     };
-    let png = run_tool(missing, prog, args, None, Duration::from_secs(10))?;
-    decode_png_rgba(&png)
+    run_tool(missing, prog, args, None, Duration::from_secs(10))
 }
 
-pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Result<image::RgbaImage> {
-    image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .map(|img| img.to_rgba8())
-        .map_err(|e| OsError::Failed(format!("decode screenshot: {e}")))
+/// Reject tool output that is not PNG before it lands in `Pictures`. Both tools emit PNG,
+/// so the screenshot is published without decoding every pixel to RGBA only to re-encode
+/// the same image; the signature check still catches a tool that printed an error or
+/// nothing where the image should be.
+pub(crate) fn ensure_png(bytes: &[u8]) -> Result<()> {
+    match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Png) => Ok(()),
+        Ok(_) => Err(OsError::Failed("decode screenshot: not a PNG".into())),
+        Err(e) => Err(OsError::Failed(format!("decode screenshot: {e}"))),
+    }
+}
+
+/// Publish the captured screen as PNG at `path`.
+pub(crate) fn write_screen_png(path: &Path) -> Result<()> {
+    let png = grab_screen_png()?;
+    ensure_png(&png)?;
+    crate::capture::write_png_bytes_atomic(path, &png)
 }
 
 #[cfg(test)]
@@ -32,25 +46,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_png_round_trip_and_invalid() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tiny.png");
-        let px = image::Rgba([10, 20, 30, 255]);
-        let rgba = image::RgbaImage::from_pixel(3, 2, px);
-        image::save_buffer_with_format(
-            &path,
-            rgba.as_raw(),
-            3,
-            2,
-            image::ColorType::Rgba8,
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-        let decoded = decode_png_rgba(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            (decoded.dimensions(), *decoded.get_pixel(2, 1)),
-            ((3, 2), px)
-        );
-        assert!(decode_png_rgba(b"not a png").is_err() && decode_png_rgba(&[]).is_err());
+    fn ensure_png_accepts_the_signature_and_rejects_everything_else() {
+        assert!(ensure_png(b"\x89PNG\r\n\x1a\nbody").is_ok());
+        assert!(ensure_png(b"").is_err());
+        assert!(ensure_png(&[0xFF, 0xD8, 0xFF, 0xE0]).is_err()); // JPEG
+        assert!(ensure_png(b"RIFF\0\0\0\0WEBPVP8 ").is_err());
+        assert!(ensure_png(&[0x89, b'P', b'N']).is_err()); // truncated signature
+        let err = ensure_png(b"grim: failed to screenshot").unwrap_err();
+        assert!(matches!(err, OsError::Failed(m) if m.starts_with("decode screenshot:")));
     }
 }
