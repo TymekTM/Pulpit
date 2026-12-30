@@ -6,7 +6,7 @@ use std::{
     ffi::{c_void, CStr, CString},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -207,6 +207,25 @@ fn check_rc(rc: i32, name: S) -> Result<()> {
         Ok(())
     }
 }
+const SET_PARAMS_WAIT_MAX: Duration = Duration::from_millis(25);
+const SET_PARAMS_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const GET_PARAM_WAIT_MAX: Duration = Duration::from_millis(20);
+const GET_PARAM_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+fn wait_while_dirty(
+    mut is_dirty: impl FnMut() -> i32,
+    max_wait: Duration,
+    poll_interval: Duration,
+) {
+    let deadline = Instant::now() + max_wait;
+    while is_dirty() == 1 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(poll_interval.min(deadline - now));
+    }
+}
 fn cstr(field: S, s: &str) -> Result<CString> {
     CString::new(s).map_err(|_| VmError::BadPayload(field, s.into()))
 }
@@ -277,11 +296,11 @@ impl Remote {
     }
     pub fn get_parameter_float(&self, param: &str) -> Result<f32> {
         let cp = cstr("parameter", param)?;
-        for _ in 0..20 {
-            if (self.symbols.is_parameters_dirty)() != 1 {
-                break;
-            }
-        }
+        wait_while_dirty(
+            || (self.symbols.is_parameters_dirty)(),
+            GET_PARAM_WAIT_MAX,
+            GET_PARAM_POLL_INTERVAL,
+        );
         let mut v = 0f32;
         let rc = (self.symbols.get_parameter_float)(cp.as_ptr() as *const u8, &mut v);
         check_rc(rc, "VBVMR_GetParameterFloat")?;
@@ -289,7 +308,11 @@ impl Remote {
     }
     pub fn set_parameters(&self, text: &str) -> Result<()> {
         self.set_parameters_nowait(text)?;
-        std::thread::sleep(Duration::from_millis(200));
+        wait_while_dirty(
+            || (self.symbols.is_parameters_dirty)(),
+            SET_PARAMS_WAIT_MAX,
+            SET_PARAMS_POLL_INTERVAL,
+        );
         Ok(())
     }
     pub fn set_parameters_nowait(&self, text: &str) -> Result<()> {
@@ -727,6 +750,47 @@ mod tests {
         if vm.execute("vm-restart", &Value::Null).is_err() {
             assert!(vm.remote.is_none() && !vm.logged_in);
         }
+    }
+
+    #[test]
+    fn wait_while_dirty_returns_immediately_polls_and_caps() {
+        let mut calls = 0;
+        let t0 = Instant::now();
+        wait_while_dirty(
+            || {
+                calls += 1;
+                0
+            },
+            SET_PARAMS_WAIT_MAX,
+            SET_PARAMS_POLL_INTERVAL,
+        );
+        assert_eq!(calls, 1);
+        assert!(t0.elapsed() < Duration::from_millis(20));
+
+        let mut calls = 0;
+        wait_while_dirty(
+            || {
+                calls += 1;
+                i32::from(calls < 4)
+            },
+            SET_PARAMS_WAIT_MAX,
+            SET_PARAMS_POLL_INTERVAL,
+        );
+        assert_eq!(calls, 4);
+
+        let mut calls = 0;
+        let t1 = Instant::now();
+        wait_while_dirty(
+            || {
+                calls += 1;
+                1
+            },
+            Duration::from_millis(15),
+            Duration::from_millis(3),
+        );
+        assert!(calls >= 2);
+        assert!(t1.elapsed() >= Duration::from_millis(10));
+        assert!(t1.elapsed() < Duration::from_millis(100));
     }
 
     fn live_lock() -> std::sync::MutexGuard<'static, ()> {

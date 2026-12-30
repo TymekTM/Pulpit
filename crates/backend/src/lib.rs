@@ -5,7 +5,7 @@ mod http_request;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use pulpit_actions::{Command, EnigoInput, EventSink};
@@ -18,14 +18,18 @@ use pulpit_spotify::SpotifyError;
 use pulpit_vm::VoicemeeterState;
 use serde_json::{json, Value};
 
+const HOT_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
 pub struct SqlBackend {
     db: Mutex<Db>,
+    button_meta_cache: RwLock<HashMap<i64, Option<ButtonRow>>>,
     input: Mutex<Option<Box<dyn pulpit_actions::Input + Send>>>,
     extensions: Option<Arc<ExtManager>>,
     voicemeeter: Mutex<VoicemeeterState>,
     discord: Mutex<Option<DiscordConfig>>,
     discord_settings_path: Option<PathBuf>,
     discord_settings_mtime: Mutex<Option<SystemTime>>,
+    hot_settings_last_check: Mutex<Option<Instant>>,
     discord_client: Mutex<Option<pulpit_discord::DiscordClient>>,
     discord_push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     spotify: Option<pulpit_spotify::Spotify>,
@@ -38,18 +42,22 @@ pub struct SqlBackend {
     unavailable_warned: Mutex<HashSet<String>>,
     speaker: Mutex<Option<Box<dyn pulpit_os::Speaker>>>,
     http_agent: ureq::Agent,
+    http_req_agent: ureq::Agent,
+    http_req_agent_insecure: ureq::Agent,
 }
 
 impl SqlBackend {
     pub fn new(db: Db) -> Self {
         Self {
             db: Mutex::new(db),
+            button_meta_cache: RwLock::new(HashMap::new()),
             input: Mutex::new(None),
             extensions: None,
             voicemeeter: Mutex::new(VoicemeeterState::new()),
             discord: Mutex::new(None),
             discord_settings_path: None,
             discord_settings_mtime: Mutex::new(None),
+            hot_settings_last_check: Mutex::new(None),
             discord_client: Mutex::new(None),
             discord_push: None,
             spotify: None,
@@ -62,6 +70,20 @@ impl SqlBackend {
             unavailable_warned: Mutex::new(HashSet::new()),
             speaker: Mutex::new(None),
             http_agent: pulpit_db::http_agent(Duration::from_secs(10), true),
+            http_req_agent: pulpit_db::http_agent_insecure(Duration::from_secs(10), false, false),
+            http_req_agent_insecure: pulpit_db::http_agent_insecure(
+                Duration::from_secs(10),
+                false,
+                true,
+            ),
+        }
+    }
+
+    pub(crate) fn http_request_agent(&self, insecure: bool) -> &ureq::Agent {
+        if insecure {
+            &self.http_req_agent_insecure
+        } else {
+            &self.http_req_agent
         }
     }
 
@@ -78,6 +100,7 @@ impl SqlBackend {
         self.discord = Mutex::new(config);
         self.discord_settings_path = Some(settings_path);
         self.discord_settings_mtime = Mutex::new(mtime);
+        self.hot_settings_last_check = Mutex::new(None);
         self.discord_push = push;
         self
     }
@@ -119,6 +142,7 @@ impl SqlBackend {
         {
             *self.discord_settings_mtime.lock().unwrap() = Some(m);
         }
+        *self.hot_settings_last_check.lock().unwrap() = Some(Instant::now());
     }
 
     pub fn get_discord_config(&self) -> Option<DiscordConfig> {
@@ -150,17 +174,24 @@ impl SqlBackend {
         })
     }
 
+    fn db_write<T>(&self, f: impl FnOnce(&Db) -> DbResult<T>) -> DbResult<T> {
+        let db = self.db.lock().unwrap();
+        let res = f(&db);
+        self.button_meta_cache.write().unwrap().clear();
+        res
+    }
+
     pub fn create_board(&self, name: &str, bg: &str, w: i64, h: i64) -> DbResult<i64> {
-        self.db.lock().unwrap().insert_board(name, bg, w, h)
+        self.db_write(|db| db.insert_board(name, bg, w, h))
     }
     pub fn update_board(&self, board: &BoardRow) -> DbResult<()> {
-        self.db.lock().unwrap().update_board(board)
+        self.db_write(|db| db.update_board(board))
     }
     pub fn reorder_boards(&self, ids: &[i64]) -> DbResult<Vec<i64>> {
-        self.db.lock().unwrap().set_board_order(ids)
+        self.db_write(|db| db.set_board_order(ids))
     }
     pub fn delete_board(&self, id: i64) -> DbResult<()> {
-        self.db.lock().unwrap().delete_board(id)
+        self.db_write(|db| db.delete_board(id))
     }
     pub fn all_button_ids(&self) -> Vec<i64> {
         self.db_or("all_button_ids", |db| db.all_button_ids())
@@ -183,10 +214,10 @@ impl SqlBackend {
             h: 1,
             ..ButtonRow::default()
         };
-        self.db.lock().unwrap().insert_button(&row)
+        self.db_write(|db| db.insert_button(&row))
     }
     pub fn update_button(&self, button: &ButtonRow) -> DbResult<()> {
-        self.db.lock().unwrap().update_button(button)
+        self.db_write(|db| db.update_button(button))
     }
     pub fn move_button_to_board(
         &self,
@@ -197,22 +228,16 @@ impl SqlBackend {
         w: i64,
         h: i64,
     ) -> DbResult<()> {
-        self.db
-            .lock()
-            .unwrap()
-            .update_button_board_and_geometry(id, bid, x, y, w, h)
+        self.db_write(|db| db.update_button_board_and_geometry(id, bid, x, y, w, h))
     }
     pub fn move_button(&self, id: i64, x: i64, y: i64, w: i64, h: i64) -> DbResult<()> {
-        self.db
-            .lock()
-            .unwrap()
-            .update_button_geometry(id, x, y, w, h)
+        self.db_write(|db| db.update_button_geometry(id, x, y, w, h))
     }
     pub fn delete_button(&self, id: i64) -> DbResult<()> {
-        self.db.lock().unwrap().delete_button(id)
+        self.db_write(|db| db.delete_button(id))
     }
     pub fn clear_board(&self, board_id: i64) -> DbResult<()> {
-        self.db.lock().unwrap().clear_board(board_id)
+        self.db_write(|db| db.clear_board(board_id))
     }
 
     pub fn export_boards(&self, ids: &[i64]) -> DbResult<Vec<Value>> {
@@ -251,39 +276,41 @@ impl SqlBackend {
                 "too many boards in one import: {n} (max {MAX_BOARDS})"
             )));
         }
-        self.db.lock().unwrap().with_transaction(|tx| {
-            let mut ids = Vec::with_capacity(boards.len());
-            for bj in boards {
-                let mut b: BoardRow = serde_json::from_value(bj.clone())
-                    .map_err(|e| DbError::Corrupt(format!("bad board entry: {e}")))?;
-                if !(1..=MAX_BOARD_DIM).contains(&b.width)
-                    || !(1..=MAX_BOARD_DIM).contains(&b.height)
-                {
-                    return Err(DbError::Corrupt(format!(
-                        "board {:?} has dimensions {}x{} outside 1..={MAX_BOARD_DIM}",
-                        b.name, b.width, b.height
-                    )));
-                }
-                (b.id, b.converted) = (0, 1);
-                let bid = tx.insert_board_full(&b)?;
-                if let Some(Value::Array(macros)) = bj.get("macros") {
-                    if macros.len() > MAX_BUTTONS {
-                        let n = macros.len();
+        self.db_write(|db| {
+            db.with_transaction(|tx| {
+                let mut ids = Vec::with_capacity(boards.len());
+                for bj in boards {
+                    let mut b: BoardRow = serde_json::from_value(bj.clone())
+                        .map_err(|e| DbError::Corrupt(format!("bad board entry: {e}")))?;
+                    if !(1..=MAX_BOARD_DIM).contains(&b.width)
+                        || !(1..=MAX_BOARD_DIM).contains(&b.height)
+                    {
                         return Err(DbError::Corrupt(format!(
-                            "too many macros on board {:?}: {n} (max {MAX_BUTTONS})",
-                            b.name
+                            "board {:?} has dimensions {}x{} outside 1..={MAX_BOARD_DIM}",
+                            b.name, b.width, b.height
                         )));
                     }
-                    for m in macros {
-                        let mut btn: ButtonRow = serde_json::from_value(m.clone())
-                            .map_err(|e| DbError::Corrupt(format!("bad macro entry: {e}")))?;
-                        (btn.id, btn.board_id) = (0, bid);
-                        tx.insert_button(&btn)?;
+                    (b.id, b.converted) = (0, 1);
+                    let bid = tx.insert_board_full(&b)?;
+                    if let Some(Value::Array(macros)) = bj.get("macros") {
+                        if macros.len() > MAX_BUTTONS {
+                            let n = macros.len();
+                            return Err(DbError::Corrupt(format!(
+                                "too many macros on board {:?}: {n} (max {MAX_BUTTONS})",
+                                b.name
+                            )));
+                        }
+                        for m in macros {
+                            let mut btn: ButtonRow = serde_json::from_value(m.clone())
+                                .map_err(|e| DbError::Corrupt(format!("bad macro entry: {e}")))?;
+                            (btn.id, btn.board_id) = (0, bid);
+                            tx.insert_button(&btn)?;
+                        }
                     }
+                    ids.push(bid);
                 }
-                ids.push(bid);
-            }
-            Ok(ids)
+                Ok(ids)
+            })
         })
     }
 
@@ -510,6 +537,15 @@ impl SqlBackend {
         let Some(path) = &self.discord_settings_path else {
             return;
         };
+        {
+            let mut last_check = self.hot_settings_last_check.lock().unwrap();
+            let now = Instant::now();
+            if last_check.is_some_and(|prev| now.duration_since(prev) < HOT_SETTINGS_CHECK_INTERVAL)
+            {
+                return;
+            }
+            *last_check = Some(now);
+        }
         let Ok(mtime) = path.metadata().and_then(|m| m.modified()) else {
             return;
         };
@@ -753,7 +789,23 @@ impl Backend for SqlBackend {
         self.db_or("get_button", |db| db.get_button(id))
     }
     fn get_button_meta(&self, id: i64) -> Option<ButtonRow> {
-        self.db_or("get_button_meta", |db| db.get_button_meta(id))
+        if let Some(hit) = self.button_meta_cache.read().unwrap().get(&id) {
+            return hit.clone();
+        }
+        let db = self.db.lock().unwrap();
+        match db.get_button_meta(id) {
+            Ok(row) => {
+                self.button_meta_cache
+                    .write()
+                    .unwrap()
+                    .insert(id, row.clone());
+                row
+            }
+            Err(e) => {
+                tracing::error!("get_button_meta failed: {e}");
+                None
+            }
+        }
     }
 
     fn exec_gesture(&self, button: ButtonRow, gesture: &str, sink: &mut dyn EventSink) {
@@ -1531,5 +1583,119 @@ mod tests {
             &mut RecSink::default(),
         );
         assert!(marker.exists());
+    }
+
+    #[test]
+    fn button_meta_cache_hit_and_invalidation() {
+        let b = test_backend();
+        let b1 = b.create_board("B1", "#2c3e50", 4, 3).unwrap();
+        let b2 = b.create_board("B2", "#2c3e50", 4, 3).unwrap();
+        let t1 = b.create_button(b1, "url", "button", 0, 0).unwrap();
+
+        // Populate cache and confirm subsequent read hits cache (not SQLite).
+        assert_eq!(b.get_button_meta(t1).unwrap().kind, "url");
+        b.db.lock()
+            .unwrap()
+            .update_button(&ButtonRow {
+                id: t1,
+                board_id: b1,
+                kind: "direct-db".into(),
+                mode: "button".into(),
+                x: Some(0),
+                y: Some(0),
+                w: 1,
+                h: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(b.get_button_meta(t1).unwrap().kind, "url");
+
+        // update_button invalidates cache.
+        let mut row = b.get_button(t1).unwrap();
+        row.kind = "key".into();
+        b.update_button(&row).unwrap();
+        assert_eq!(b.get_button_meta(t1).unwrap().kind, "key");
+
+        // move_button invalidates cache.
+        b.move_button(t1, 2, 1, 2, 1).unwrap();
+        let m = b.get_button_meta(t1).unwrap();
+        assert_eq!((m.x, m.y, m.w, m.h), (Some(2), Some(1), 2, 1));
+
+        // update_board (clamps tiles) invalidates cache.
+        let mut brd = b.get_board(b1).unwrap();
+        (brd.width, brd.height) = (2, 2);
+        b.update_board(&brd).unwrap();
+        let m = b.get_button_meta(t1).unwrap();
+        assert_eq!((m.x, m.y, m.w, m.h), (Some(0), Some(1), 2, 1));
+
+        // move_button_to_board invalidates cache.
+        b.move_button_to_board(t1, b2, 1, 1, 1, 1).unwrap();
+        assert_eq!(b.get_button_meta(t1).unwrap().board_id, b2);
+
+        // delete_button invalidates cache and caches None.
+        b.delete_button(t1).unwrap();
+        assert!(b.get_button_meta(t1).is_none());
+        assert!(b.button_meta_cache.read().unwrap().contains_key(&t1));
+
+        // create_button clears cache (including cached misses).
+        let t2 = b.create_button(b2, "url", "button", 0, 0).unwrap();
+        assert!(b.button_meta_cache.read().unwrap().is_empty());
+        assert_eq!(b.get_button_meta(t2).unwrap().kind, "url");
+
+        // clear_board invalidates cache.
+        b.clear_board(b2).unwrap();
+        assert!(b.get_button_meta(t2).is_none());
+
+        // delete_board invalidates cache.
+        let t3 = b.create_button(b2, "key", "button", 0, 0).unwrap();
+        assert_eq!(b.get_button_meta(t3).unwrap().kind, "key");
+        b.delete_board(b2).unwrap();
+        assert!(b.get_button_meta(t3).is_none());
+
+        // import_boards clears cache.
+        assert!(b.get_button_meta(9999).is_none());
+        b.import_boards(&[sample_board()]).unwrap();
+        assert!(b.button_meta_cache.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn maybe_reload_hot_settings_throttles_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"discord-deckboard":{"discordClientId":{"value":"old"}}}"#,
+        )
+        .unwrap();
+        let b = test_backend().with_discord(
+            Some(DiscordConfig {
+                client_id: "old".into(),
+                ..Default::default()
+            }),
+            path.clone(),
+            None,
+        );
+        // First check sets last_check.
+        b.maybe_reload_hot_settings();
+        assert_eq!(b.get_discord_config().unwrap().client_id, "old");
+
+        // Update file with a guaranteed newer mtime; within 2s window it stays throttled.
+        std::fs::write(
+            &path,
+            r#"{"discord-deckboard":{"discordClientId":{"value":"new"},"discordClientSecret":{"value":"sec"}}}"#,
+        )
+        .unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        drop(f);
+        b.maybe_reload_hot_settings();
+        assert_eq!(b.get_discord_config().unwrap().client_id, "old");
+
+        // Once the throttle window elapses, it reloads.
+        *b.hot_settings_last_check.lock().unwrap() =
+            Some(Instant::now() - HOT_SETTINGS_CHECK_INTERVAL - Duration::from_millis(10));
+        b.maybe_reload_hot_settings();
+        assert_eq!(b.get_discord_config().unwrap().client_id, "new");
     }
 }

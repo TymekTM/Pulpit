@@ -518,5 +518,6 @@ const mouthTf = computed(() => (sp.value === "cat" ? "translate(0 2)" : sp.value
 @keyframes tam-ghost-float { 0%, 100% { transform: translateY(-12px); } 50% { transform: translateY(-22px); } }
 @keyframes tam-ghost-shadow { 0%, 100% { transform: scale(1); opacity: 0.18; } 50% { transform: scale(0.82); opacity: 0.1; } }
 @keyframes tam-halo { from { transform: rotate(-5deg) translateY(0); } to { transform: rotate(5deg) translateY(-1.5px); } }
+:global(html.window-inactive .tam-sprite), :global(html.window-inactive .tam-sprite *) { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) { .tam-sprite, .tam-sprite * { animation: none !important; transition: none !important; } }
 </style>

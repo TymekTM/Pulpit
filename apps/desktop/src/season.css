@@ -3,10 +3,11 @@ html[data-season="halloween"] { --accent: #f0882a; --accent-2: #d9701a; --accent
 html[data-season="easter"] { --accent: #b18be8; --accent-2: #9a72d9; --accent-ink: #1c1030; --accent-soft: rgba(177, 139, 232, 0.16); --garland-1: #f7c6d9; --garland-2: #fff3b0; --garland-3: #cde8b5; --garland-4: #c9d8f5; --garland-glow: rgba(255, 243, 176, 0.45); --garland-speed: 3.6s; }
 html[data-season="valentines"] { --accent: #e2679f; --accent-2: #cc4f88; --accent-ink: #2d0a1c; --accent-soft: rgba(226, 103, 159, 0.15); --garland-1: #f06292; --garland-2: #f8bbd0; --garland-3: #ffffff; --garland-4: #e2679f; --garland-glow: rgba(240, 98, 146, 0.55); --garland-speed: 3.6s; }
 html[data-season] .topbar { position: relative; }
-html[data-season] .topbar::before, html[data-season] .topbar::after { content: ""; position: absolute; left: 0; right: 0; bottom: -7px; height: 10px; pointer-events: none; z-index: 5; background-repeat: repeat-x; background-size: 96px 10px; filter: drop-shadow(0 0 3px var(--garland-glow)); }
+html[data-season] .topbar::before, html[data-season] .topbar::after { content: ""; position: absolute; left: 0; right: 0; bottom: -7px; height: 10px; pointer-events: none; z-index: 5; background-repeat: repeat-x; background-size: 96px 10px; }
 html[data-season] .topbar::before { background-image: radial-gradient(circle at 12px 5px, var(--garland-1) 0 3px, transparent 3.5px), radial-gradient(circle at 60px 5px, var(--garland-2) 0 3px, transparent 3.5px); animation: season-twinkle var(--garland-speed) ease-in-out infinite; }
 html[data-season] .topbar::after { background-image: radial-gradient(circle at 36px 5px, var(--garland-3) 0 3px, transparent 3.5px), radial-gradient(circle at 84px 5px, var(--garland-4) 0 3px, transparent 3.5px); animation: season-twinkle var(--garland-speed) ease-in-out calc(var(--garland-speed) / -2) infinite; }
 html[data-season="halloween"] .topbar::before, html[data-season="halloween"] .topbar::after { animation-name: season-flicker; }
 @keyframes season-twinkle { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 @keyframes season-flicker { 0%, 100% { opacity: 1; } 12% { opacity: 0.55; } 18% { opacity: 0.95; } 46% { opacity: 0.7; } 52% { opacity: 1; } 78% { opacity: 0.45; } }
+html.window-inactive[data-season] .topbar::before, html.window-inactive[data-season] .topbar::after { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) { html[data-season] .topbar::before, html[data-season] .topbar::after { animation: none; } }

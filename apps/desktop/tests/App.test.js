@@ -88,9 +88,13 @@ describe("App live state", () => {
     const first = w.vm.customValues.idg;
     await push(w, "APP_CUSTOM_VALUE", { idg: { value: 1, title: "T" } });
     expect(w.vm.customValues.idg).toBe(first);
+    await push(w, "APP_CUSTOM_VALUE", { idg: { value: 4, title: "T" } });
+    expect(w.vm.customValues.idg).toBe(first);
+    expect(w.vm.customValues.idg.value).toBe(4);
+    expect(w.vm.customValues.idg.values).toEqual([1, 1, 4]);
     await push(w, "APP_CUSTOM_VALUE", { idg: { value: 2, title: "New" } });
     expect(w.vm.customValues.idg).not.toBe(first);
-    expect(w.vm.customValues.idg.values).toEqual([1, 1, 2]);
+    expect(w.vm.customValues.idg.values).toEqual([1, 1, 4, 2]);
 
     await push(w, "APP_CUSTOM_VALUE", { s: { rows: [{ label: "a" }] } });
     const snap = w.vm.customValues.s;
@@ -105,13 +109,24 @@ describe("App live state", () => {
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
     const w = await mountApp();
     document.dispatchEvent(new Event("visibilitychange"));
+    expect(document.documentElement.classList.contains("window-inactive")).toBe(true);
     await push(w, "APP_CUSTOM_VALUE", { cpu: 1 });
     await push(w, "APP_CUSTOM_VALUE", { cpu: 2, ram: 3 });
     expect(w.vm.customValues).toEqual({});
     hidden.mockReturnValue(false);
     document.dispatchEvent(new Event("visibilitychange"));
     await flushPromises();
+    expect(document.documentElement.classList.contains("window-inactive")).toBe(false);
     expect(w.vm.customValues).toEqual({ cpu: 2, ram: 3 });
+
+    window.dispatchEvent(new Event("blur"));
+    expect(document.documentElement.classList.contains("window-inactive")).toBe(true);
+    window.dispatchEvent(new Event("focus"));
+    expect(document.documentElement.classList.contains("window-inactive")).toBe(false);
+
+    window.dispatchEvent(new Event("blur"));
+    w.unmount();
+    expect(document.documentElement.classList.contains("window-inactive")).toBe(false);
   });
 });
 
@@ -184,7 +199,7 @@ describe("App boards, tiles and touch mode", () => {
     const w = await mountApp();
     w.vm.createFlow = { x: 1, y: 1, boardId: 1 };
     await flushPromises();
-    expect([w.vm.spotifyDevices, w.vm.spotifyPlaylists]).toEqual([[{ name: "Desk" }], []]);
+    expect([cmds("spotify_devices").length, cmds("spotify_playlists").length, cmds("vm_devices").length]).toEqual([0, 0, 0]);
     await w.vm.tileCreated({ board_id: 1, type: "url", mode: "", x: 1, y: 1, command: "https://x", w: 0 });
     expect(cmds("create_button")[0].args).toEqual({ boardId: 1, kind: "url", mode: "button", x: 1, y: 1 });
     expect(cmds("update_button")[0].args.button).toMatchObject({ id: 99, board_id: 1, command: "https://x", w: 1, h: 1 });

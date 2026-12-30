@@ -55,5 +55,6 @@ const particles = computed(() => {
 .heart { background: var(--c); -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 22'%3E%3Cpath d='M12 21.5 10.3 20C4.2 14.5 0 10.8 0 6.3 0 2.7 2.8 0 6.4 0c2 0 4 1 5.6 2.5C13.6 1 15.6 0 17.6 0 21.2 0 24 2.7 24 6.3c0 4.5-4.2 8.2-10.3 13.7z'/%3E%3C/svg%3E") center / contain no-repeat; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 22'%3E%3Cpath d='M12 21.5 10.3 20C4.2 14.5 0 10.8 0 6.3 0 2.7 2.8 0 6.4 0c2 0 4 1 5.6 2.5C13.6 1 15.6 0 17.6 0 21.2 0 24 2.7 24 6.3c0 4.5-4.2 8.2-10.3 13.7z'/%3E%3C/svg%3E") center / contain no-repeat; }
 @keyframes fall { from { transform: translate3d(0, 0, 0) rotate(0deg); } 50% { transform: translate3d(var(--drift), 52cqh, 0) rotate(calc(var(--spin) / 2)); } to { transform: translate3d(0, calc(100cqh + 28px), 0) rotate(var(--spin)); } }
 @keyframes rise { from { transform: translate3d(0, 0, 0); } 50% { transform: translate3d(var(--drift), -52cqh, 0); } to { transform: translate3d(0, calc(-100cqh - 32px), 0); } }
+:global(html.window-inactive .season-ambient .particle) { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) { .season-ambient { display: none; } }
 </style>

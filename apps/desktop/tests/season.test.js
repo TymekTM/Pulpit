@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { mount, flushPromises } from "@vue/test-utils";
 import { handle, calls } from "./tauri.js";
 import { applySeason, initSeason, normalizeSeason, season, seasonMode, setSeasonMode } from "../src/season.js";
@@ -61,5 +63,18 @@ describe("season", () => {
     vb.vm.burst(10, 10);
     await vb.vm.$nextTick();
     expect(vb.findAll(".bit.heart")).toHaveLength(9);
+  });
+
+  it("pauses idle animations under window-inactive and drops topbar drop-shadow", () => {
+    const seasonCss = readFileSync(resolve(process.cwd(), "src/season.css"), "utf8");
+    const ambientVue = readFileSync(resolve(process.cwd(), "src/components/season/SeasonAmbient.vue"), "utf8");
+    const spriteVue = readFileSync(resolve(process.cwd(), "src/components/TamagotchiSprite.vue"), "utf8");
+    expect(seasonCss).not.toContain("drop-shadow");
+    expect(seasonCss).toContain("window-inactive");
+    expect(seasonCss).toContain("animation-play-state: paused");
+    expect(ambientVue).toContain("window-inactive");
+    expect(ambientVue).toContain("animation-play-state: paused");
+    expect(spriteVue).toContain("window-inactive");
+    expect(spriteVue).toContain("animation-play-state: paused");
   });
 });
