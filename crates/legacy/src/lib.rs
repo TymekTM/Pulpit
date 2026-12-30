@@ -8,7 +8,7 @@ pub mod service;
 
 pub use editor::EditorBroadcaster;
 pub use hub::{Hub, Session, ACCESS_KEY_PRO};
-pub use mapping::Mapper;
+pub use mapping::{Mapper, TileMeta};
 pub use props::StyleResolver;
 pub use service::{origin_host_allowed, router, AppState, Backend};
 

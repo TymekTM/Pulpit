@@ -61,6 +61,19 @@ impl V2Hub {
     }
 
     fn fan_out(&self, frame: &Frame, only_welcomed: bool) -> bool {
+        // Editor writes and state producers fan out whether or not a tablet
+        // is attached; serializing a boards delta for nobody is the expensive
+        // half of that, so the audience is checked first.
+        let skipped_everyone = {
+            let sessions = self.sessions.lock().expect("v2 hub poisoned");
+            if sessions.is_empty() {
+                return false;
+            }
+            only_welcomed && !sessions.values().any(|s| s.is_welcomed())
+        };
+        if skipped_everyone {
+            return true;
+        }
         let Ok(text) = serde_json::to_string(frame) else {
             return false;
         };
@@ -270,12 +283,21 @@ mod tests {
     #[test]
     fn fanout_welcome_gate_overflow_reap_revoke_and_shutdown() {
         let hub = V2Hub::new();
+        // Nobody attached: the frame is not built for an empty hub - nothing
+        // is delivered, nothing counts as skipped, shutdown is a no-op.
+        assert!(!hub.broadcast_patch_to_welcomed(&open_frame(0)));
+        hub.broadcast_frame(&open_frame(0));
+        hub.shutdown();
+        assert_eq!(hub.count(), 0);
+
         let (tx_a, mut rx_a) = mpsc::channel(4);
         let (tx_b, _rx_b) = mpsc::channel(4);
         let a = hub.create(tx_a);
         hub.broadcast_frame(&open_frame(0));
         assert!(rx_a.try_recv().is_err());
 
+        // Only a session that has not been welcomed yet: withheld, reported
+        // as skipped so the flusher re-arms those channels.
         hub.attach(&a);
         assert!(hub.broadcast_patch_to_welcomed(&open_frame(0)) && rx_a.try_recv().is_err());
         a.set_welcomed();

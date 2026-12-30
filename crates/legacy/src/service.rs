@@ -39,6 +39,18 @@ pub trait Backend: Send + Sync + 'static {
     fn get_button_meta(&self, id: i64) -> Option<pulpit_db::ButtonRow> {
         self.get_button(id)
     }
+    /// Board names by id, without anything else `get_boards` carries (the
+    /// image blobs first of all).
+    fn get_board_names(&self) -> HashMap<i64, String> {
+        self.get_boards()
+            .into_iter()
+            .map(|b| (b.id, b.name))
+            .collect()
+    }
+    /// `(width, height)` of one board, `None` when it does not exist.
+    fn get_board_dims(&self, board_id: i64) -> Option<(i64, i64)> {
+        self.get_board(board_id).map(|b| (b.width, b.height))
+    }
     fn exec(&self, _b: pulpit_db::ButtonRow, _tap: bool, _s: &mut dyn pulpit_actions::EventSink) {}
     fn exec_gesture(
         &self,
@@ -440,6 +452,43 @@ mod tests {
             }
             assert_eq!(origin_host_allowed(&h), p[2] == "1", "{row}");
         }
+    }
+
+    #[test]
+    fn backend_defaults_derive_board_names_and_dims_from_the_full_reads() {
+        // Fakes that only implement the two original reads keep working.
+        #[derive(Default)]
+        struct Rows(StdMutex<Vec<pulpit_db::BoardRow>>);
+        impl Backend for Rows {
+            fn get_boards(&self) -> Vec<pulpit_db::BoardRow> {
+                self.0.lock().unwrap().clone()
+            }
+            fn get_board(&self, id: i64) -> Option<pulpit_db::BoardRow> {
+                self.0.lock().unwrap().iter().find(|b| b.id == id).cloned()
+            }
+        }
+        let rows = Rows(StdMutex::new(vec![
+            pulpit_db::BoardRow {
+                id: 1,
+                name: "Stream".into(),
+                width: 6,
+                height: 4,
+                ..Default::default()
+            },
+            pulpit_db::BoardRow {
+                id: 2,
+                width: 3,
+                height: 2,
+                ..Default::default()
+            },
+        ]));
+        assert_eq!(
+            Backend::get_board_names(&rows),
+            HashMap::from([(1, "Stream".to_string()), (2, String::new())])
+        );
+        assert_eq!(Backend::get_board_dims(&rows, 1), Some((6, 4)));
+        assert_eq!(Backend::get_board_dims(&rows, 2), Some((3, 2)));
+        assert_eq!(Backend::get_board_dims(&rows, 9), None);
     }
 
     #[derive(Default)]

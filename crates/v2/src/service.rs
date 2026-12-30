@@ -1,5 +1,6 @@
 //! Axum routes for protocol v2: `/v2/ws`, `/v2/pair`, `/v2/pair-request`, `/assets/:hash`.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -328,14 +329,28 @@ impl V2State {
         generation
     }
 
+    /// Advances the board generation without broadcasting anything, for a
+    /// write made while no session is attached. Nothing is mapped or
+    /// serialized, yet the cached snapshot no longer matches the generation,
+    /// so `boards_snapshot` rebuilds it for the next client instead of
+    /// serving boards from before the write.
+    pub fn invalidate_snapshot(&self) -> u64 {
+        self.generation.bump()
+    }
+
     pub fn tile_set_op(&self, board_id: i64, tile_id: i64) -> Option<pulpit_proto::BoardOp> {
         let row = self.backend.get_button(tile_id)?;
-        let names = crate::boards::board_names(self.backend.as_ref());
+        // Only a title-less board-switch tile looks a board name up.
+        let names = if crate::boards::needs_board_names(&row) {
+            crate::boards::board_names(self.backend.as_ref())
+        } else {
+            HashMap::new()
+        };
         let mut tile = crate::boards::build_tile(&row, &names, &self.assets, &self.engine);
         let (w, h) = self
             .backend
-            .get_board(board_id)
-            .map_or((MAX_BOARD_DIM, MAX_BOARD_DIM), |b| (b.width, b.height));
+            .get_board_dims(board_id)
+            .unwrap_or((MAX_BOARD_DIM, MAX_BOARD_DIM));
         crate::boards::clamp_tile_to_board(&mut tile, w, h);
         Some(pulpit_proto::BoardOp::TileSet {
             board: board_id,
@@ -346,7 +361,7 @@ impl V2State {
     pub fn board_set_op(&self, board_id: i64) -> Option<pulpit_proto::BoardOp> {
         let board = self.backend.get_board(board_id)?;
         let buttons = self.backend.get_buttons_by_board(board_id);
-        let names = crate::boards::board_names(self.backend.as_ref());
+        let names = self.backend.get_board_names();
         Some(pulpit_proto::BoardOp::BoardSet {
             board: crate::boards::build_board(&board, &buttons, &names, &self.assets, &self.engine),
         })
@@ -406,7 +421,12 @@ mod tests {
     struct Mock {
         boards: Mutex<Vec<BoardRow>>,
         buttons: Mutex<Vec<ButtonRow>>,
+        /// `get_boards` calls - the read that carries every board image.
         reads: AtomicUsize,
+        /// `get_board` calls: a full row, image included.
+        board_reads: AtomicUsize,
+        /// `get_board_dims` calls.
+        dims_reads: AtomicUsize,
     }
     impl Backend for Mock {
         fn get_boards(&self) -> Vec<BoardRow> {
@@ -414,12 +434,22 @@ mod tests {
             self.boards.lock().unwrap().clone()
         }
         fn get_board(&self, id: i64) -> Option<BoardRow> {
+            self.board_reads.fetch_add(1, Ordering::Relaxed);
             self.boards
                 .lock()
                 .unwrap()
                 .iter()
                 .find(|b| b.id == id)
                 .cloned()
+        }
+        fn get_board_dims(&self, id: i64) -> Option<(i64, i64)> {
+            self.dims_reads.fetch_add(1, Ordering::Relaxed);
+            self.boards
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| (b.width, b.height))
         }
         fn get_buttons_by_board(&self, bid: i64) -> Vec<ButtonRow> {
             self.buttons
@@ -758,5 +788,85 @@ mod tests {
             sync.boards.iter().map(|b| b.id).collect::<Vec<_>>(),
             vec![1, 2]
         );
+
+        // A write published while nobody is attached only moves the
+        // generation: that alone retires the cached snapshot.
+        backend.boards.lock().unwrap().push(mk_board(3, 2, 2));
+        assert_eq!(st.invalidate_snapshot(), 4);
+        let (fourth, g4) = st.boards_snapshot().await;
+        assert!(g4 == 4 && !Arc::ptr_eq(&third, &fourth));
+        let sync: BoardsSync = serde_json::from_value(fourth.payload.clone().unwrap()).unwrap();
+        assert_eq!(sync.boards.len(), 3);
+    }
+
+    #[test]
+    fn tile_set_op_reads_only_what_the_tile_needs() {
+        let (st, backend, _d) = fixture(Default::default());
+        // (`get_boards`, full-row `get_board`, `get_board_dims`) calls: the
+        // reads that touch `Boards`, whose rows carry the board images.
+        let counts = || {
+            (
+                backend.reads.load(Ordering::Relaxed),
+                backend.board_reads.load(Ordering::Relaxed),
+                backend.dims_reads.load(Ordering::Relaxed),
+            )
+        };
+        let tile_of = |on_board: i64, op: pulpit_proto::BoardOp| match op {
+            pulpit_proto::BoardOp::TileSet { board, tile } => {
+                assert_eq!(board, on_board);
+                *tile
+            }
+            o => panic!("{o:?}"),
+        };
+        let title =
+            |tile: &pulpit_proto::Tile| tile.manifest.style.as_ref().and_then(|s| s.title.clone());
+        let pl = |x, y, w, h| pulpit_proto::Placement { x, y, w, h };
+        let max = MAX_BOARD_DIM as u32;
+
+        // A titled tile: one button, the board's size, and no `Boards` list
+        // read at all.
+        assert_eq!(counts(), (0, 0, 0));
+        let tile = tile_of(1, st.tile_set_op(1, 10).unwrap());
+        assert_eq!((tile.id, tile.placement), (10, pl(0, 0, 1, 1)));
+        assert_eq!(title(&tile).as_deref(), Some("t10"));
+        assert_eq!(counts(), (0, 0, 1), "the size, not the board list");
+        assert!(st.tile_set_op(1, 999).is_none());
+        assert_eq!(counts(), (0, 0, 1), "an unknown tile reads no board");
+
+        // A board-switch tile without a title takes its title from the board
+        // list: exactly one list read, for the names.
+        let mut switch = mk_tile(11, 1, 1, 0, 1, 1);
+        switch.kind = "board".into();
+        switch.title = None;
+        switch.command = Some(r#"{"id":2}"#.into());
+        backend.buttons.lock().unwrap().push(switch.clone());
+        backend.boards.lock().unwrap().push(mk_board(2, 2, 2));
+        let tile = tile_of(1, st.tile_set_op(1, 11).unwrap());
+        assert_eq!(title(&tile).as_deref(), Some("Board 2"));
+        assert_eq!(counts(), (1, 0, 2));
+
+        // Titled switch tiles and title-less ordinary tiles read nothing extra.
+        switch.id = 12;
+        switch.title = Some("Home".into());
+        backend.buttons.lock().unwrap().push(switch);
+        let tile = tile_of(1, st.tile_set_op(1, 12).unwrap());
+        assert_eq!(title(&tile).as_deref(), Some("Home"));
+        let mut plain = mk_tile(13, 1, 0, 0, 1, 1);
+        plain.title = None;
+        backend.buttons.lock().unwrap().push(plain);
+        let tile = tile_of(1, st.tile_set_op(1, 13).unwrap());
+        assert_eq!(title(&tile), None);
+        assert_eq!(counts(), (1, 0, 4));
+
+        // An unknown board clamps against the maximum size, as before.
+        backend
+            .buttons
+            .lock()
+            .unwrap()
+            .push(mk_tile(14, 77, 100, 100, 50, 1));
+        let tile = tile_of(77, st.tile_set_op(77, 14).unwrap());
+        assert_eq!(tile.placement, pl(0, max - 1, max, 1));
+        // Not one op ever loaded a full board row.
+        assert_eq!(counts(), (1, 0, 5));
     }
 }
