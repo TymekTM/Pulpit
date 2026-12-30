@@ -28,6 +28,13 @@ impl pulpit_host::ClientFeed for HeadlessFeed {
     fn emit_status(&self, _payload: &Value) -> bool {
         true
     }
+    fn has_legacy_clients(&self) -> bool {
+        self.hub.try_len().unwrap_or(1) > 0
+    }
+    /// Nothing on a headless server listens for host events.
+    fn has_host_ui(&self) -> bool {
+        false
+    }
 }
 
 fn env_path(var: &str, default: PathBuf) -> PathBuf {
@@ -102,6 +109,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let (discord_push_tx, discord_push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pet_on_exit = pet.clone();
     let backend = Arc::new(
         SqlBackend::new(db)
             .with_extensions(ext_manager.clone())
@@ -179,8 +187,9 @@ async fn main() -> anyhow::Result<()> {
     let aidev_config = env_path("PULPIT_AIDEV_CONFIG", data_dir.join("aidev.json"));
     let season_mode =
         pulpit_season::Mode::from_editor_json(&read_json(data_dir.join("editor.json")));
+    let consumers = || pulpit_host::consumer_reader(state.hub.clone(), Some(v2.hub.clone()), None);
     for rx in [
-        pulpit_sysinfo::spawn_push(),
+        pulpit_sysinfo::spawn_push(consumers()),
         pulpit_aidev::spawn_push(pulpit_host::aidev_paths(aidev_config)),
         tools_rx,
         pet_rx,
@@ -202,7 +211,6 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let consumers = || pulpit_host::consumer_reader(state.hub.clone(), Some(v2.hub.clone()), None);
     match &spotify {
         Some(sp) => tokio::spawn(pulpit_host::spotify::forward_spotify(
             feed.clone(),
@@ -254,6 +262,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(async move {
         wait_for_terminate().await;
+        pet_on_exit.flush();
         tracing::info!("shutdown requested - saying goodbye to v2 tablets");
         v2_hub.shutdown();
         tokio::time::sleep(SHUTDOWN_FLUSH_GRACE).await;

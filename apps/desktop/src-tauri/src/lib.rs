@@ -311,7 +311,7 @@ pub fn run() {
             tauri::RunEvent::ExitRequested {
                 code: None, api, ..
             } => api.prevent_exit(),
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => goodbye_v2(app),
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => say_goodbye(app),
             _ => {}
         });
 }
@@ -364,6 +364,9 @@ impl pulpit_host::ClientFeed for DesktopFeed {
     }
     fn emit_status(&self, payload: &Value) -> bool {
         emit_if_visible(&self.app, "app-status-update", payload)
+    }
+    fn has_legacy_clients(&self) -> bool {
+        self.hub.try_len().unwrap_or(1) > 0
     }
 }
 
@@ -544,8 +547,14 @@ fn setup_core(app: AppHandle) -> DesktopState {
         feed.clone(),
         backend.clone() as Arc<dyn Backend>,
     ));
+    let make_consumers = || {
+        let app_c = app.clone();
+        let extra: Arc<dyn Fn() -> usize + Send + Sync> =
+            Arc::new(move || main_window_visible(&app_c) as usize);
+        pulpit_host::consumer_reader(hub.clone(), v2.as_ref().map(|v| v.hub.clone()), Some(extra))
+    };
     for rx in [
-        pulpit_sysinfo::spawn_push(),
+        pulpit_sysinfo::spawn_push(make_consumers()),
         pulpit_aidev::spawn_push(pulpit_host::aidev_paths(aidev_config.clone())),
         tools_rx,
         pet_rx,
@@ -556,12 +565,6 @@ fn setup_core(app: AppHandle) -> DesktopState {
         spawn(pulpit_host::forward_producer(feed.clone(), rx));
     }
 
-    let make_consumers = || {
-        let app_c = app.clone();
-        let extra: Arc<dyn Fn() -> usize + Send + Sync> =
-            Arc::new(move || main_window_visible(&app_c) as usize);
-        pulpit_host::consumer_reader(hub.clone(), v2.as_ref().map(|v| v.hub.clone()), Some(extra))
-    };
     let assets = v2.as_ref().map(|v2| v2.assets.clone());
     match &spotify {
         Some(sp) => spawn(pulpit_host::spotify::forward_spotify(
@@ -719,10 +722,13 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-fn goodbye_v2(app: &AppHandle) {
+fn say_goodbye(app: &AppHandle) {
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.swap(true, Ordering::Relaxed) {
         return;
+    }
+    if let Some(pet) = app.try_state::<DesktopState>().and_then(|s| s.pet.clone()) {
+        pet.flush();
     }
     let Some(hub) = app
         .try_state::<DesktopState>()
@@ -789,7 +795,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             "quit" => {
-                goodbye_v2(app);
+                say_goodbye(app);
                 app.exit(0);
             }
             _ => {}

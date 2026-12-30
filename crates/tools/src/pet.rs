@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -15,7 +15,10 @@ const STEP_MS: i64 = M;
 const ABSENCE_GAP_MS: i64 = 5 * M;
 const POO_MIN_MS: f64 = 45.0 * M as f64;
 const POO_MAX_MS: f64 = 90.0 * M as f64;
-const PUSH_EVERY_MS: i64 = 15_000;
+/// Longest a drained stat waits for `pet.json`. Gestures and lifecycle events
+/// write at once, so this only bounds what a crash can lose; `catch_up_absence`
+/// replays it from `last_tick` on restart either way.
+const PERSIST_EVERY_MS: i64 = 10 * 60_000;
 
 pub const RATE_FOOD: f64 = 22.0;
 pub const RATE_FUN: f64 = 16.0;
@@ -387,15 +390,62 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Everything a client sees in a snapshot except `ageMs`, which moves with
+/// every tick. Two snapshots with the same look differ only in `ageMs`, so
+/// the second is not worth a push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Look {
+    species: &'static str,
+    phase: &'static str,
+    mood: &'static str,
+    activity: &'static str,
+    poos: u32,
+    sleeping: bool,
+    food: i64,
+    fun: i64,
+    rest: i64,
+    clean: i64,
+    generations: u32,
+}
+
+fn look_of(pet: &Pet, now: i64) -> Look {
+    Look {
+        species: normalize_species(&pet.species),
+        phase: pet.phase(now),
+        mood: pet.mood(),
+        activity: if pet.sleeping { "sleep" } else { "idle" },
+        poos: pet.poos,
+        sleeping: pet.sleeping,
+        food: pet.food.round() as i64,
+        fun: pet.fun.round() as i64,
+        rest: pet.rest.round() as i64,
+        clean: pet.clean.round() as i64,
+        generations: pet.generations,
+    }
+}
+
 struct Inner {
     pet: Pet,
     adoptable: bool,
-    last_push: i64,
-    last_look: (&'static str, &'static str, u32, bool),
+    /// Look last pushed to clients; `None` until the first push primes a fresh lane.
+    last_look: Option<Look>,
+    /// Time of the last write handed to the disk.
+    last_persist: i64,
+    /// Bumped on every simulation step, so the writer can drop out-of-order requests.
+    rev: u64,
 }
+
+/// The last state that reached `pet.json`. It has its own lock: a write in
+/// flight must never hold up readers of `Inner`.
+struct Disk {
+    rev: u64,
+    pet: Pet,
+}
+
 pub struct PetManager {
     store_path: PathBuf,
     inner: Mutex<Inner>,
+    disk: Arc<Mutex<Disk>>,
     change_tx: UnboundedSender<Value>,
 }
 
@@ -416,18 +466,19 @@ impl PetManager {
         let adoptable = restored.is_none();
         let mut pet = restored.unwrap_or_else(|| Pet::egg(now, 1, 0, None, rng));
         step_pet(&mut pet, now, rng);
-        let mgr = Self {
+        write_pet(&store_path, &pet);
+        Self {
             store_path,
             inner: Mutex::new(Inner {
-                pet,
+                pet: pet.clone(),
                 adoptable,
-                last_push: i64::MIN,
-                last_look: ("", "", 0, false),
+                last_look: None,
+                last_persist: now,
+                rev: 0,
             }),
+            disk: Arc::new(Mutex::new(Disk { rev: 0, pet })),
             change_tx,
-        };
-        mgr.persist(&mgr.inner.lock().unwrap().pet);
-        mgr
+        }
     }
     pub fn get(&self) -> Option<Value> {
         Some(self.inner.lock().unwrap().pet.snapshot(now_ms()))
@@ -439,75 +490,138 @@ impl PetManager {
         self.gesture_at(gesture, now_ms(), &mut rand::random::<f64>);
     }
     fn gesture_at(&self, gesture: &str, now: i64, rng: &mut dyn FnMut() -> f64) {
-        let mut inner = self.inner.lock().unwrap();
-        let action = match gesture {
-            "tap" => PetAction::Feed,
-            "double-tap" => PetAction::Play,
-            "long-press" if inner.pet.died_at.is_some() => PetAction::NewEgg,
-            "long-press" => PetAction::Clean,
-            _ => return,
+        let write = {
+            let mut inner = self.inner.lock().unwrap();
+            let action = match gesture {
+                "tap" => PetAction::Feed,
+                "double-tap" => PetAction::Play,
+                "long-press" if inner.pet.died_at.is_some() => PetAction::NewEgg,
+                "long-press" => PetAction::Clean,
+                _ => return,
+            };
+            let evs = step_pet(&mut inner.pet, now, rng);
+            inner.rev += 1;
+            let applied = inner.pet.apply(action, now, rng).is_ok();
+            inner.adoptable &= !applied;
+            // A gesture the pet refuses still counts when catching up to `now`
+            // produced a lifecycle event (it died, it hatched) that must reach clients.
+            (applied || !evs.is_empty()).then(|| self.push_locked(&mut inner, now))
         };
-        step_pet(&mut inner.pet, now, rng);
-        if inner.pet.apply(action, now, rng).is_ok() {
-            inner.adoptable = false;
-            self.push_locked(&mut inner, now);
+        if let Some((pet, rev)) = write {
+            self.persist(pet, rev);
         }
     }
     pub fn adopt(&self, saved: &Value) -> bool {
         self.adopt_at(saved, now_ms(), &mut rand::random::<f64>)
     }
     fn adopt_at(&self, saved: &Value, now: i64, rng: &mut dyn FnMut() -> f64) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(mut pet) = inner.adoptable.then(|| Pet::from_saved(saved)).flatten() else {
-            return false;
+        let (pet, rev) = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(mut pet) = inner.adoptable.then(|| Pet::from_saved(saved)).flatten() else {
+                return false;
+            };
+            pet.catch_up_absence(now, rng);
+            (inner.pet, inner.adoptable, inner.rev) = (pet, false, inner.rev + 1);
+            self.push_locked(&mut inner, now)
         };
-        pet.catch_up_absence(now, rng);
-        (inner.pet, inner.adoptable) = (pet, false);
-        self.push_locked(&mut inner, now);
+        self.persist(pet, rev);
         true
     }
     pub fn tick(&self) {
         self.tick_at(now_ms(), &mut rand::random::<f64>);
     }
+    /// One second of simulation: pure memory work. A push goes out only when
+    /// something visible changed, a write only on a lifecycle event or when
+    /// the periodic flush is due.
     fn tick_at(&self, now: i64, rng: &mut dyn FnMut() -> f64) {
-        let mut inner = self.inner.lock().unwrap();
-        let evs = step_pet(&mut inner.pet, now, rng);
-        let look = look_of(&inner.pet, now);
-        if !evs.is_empty()
-            || look != inner.last_look
-            || now.saturating_sub(inner.last_push) >= PUSH_EVERY_MS
-        {
-            self.push_locked(&mut inner, now);
+        let write = {
+            let mut inner = self.inner.lock().unwrap();
+            let evs = step_pet(&mut inner.pet, now, rng);
+            inner.rev += 1;
+            let look = look_of(&inner.pet, now);
+            if !evs.is_empty() || inner.last_look != Some(look) {
+                inner.last_look = Some(look);
+                let _ = self
+                    .change_tx
+                    .send(json!({ "pet": inner.pet.snapshot(now) }));
+            }
+            let due = now.saturating_sub(inner.last_persist) >= PERSIST_EVERY_MS;
+            (!evs.is_empty() || due).then(|| {
+                inner.last_persist = now;
+                (inner.pet.clone(), inner.rev)
+            })
+        };
+        if let Some((pet, rev)) = write {
+            self.persist(pet, rev);
         }
     }
-    fn push_locked(&self, inner: &mut Inner, now: i64) {
-        (inner.last_push, inner.last_look) = (now, look_of(&inner.pet, now));
-        self.persist(&inner.pet);
+    /// Push the current snapshot - remembering its look so the next tick stays
+    /// silent - and hand out the revision for the caller to persist.
+    fn push_locked(&self, inner: &mut Inner, now: i64) -> (Pet, u64) {
+        inner.last_look = Some(look_of(&inner.pet, now));
+        inner.last_persist = now;
         let _ = self
             .change_tx
             .send(json!({ "pet": inner.pet.snapshot(now) }));
+        (inner.pet.clone(), inner.rev)
     }
-    fn persist(&self, pet: &Pet) {
-        if let Some(p) = self.store_path.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        match serde_json::to_vec_pretty(pet) {
-            Ok(b) => {
-                if let Err(e) = pulpit_db::write_atomic(&self.store_path, &b) {
-                    tracing::warn!("pet.json write failed: {e}");
-                }
+    /// Hand one revision to the disk writer: on the blocking pool when called
+    /// from inside a Tokio runtime, inline otherwise. Callers hold no lock.
+    fn persist(&self, pet: Pet, rev: u64) {
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                let (path, disk) = (self.store_path.clone(), self.disk.clone());
+                drop(rt.spawn_blocking(move || write_if_newer(&path, &disk, &pet, rev)));
             }
-            Err(e) => tracing::warn!("pet state serialization failed: {e}"),
+            Err(_) => write_if_newer(&self.store_path, &self.disk, &pet, rev),
         }
+    }
+    /// Write unsaved state synchronously, for shutdown. A no-op once the disk is current.
+    pub fn flush(&self) {
+        let (pet, rev) = {
+            let inner = self.inner.lock().unwrap();
+            (inner.pet.clone(), inner.rev)
+        };
+        write_if_newer(&self.store_path, &self.disk, &pet, rev);
     }
 }
 
-fn look_of(pet: &Pet, now: i64) -> (&'static str, &'static str, u32, bool) {
-    (pet.phase(now), pet.mood(), pet.poos, pet.sleeping)
+/// Write `pet` unless a newer revision already reached the disk or nothing
+/// persisted changed: `last_tick` alone does not count, the simulation
+/// replays it from the saved stats on restart.
+fn write_if_newer(path: &Path, disk: &Mutex<Disk>, pet: &Pet, rev: u64) {
+    let mut d = disk.lock().unwrap();
+    if rev <= d.rev || same_saved_state(pet, &d.pet) {
+        return;
+    }
+    write_pet(path, pet);
+    (d.rev, d.pet) = (rev, pet.clone());
+}
+
+fn same_saved_state(a: &Pet, b: &Pet) -> bool {
+    let mut a = a.clone();
+    a.last_tick = b.last_tick;
+    a == *b
+}
+
+fn write_pet(path: &Path, pet: &Pet) {
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    match serde_json::to_vec_pretty(pet) {
+        Ok(b) => {
+            if let Err(e) = pulpit_db::write_atomic(path, &b) {
+                tracing::warn!("pet.json write failed: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("pet state serialization failed: {e}"),
+    }
 }
 
 pub type SharedPetManager = Arc<PetManager>;
 
+/// The pet ticks once a second for as long as the app runs, so the loop stays
+/// in memory: it pushes only on visible change and writes only on events.
 pub fn spawn_pet(store_path: PathBuf) -> (Arc<PetManager>, UnboundedReceiver<Value>) {
     let (tx, rx) = unbounded_channel();
     let mgr = Arc::new(PetManager::new(store_path, tx, now_ms()));
@@ -702,12 +816,15 @@ mod tests {
         mgr_g.gesture_at("long-press", now, &mut z);
         assert_eq!(mgr_g.pet().clean, 100.0);
         while rx_g.try_recv().is_ok() {}
-        for s in 1..PUSH_EVERY_MS / 1000 {
+        // No 15 s heartbeat any more: a dozen silent seconds stay silent...
+        for s in 1..15 {
             mgr_g.tick_at(now + s * 1000, &mut z);
         }
         assert!(rx_g.try_recv().is_err());
-        mgr_g.tick_at(now + PUSH_EVERY_MS, &mut z);
-        assert!(rx_g.try_recv().is_ok());
+        // ...until a rounded stat actually moves (food 100 -> 99 after 82 s).
+        mgr_g.tick_at(now + 82_000, &mut z);
+        assert_eq!(rx_g.try_recv().unwrap()["pet"]["food"], 99);
+        assert!(rx_g.try_recv().is_err());
 
         mgr_g.inner.lock().unwrap().pet.died_at = Some(now);
         mgr_g.gesture_at("long-press", now + M, &mut z);
@@ -747,5 +864,173 @@ mod tests {
         assert!(std::fs::read_to_string(&p4)
             .unwrap()
             .contains("\"lastTick\""));
+    }
+
+    /// Every write stamps `lastTick`, so it tells writes from skips.
+    fn disk_tick(path: &Path) -> i64 {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        v["lastTick"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn look_ignores_age_and_nothing_else() {
+        let p = baby();
+        assert_eq!(look_of(&p, T0), look_of(&p, T0 + H));
+        let shown = |p: &Pet| {
+            let mut s = p.snapshot(T0);
+            s.as_object_mut().unwrap().remove("ageMs");
+            s
+        };
+        for q in [
+            Pet {
+                poos: 1,
+                ..p.clone()
+            },
+            Pet {
+                sleeping: true,
+                ..p.clone()
+            },
+            Pet {
+                food: 98.6,
+                ..p.clone()
+            },
+            Pet {
+                fun: 98.6,
+                ..p.clone()
+            },
+            Pet {
+                rest: 98.6,
+                ..p.clone()
+            },
+            Pet {
+                clean: 98.6,
+                ..p.clone()
+            },
+            Pet {
+                generations: 2,
+                ..p.clone()
+            },
+            Pet {
+                died_at: Some(T0),
+                ..p.clone()
+            },
+            Pet {
+                species: "cat".into(),
+                ..p.clone()
+            },
+        ] {
+            assert_ne!(look_of(&q, T0), look_of(&p, T0), "{q:?}");
+            assert_ne!(shown(&q), shown(&p));
+        }
+    }
+
+    #[test]
+    fn ticks_push_and_write_only_when_something_visible_happens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pet.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&baby()).unwrap()).unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let mgr = PetManager::with_rng(path.clone(), tx, T0, &mut z);
+        assert_eq!(disk_tick(&path), T0);
+
+        // A fresh client lane needs one snapshot; after that `ageMs` alone is silent.
+        mgr.tick_at(T0 + 1000, &mut z);
+        assert_eq!(rx.try_recv().unwrap()["pet"]["food"], 100);
+        for s in 2..=81 {
+            mgr.tick_at(T0 + s * 1000, &mut z);
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(disk_tick(&path), T0);
+
+        // A rounded stat ticking down is a push, but not yet a write.
+        mgr.tick_at(T0 + 82_000, &mut z);
+        assert_eq!(rx.try_recv().unwrap()["pet"]["food"], 99);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(disk_tick(&path), T0);
+
+        // Gestures write at once (the pet refuses a meal at 99 food, so: play).
+        mgr.gesture_at("double-tap", T0 + 90_000, &mut z);
+        assert_eq!(rx.try_recv().unwrap()["pet"]["food"], 93);
+        assert_eq!(disk_tick(&path), T0 + 90_000);
+
+        // So do lifecycle events.
+        mgr.inner.lock().unwrap().pet.next_poo_at = T0 + 2 * M;
+        mgr.tick_at(T0 + 3 * M, &mut z);
+        assert_eq!(rx.try_recv().unwrap()["pet"]["poos"], 1);
+        assert_eq!(disk_tick(&path), T0 + 3 * M);
+
+        // Otherwise drained stats reach the disk at most every PERSIST_EVERY_MS.
+        mgr.tick_at(T0 + 3 * M + PERSIST_EVERY_MS - 1000, &mut z);
+        assert_eq!(disk_tick(&path), T0 + 3 * M);
+        mgr.tick_at(T0 + 3 * M + PERSIST_EVERY_MS, &mut z);
+        assert_eq!(disk_tick(&path), T0 + 13 * M);
+
+        // flush() is the synchronous shutdown path: only when something is dirty.
+        mgr.tick_at(T0 + 14 * M, &mut z);
+        assert_eq!(disk_tick(&path), T0 + 13 * M);
+        mgr.flush();
+        assert_eq!(disk_tick(&path), T0 + 14 * M);
+        mgr.flush();
+        assert_eq!(disk_tick(&path), T0 + 14 * M);
+
+        // A dead pet is frozen: no more pushes, and `lastTick` alone never writes.
+        mgr.inner.lock().unwrap().pet.died_at = Some(T0 + 14 * M);
+        while rx.try_recv().is_ok() {}
+        mgr.tick_at(T0 + 15 * M, &mut z);
+        assert_eq!(rx.try_recv().unwrap()["pet"]["stage"], "dead");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(disk_tick(&path), T0 + 14 * M);
+        mgr.flush();
+        assert_eq!(disk_tick(&path), T0 + 15 * M);
+        mgr.tick_at(T0 + 15 * M + PERSIST_EVERY_MS, &mut z);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(disk_tick(&path), T0 + 15 * M);
+    }
+
+    #[tokio::test]
+    async fn inside_a_runtime_the_disk_never_blocks_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pet.json");
+        let (tx, _rx) = unbounded_channel();
+        let mgr = Arc::new(PetManager::with_rng(path.clone(), tx, T0, &mut z));
+        // Another thread holds the disk lock: a write that ran under the caller
+        // would wait on it forever, so the tick below must come straight back.
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (free_tx, free_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let disk = mgr.disk.clone();
+            std::thread::spawn(move || {
+                let g = disk.lock().unwrap();
+                held_tx.send(()).unwrap();
+                free_rx.recv().unwrap();
+                drop(g);
+            })
+        };
+        held_rx.recv().unwrap();
+        let (m, now) = (mgr.clone(), T0 + HATCH_MS);
+        let tick = tokio::task::spawn_blocking(move || m.tick_at(now, &mut z));
+        tokio::time::timeout(Duration::from_secs(5), tick)
+            .await
+            .expect("tick_at waited on the disk")
+            .unwrap();
+        free_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let lands = |want: i64| {
+            let path = path.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while disk_tick(&path) != want {
+                    assert!(tokio::time::Instant::now() < deadline, "write never landed");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        lands(T0 + HATCH_MS).await;
+        // (Play, not Feed: a newly hatched pet is full and refuses a meal.)
+        mgr.gesture_at("double-tap", T0 + HATCH_MS + M, &mut z);
+        lands(T0 + HATCH_MS + M).await;
+        // The newest revision reached the disk, so a shutdown flush has nothing left.
+        let latest = mgr.inner.lock().unwrap().rev;
+        assert_eq!(mgr.disk.lock().unwrap().rev, latest);
     }
 }
