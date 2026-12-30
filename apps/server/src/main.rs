@@ -172,9 +172,11 @@ async fn main() -> anyhow::Result<()> {
         hub: state.hub.clone(),
     });
     tokio::spawn(pulpit_host::forward_ext_events(feed.clone(), ext_events));
+    let consumers = || pulpit_host::consumer_reader(state.hub.clone(), Some(v2.hub.clone()), None);
     tokio::spawn(pulpit_host::speaker_watch(
         feed.clone(),
         state.backend.clone(),
+        consumers(),
     ));
     let aidev_config = env_path("PULPIT_AIDEV_CONFIG", data_dir.join("aidev.json"));
     let season_mode =
@@ -202,7 +204,6 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let consumers = || pulpit_host::consumer_reader(state.hub.clone(), Some(v2.hub.clone()), None);
     match &spotify {
         Some(sp) => tokio::spawn(pulpit_host::spotify::forward_spotify(
             feed.clone(),
