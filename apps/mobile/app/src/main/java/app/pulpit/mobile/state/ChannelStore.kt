@@ -79,8 +79,12 @@ class ChannelStore(private val capacity: Int = V2.SERIES_CAP) {
     /** Copy of every live value, for persistence. */
     fun valueSnapshot(): Map<String, JsonElement> = valueMap.toMap()
 
-    /** Copy of every series, for persistence. */
-    fun seriesSnapshot(): Map<String, List<Double>> = feeds.mapValues { it.value.points() }
+    /**
+     * Copy of every series, for persistence: declared series channels (even while empty, as a
+     * sync may send them) and any feed that holds samples. An empty feed for a scalar channel -
+     * one a non-graph tile asked about - never reaches the cache file.
+     */
+    fun seriesSnapshot(): Map<String, List<Double>> = feeds.filter { (ch, feed) -> feed.size > 0 || ch in seriesChannels }.mapValues { it.value.points() }
 
     /** Applies a full `state.sync`. Every channel absent from [newValues] reads as null afterwards. */
     fun replace(newValues: Map<String, JsonElement>, newSeries: Map<String, List<Double>>) {

@@ -1,5 +1,6 @@
 package app.pulpit.mobile.ui
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -79,9 +80,21 @@ class PetTilesTest {
     }
 
     @Test
-    fun spriteLayersStayTightAndStrokesAreReused() {
-        // The fade layer must cover the 200x200 viewport with a small margin - never the old -400..400 square.
-        assertEquals(Rect(-20f, -20f, 220f, 220f), PetLayerBounds)
+    fun layerBoundsAreLocalToTheGroundPointAndCoverTheSpritesExtremes() {
+        // saveLayer() reads its bounds in the current local space, and every layer is opened inside
+        // xf(100f, 172f): the pet stands on (0, 0) and extends into negative y. A viewport-space
+        // rect such as (-20, -20, 220, 220) clips the body and head, so pin the frame...
+        assertEquals(Rect(-130f, -200f, 130f, 20f), PetLayerBounds)
+        assertTrue(PetLayerBounds.left < 0f && PetLayerBounds.top < 0f && PetLayerBounds.right > 0f && PetLayerBounds.bottom > 0f)
+        // ...and the traced extremes: a 1.5x adult mid play-bounce with part rotations and stroke widths,
+        // plus the unscaled egg and ghost.
+        for ((p, what) in listOf(
+            Offset(0f, -149f) to "egg top", Offset(68f, -58f) to "egg side", Offset(-68f, -58f) to "egg side",
+            Offset(-16f, -135f) to "ghost halo", Offset(-72f, -40f) to "ghost arm", Offset(72f, -40f) to "ghost arm",
+            Offset(117f, -45f) to "cat tail", Offset(-114f, -35f) to "chick wing", Offset(114f, -35f) to "chick wing",
+            Offset(-16f, -186f) to "stink curl", Offset(0f, -184f) to "blob sprout", Offset(-39f, -187f) to "cat ear",
+            Offset(0f, 7f) to "chick foot", Offset(-101f, -60f) to "adult body",
+        )) assertTrue("$what at $p falls outside the layer", PetLayerBounds.contains(p))
         assertTrue("an order of magnitude smaller than the old 800x800 layer", PetLayerBounds.width * PetLayerBounds.height * 10f < 800f * 800f)
 
         val a = RoundStrokes.of(2.6f)

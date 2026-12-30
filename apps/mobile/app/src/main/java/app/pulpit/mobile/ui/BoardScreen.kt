@@ -183,7 +183,10 @@ private fun TileCell(
 ) {
     val ch = t.state?.channel
     val live = ch?.let { vm.channelValue(it).value }; val liveLabel = t.textState?.channel?.let { vm.channelValue(it).value }
-    val feed = ch?.let(vm::channelSeries); val points = if (feed == null) emptyList() else seriesPoints(feed)
+    // Only a graph tile (or one whose state is declared a series) needs the history. Asking for every
+    // stateful tile would allocate a ring buffer per scalar channel and leak empty "[]" lists into the cache.
+    val wantsSeries = t.kind == V2.KIND_GRAPH || t.state?.shape == V2.SHAPE_SERIES
+    val feed = if (wantsSeries) ch?.let(vm::channelSeries) else null; val points = if (feed == null) emptyList() else seriesPoints(feed)
     val meta = rememberMapEntry(channelMeta, ch)
     val status = statusData(t, live); val haptics = LocalHaptics.current
     val active = if (ch != null) isActiveValue(live) else positions[t.id] ?: false

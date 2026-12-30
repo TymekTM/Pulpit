@@ -89,6 +89,18 @@ class ChannelStoreTest {
     }
 
     @Test
+    fun snapshotCarriesSeriesChannelsButNoEmptyScalarFeeds() {
+        val store = ChannelStore()
+        store.seriesChannels = setOf("graph")
+        store.replace(mapOf("a" to num(1.0)), mapOf("graph" to emptyList(), "old" to listOf(5.0)))
+        assertEquals(mapOf("graph" to emptyList<Double>(), "old" to listOf(5.0)), store.seriesSnapshot()) // as the sync sent it
+        store.series("a"); store.series("button") // scalar channels a non-graph tile asked about
+        assertEquals(mapOf("graph" to emptyList<Double>(), "old" to listOf(5.0)), store.seriesSnapshot())
+        store.patch(listOf(change("graph", 1.0), change("a", 2.0), change("button", 3.0)))
+        assertEquals(mapOf("graph" to listOf(1.0), "old" to listOf(5.0)), store.seriesSnapshot())
+    }
+
+    @Test
     fun slotsCreatedLaterReadTheCurrentStateAndClearBlanksEverything() {
         val store = ChannelStore()
         store.replace(mapOf("a" to num(1.0)), mapOf("s" to listOf(1.0)))

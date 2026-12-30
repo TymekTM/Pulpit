@@ -56,7 +56,7 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
 
     private val assetFetches = mutableSetOf<String>()
     private val assetPermits = Semaphore(3)
-    private val bitmapLru = BoundedLru<String, LoadedAsset>(BITMAP_BUDGET_BYTES) { it.bytes }.apply { onEvict = { assetFetches.remove(it) } }
+    private val bitmapLru = BoundedLru<String, LoadedAsset>(BITMAP_BUDGET_BYTES) { it.bytes }
 
     /** Bumped on every (re)connect; tiles key their [ensureAsset] call on it so assets that gave up are retried. */
     private val _assetEpoch = MutableStateFlow(0); val assetEpoch: StateFlow<Int> = _assetEpoch

@@ -176,13 +176,20 @@ private fun DrawScope.xf(
 private val layerPaint = Paint()
 
 /**
- * Offscreen layer bounds for the sprite's alpha fades: the 200x200 viewport plus a 20px
- * margin. Traced through the draw code, nothing lands outside it: the egg top sits at
- * y=22 (y=12 mid pop-in), the tallest creature parts - the adult blob sprout and cat
- * ears, at 1.5x scale and the 1.07 pop-in - reach y≈-1, the ground shadows bottom out at
- * y≈181. The former -400..400 bounds covered 16x the viewport for nothing.
+ * Bounds for the sprite's offscreen alpha layers. `Canvas.saveLayer(bounds, paint)` reads
+ * [bounds] in the *current local* space, and every layer (`enter`, the ghost body, the
+ * face fade) is opened inside `xf(100f, 172f)`: local (0, 0) is the pet's ground point,
+ * not a viewport corner, so the sprite straddles x = 0 and extends into negative y. A
+ * viewport-space rect clips the body and head.
+ *
+ * Traced worst case in that frame for a 1.5x adult mid play-bounce (pose scale 1.07/1.06,
+ * a 7 degree lean, 12 units of lift, with part rotations and stroke widths): the cat tail
+ * reaches |x| = 117 and the chick wing 114; the stink curls, cat ears and blob sprout
+ * bottom out at y = -187; the feet reach y = 7. The unscaled egg (y = -149) and ghost
+ * (y = -135) sit well inside. At 260x220 this is 11x smaller than the former -400..400
+ * square, which was sized for the whole viewport.
  */
-internal val PetLayerBounds = Rect(-20f, -20f, 220f, 220f)
+internal val PetLayerBounds = Rect(-130f, -200f, 130f, 20f)
 
 /**
  * Round-capped strokes keyed by width. The sprite strokes dozens of paths per frame and
