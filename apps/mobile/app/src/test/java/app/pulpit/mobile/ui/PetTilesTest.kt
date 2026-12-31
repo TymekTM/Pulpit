@@ -1,6 +1,9 @@
 package app.pulpit.mobile.ui
 
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.PathParser
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -60,5 +63,44 @@ class PetTilesTest {
         assertFalse(petShowsZzz(PetState(stage = "baby", mood = "sleepy")))
         assertFalse(petShowsZzz(PetState(stage = "egg", activity = "sleep")))
         assertFalse(petShowsZzz(PetState(stage = "dead", activity = "sleep")))
+    }
+
+    @Test
+    fun framePacingSlowsDownOnceThePetSettles() {
+        val lively = 1000L / PET_FPS_ACTIVE; val idle = 1000L / PET_FPS_IDLE
+        assertTrue("idle stays gentle", idle in 40L..60L); assertTrue("active stays fluid", lively in 25L..40L); assertTrue(lively < idle)
+        for (a in listOf("play", "eat", "pet")) assertEquals(a, lively, petFramePeriodMs("baby", a, 10_000))
+        assertEquals(lively, petFramePeriodMs("hatching", "idle", 10_000)) // the egg wobbles fast whatever the activity
+        assertEquals(lively, petFramePeriodMs("hatching", "sleep", 10_000))
+        assertEquals(lively, petFramePeriodMs("adult", "idle", PET_ENTER_MS - 1)) // the pop-in
+        assertEquals(idle, petFramePeriodMs("adult", "idle", PET_ENTER_MS))
+        for ((st, a) in listOf("adult" to "idle", "adult" to "sleep", "baby" to "idle", "egg" to "idle", "dead" to "idle")) {
+            assertEquals("$st/$a", idle, petFramePeriodMs(st, a, 10_000))
+        }
+    }
+
+    @Test
+    fun layerBoundsAreLocalToTheGroundPointAndCoverTheSpritesExtremes() {
+        // saveLayer() reads its bounds in the current local space, and every layer is opened inside
+        // xf(100f, 172f): the pet stands on (0, 0) and extends into negative y. A viewport-space
+        // rect such as (-20, -20, 220, 220) clips the body and head, so pin the frame...
+        assertEquals(Rect(-130f, -200f, 130f, 20f), PetLayerBounds)
+        assertTrue(PetLayerBounds.left < 0f && PetLayerBounds.top < 0f && PetLayerBounds.right > 0f && PetLayerBounds.bottom > 0f)
+        // ...and the traced extremes: a 1.5x adult mid play-bounce with part rotations and stroke widths,
+        // plus the unscaled egg and ghost.
+        for ((p, what) in listOf(
+            Offset(0f, -149f) to "egg top", Offset(68f, -58f) to "egg side", Offset(-68f, -58f) to "egg side",
+            Offset(-16f, -135f) to "ghost halo", Offset(-72f, -40f) to "ghost arm", Offset(72f, -40f) to "ghost arm",
+            Offset(117f, -45f) to "cat tail", Offset(-114f, -35f) to "chick wing", Offset(114f, -35f) to "chick wing",
+            Offset(-16f, -186f) to "stink curl", Offset(0f, -184f) to "blob sprout", Offset(-39f, -187f) to "cat ear",
+            Offset(0f, 7f) to "chick foot", Offset(-101f, -60f) to "adult body",
+        )) assertTrue("$what at $p falls outside the layer", PetLayerBounds.contains(p))
+        assertTrue("an order of magnitude smaller than the old 800x800 layer", PetLayerBounds.width * PetLayerBounds.height * 10f < 800f * 800f)
+
+        val a = RoundStrokes.of(2.6f)
+        assertSame(a, RoundStrokes.of(2.6f)); assertNotSame(a, RoundStrokes.of(1.9f)); assertNotSame(a, RoundStrokes.of(2.6f * 0.85f))
+        for (i in 0 until 64) RoundStrokes.of(i + 0.5f) // grows past its initial table without losing entries
+        assertSame(a, RoundStrokes.of(2.6f)); assertSame(RoundStrokes.of(63.5f), RoundStrokes.of(63.5f))
+        assertTrue(RoundStrokes.of(3f) is Stroke)
     }
 }

@@ -1,6 +1,8 @@
 package app.pulpit.mobile.ui
 
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
@@ -32,5 +34,17 @@ class SeasonTest {
         assertEquals(0.5f, burstProgress(start, start + BURST_MS * 500_000L), 1e-3f)
         assertEquals(1f, burstProgress(start, start + BURST_MS * 2_000_000L), 1e-6f)
         assertEquals(0f, burstProgress(start, start - 5), 1e-6f)
+    }
+
+    @Test
+    fun singleValueLookupMatchesTheMapLookup() {
+        for ((v, expected) in listOf("christmas" to Season.CHRISTMAS, "halloween" to Season.HALLOWEEN, "easter" to Season.EASTER, "valentines" to Season.VALENTINES, "off" to null, "ramadan" to null)) {
+            assertEquals(expected, seasonOf(JsonPrimitive(v)))
+            assertEquals(expected, seasonOf(mapOf(SEASON_CHANNEL to JsonPrimitive(v))))
+        }
+        assertNull(seasonOf(null as JsonElement?))
+        assertNull(seasonOf(JsonNull)); assertNull(seasonOf(JsonPrimitive(true)))
+        assertNull(seasonOf(JsonObject(emptyMap()) as JsonElement)) // a JsonObject is also a Map; force the element overload
+
     }
 }

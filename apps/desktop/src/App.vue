@@ -302,6 +302,8 @@ function onVisibilityChange() {
   const buffered = pendingStatus;
   pendingStatus = {};
   for (const [app, data] of Object.entries(buffered)) applyStatusUpdate({ app, data });
+  // Re-sync the pet snapshot on restore: transitions emitted while hidden were dropped by the backend.
+  api.getPet().then((s) => { if (s) customValues.pet = s; }).catch(() => {});
 }
 
 function applyStatusUpdate(payload) {

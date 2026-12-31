@@ -227,7 +227,11 @@ Everything lives in `~/pulpitApp` (`pulpit_db::data_dir`): `database.db`,
 `settings.json`, `editor.json` (editor settings such as the port, the
 shortcut, the language and the seasonal theme), `aidev.json`,
 `devices.json`, `spotify.json`, `obs.json`, `tools.json`, `extensions/`,
-`assets/`, `logs/`. Environment overrides:
+`assets/`, `logs/`. The database runs in SQLite write-ahead logging, so
+`database.db-wal` and `database.db-shm` sit next to it while the desktop
+runs (the headless server can keep reading while the editor writes); back up
+a live folder with both files, or quit the desktop first. Environment
+overrides:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |

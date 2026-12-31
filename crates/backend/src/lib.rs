@@ -807,6 +807,12 @@ impl Backend for SqlBackend {
             }
         }
     }
+    fn get_board_names(&self) -> HashMap<i64, String> {
+        self.db_or("get_board_names", |db| db.get_board_names())
+    }
+    fn get_board_dims(&self, id: i64) -> Option<(i64, i64)> {
+        self.db_or("get_board_dims", |db| db.get_board_dims(id))
+    }
 
     fn exec_gesture(&self, button: ButtonRow, gesture: &str, sink: &mut dyn EventSink) {
         let cmd = cmd_from(&button);
@@ -1391,6 +1397,24 @@ mod tests {
         assert!(a.import_boards(&[max_b.clone()]).is_ok());
         max_b["height"] = json!(MAX_BOARD_DIM + 1);
         assert!(a.import_boards(&[max_b]).is_err());
+    }
+
+    #[test]
+    fn board_names_and_dims_through_the_backend_trait() {
+        let b = test_backend();
+        let b1 = b.create_board("First", "#2c3e50", 6, 2).unwrap();
+        let b2 = b.create_board("Second", "#2c3e50", 4, 3).unwrap();
+        let mut row = b.get_board(b1).unwrap();
+        row.image = format!("data:image/png;base64,{}", "A".repeat(1 << 20));
+        b.update_board(&row).unwrap();
+        let names = HashMap::from([(b1, "First".to_string()), (b2, "Second".to_string())]);
+        let backend = &b as &dyn Backend;
+        assert_eq!(backend.get_board_names(), names);
+        assert_eq!(
+            (backend.get_board_dims(b1), backend.get_board_dims(b2)),
+            (Some((6, 2)), Some((4, 3)))
+        );
+        assert_eq!(backend.get_board_dims(404), None);
     }
 
     #[test]

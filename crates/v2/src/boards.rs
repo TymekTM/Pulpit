@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use pulpit_db::{BoardRow, ButtonRow, MAX_BOARD_DIM};
-use pulpit_legacy::{Backend, Mapper};
+use pulpit_legacy::{Backend, Mapper, TileMeta};
 use pulpit_proto::{
     background_from_legacy, Board, Interaction, Placement, StateRef, StateShape, Style, Tile,
     WidgetKind, WidgetManifest,
@@ -18,10 +18,11 @@ pub fn build_boards(
     assets: &AssetStore,
     engine: &StateEngine,
 ) -> Vec<Board> {
+    // One `Boards` read: the image blobs it carries are the expensive part.
+    let boards = backend.get_boards();
     let buttons = backend.all_buttons_by_board();
-    let names = board_names(backend);
-    backend
-        .get_boards()
+    let names = boards.iter().map(|b| (b.id, b.name.clone())).collect();
+    boards
         .iter()
         .map(|b| {
             let rows = buttons.get(&b.id).map(Vec::as_slice).unwrap_or(&[]);
@@ -31,11 +32,7 @@ pub fn build_boards(
 }
 
 pub fn board_names(backend: &dyn Backend) -> HashMap<i64, String> {
-    backend
-        .get_boards()
-        .into_iter()
-        .map(|b| (b.id, b.name))
-        .collect()
+    backend.get_board_names()
 }
 
 pub fn build_board(
@@ -104,11 +101,10 @@ pub fn build_tile(
     assets: &AssetStore,
     engine: &StateEngine,
 ) -> Tile {
-    let legacy = Mapper::new().shortcut_payload(row);
+    let meta = Mapper::new().tile_meta(row);
     let mut params = parse_options(row);
-    let (kind, interactions) =
-        widget_kind_for(row, legacy.get("app").and_then(Value::as_str), &params);
-    let state = state_ref(row, &legacy, engine);
+    let (kind, interactions) = widget_kind_for(row, meta.app.as_deref(), &params);
+    let state = state_ref(row, &meta, engine);
     let text_state = text_state_ref(row, engine);
     apply_implicit_params(row, &mut params);
     Tile {
@@ -125,7 +121,7 @@ pub fn build_tile(
             state,
             text_state,
             interactions,
-            style: Some(style(row, &legacy, names)),
+            style: Some(style(row, &meta, names)),
             web_package: None,
             asset_hash: import_opt_img(row.img.as_deref(), assets),
             asset_hash2: import_opt_img(row.img2.as_deref(), assets),
@@ -300,12 +296,8 @@ pub fn gesture_action_override(params: &Value, gesture: &str) -> Option<(String,
     Some((kind.to_string(), command))
 }
 
-fn state_ref(row: &ButtonRow, legacy: &Value, engine: &StateEngine) -> Option<StateRef> {
-    let mut key = legacy
-        .get("extra")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+fn state_ref(row: &ButtonRow, meta: &TileMeta, engine: &StateEngine) -> Option<StateRef> {
+    let mut key = meta.extra.clone();
     if key.is_empty() && row.mode == "status" {
         key = row.kind.clone();
     }
@@ -365,14 +357,14 @@ fn non_zero_u8(v: i64) -> Option<u8> {
     u8::try_from(v).ok().filter(|&n| n != 0)
 }
 
-fn style(row: &ButtonRow, legacy: &Value, names: &HashMap<i64, String>) -> Style {
-    let lstr = |k| non_empty(legacy.get(k).and_then(Value::as_str));
+fn style(row: &ButtonRow, meta: &TileMeta, names: &HashMap<i64, String>) -> Style {
+    let lstr = |s: &str| non_empty(Some(s));
     Style {
-        color: lstr("color"),
-        color2: lstr("color2"),
-        icon: lstr("unicode"),
-        icon2: lstr("unicode2"),
-        icon_family: lstr("prefix"),
+        color: lstr(&meta.color),
+        color2: lstr(&meta.color2),
+        icon: lstr(&meta.unicode),
+        icon2: lstr(&meta.unicode2),
+        icon_family: lstr(&meta.prefix),
         title: tile_title(row, names),
         shape: (row.shape != 0).then(|| row.shape.to_string()),
         border_color: non_empty(row.border_color.as_deref()),
@@ -389,11 +381,17 @@ fn style(row: &ButtonRow, legacy: &Value, names: &HashMap<i64, String>) -> Style
     }
 }
 
+/// Whether `tile_title` consults the board-name map: a board-switch tile
+/// with no title of its own. Callers skip the `Boards` read for every other tile.
+pub fn needs_board_names(row: &ButtonRow) -> bool {
+    row.kind == "board" && non_empty(row.title.as_deref()).is_none()
+}
+
 fn tile_title(row: &ButtonRow, names: &HashMap<i64, String>) -> Option<String> {
     if let Some(title) = non_empty(row.title.as_deref()) {
         return Some(title);
     }
-    if row.kind != "board" {
+    if !needs_board_names(row) {
         return None;
     }
     row.command
