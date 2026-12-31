@@ -123,11 +123,16 @@ impl Session {
 #[derive(Default)]
 pub struct Hub {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    slides: Arc<crate::slides::SlideLanes>,
 }
 
 impl Hub {
     pub fn new() -> Hub {
         Hub::default()
+    }
+
+    pub(crate) fn slides(&self) -> &Arc<crate::slides::SlideLanes> {
+        &self.slides
     }
 
     pub async fn create(&self, backend: Arc<dyn Backend>, is_pro: bool) -> Arc<Session> {

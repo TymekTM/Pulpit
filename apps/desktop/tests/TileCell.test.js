@@ -195,6 +195,8 @@ describe("TileCell interaction & sliders", () => {
     expect(slider({}, { customValues: { "speaker-volume": "0.3" } }).find(".slider-fill").attributes("style")).toContain("height: 30%");
     expect(slider({}, { customValues: { "speaker-volume": 4 } }).find(".slider-fill").attributes("style")).toContain("height: 100%");
     expect(slider({ type: "spotify-volume" }, { customValues: { "spotify-volume": "50", "spotify-volume-level": "0.5" } }).find(".slider-fill").attributes("style")).toContain("height: 50%");
+    expect(slider({ type: "vm-slider-strip", command: JSON.stringify({ number: 2, param: "Gain" }) }, { customValues: { "vm-strip-2-Gain": 0.75 } }).find(".slider-fill").attributes("style")).toContain("height: 75%");
+    expect(slider({ type: "vm-slider-bus", command: JSON.stringify({ number: 0, param: "Gain" }) }, { customValues: { "vm-bus-0-Gain": 0.25 } }).find(".slider-fill").attributes("style")).toContain("height: 25%");
 
     const k = slider({}, { customValues: { "speaker-volume": 0.98 } });
     await tileEl(k).trigger("keydown", { key: "ArrowUp" });

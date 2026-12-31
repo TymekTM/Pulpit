@@ -16,7 +16,7 @@ use crate::session::WsOut;
 pub struct V2Hub {
     sessions: Mutex<HashMap<u64, Arc<V2Session>>>,
     next_id: AtomicU64,
-    slides: Arc<crate::slides::SlideLanes>,
+    slides: Arc<pulpit_legacy::SlideLanes>,
 }
 
 impl V2Hub {
@@ -56,7 +56,7 @@ impl V2Hub {
         self.sessions.lock().expect("v2 hub poisoned").len()
     }
 
-    pub(crate) fn slides(&self) -> &Arc<crate::slides::SlideLanes> {
+    pub(crate) fn slides(&self) -> &Arc<pulpit_legacy::SlideLanes> {
         &self.slides
     }
 

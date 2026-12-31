@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
-  tileIconScale, CATALOG, STATE_BINDINGS, VM_SLIDER_RESET, stateActive,
+  tileIconScale, CATALOG, STATE_BINDINGS, VM_SLIDER_RESET, vmStateKey, stateActive,
   boardDim, clamp, statusProgressAt, mmss, parsePlanWindows, setPlanWindows,
 } from "../src/catalog.js";
 
@@ -102,6 +102,24 @@ describe("stateActive", () => {
     for (const type of ["slobs-scene", "vm-toggle-strip", "discord-toggle-mute", "vmod-voice", "key"]) {
       expect(stateActive({ type, command: "" }, {}, { [type]: "ON", anything: "ON" }, {})).toBeNull();
     }
+
+    // Voicemeeter live toggle & slider keys
+    expect(vmStateKey("vm-toggle-strip", { number: 0, param: "Mute" })).toBe("vm-strip-0-Mute");
+    expect(vmStateKey("vm-toggle-bus", { number: "2", param: "EQ.on" })).toBe("vm-bus-2-EQ.on");
+    expect(vmStateKey("vm-slider-strip", { number: 1, param: "Gain" })).toBe("vm-strip-1-Gain");
+    expect(vmStateKey("vm-slider-bus", { number: 3, param: "Gain" })).toBe("vm-bus-3-Gain");
+    expect(vmStateKey("vm-toggle-strip", { number: -1, param: "Mute" })).toBeNull();
+    expect(vmStateKey("vm-toggle-strip", { number: 0, param: "Mute;x" })).toBeNull();
+    expect(vmStateKey("vm-set-strip", { number: 0, param: "Mute" })).toBeNull();
+    const vmStrip = { type: "vm-toggle-strip", command: JSON.stringify({ number: 0, param: "Mute" }) };
+    const vmBus = { type: "vm-toggle-bus", command: JSON.stringify({ number: 1, param: "Mute" }) };
+    expect([
+      stateActive(vmStrip, { number: 0, param: "Mute" }, { "vm-strip-0-Mute": "ON" }, {}),
+      stateActive(vmStrip, { number: 0, param: "Mute" }, { "vm-strip-0-Mute": "OFF" }, {}),
+      stateActive(vmStrip, { number: 0, param: "Mute" }, {}, {}),
+      stateActive(vmBus, { number: 1, param: "Mute" }, { "vm-bus-1-Mute": true }, {}),
+      stateActive(vmBus, { number: 1, param: "Mute" }, { "vm-bus-1-Mute": false }, {}),
+    ]).toEqual([true, false, null, true, false]);
   });
 });
 

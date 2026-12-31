@@ -1,5 +1,6 @@
 package app.pulpit.mobile.net
 
+import app.pulpit.mobile.proto.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.*
@@ -54,5 +55,30 @@ class NetTest {
         assertEquals(3.5, numericValue(Json.parseToJsonElement("3.5"))!!, 1e-9)
         assertEquals(3.5, numericValue(Json.parseToJsonElement("""{"value":3.5}"""))!!, 1e-9)
         assertNull(numericValue(JsonPrimitive("idle"))); assertNull(numericValue(null))
+    }
+
+    @Test
+    fun directOutFrameMatchesLegacyFrameEncodingAndSocketEnablesNoDelay() {
+        val hello = Hello("pulpit-mobile", "1.0.0", "Tablet", listOf("kinds:toggle"))
+        val expectedHello = PULPIT_JSON.encodeToString(
+            Frame.serializer(),
+            Frame(V2.PROTOCOL, "c0", type = V2.TYPE_HELLO, payload = PULPIT_JSON.encodeToJsonElement(Hello.serializer(), hello)),
+        )
+        assertEquals(expectedHello, encodeOutFrame(PULPIT_JSON, "c0", V2.TYPE_HELLO, Hello.serializer(), hello))
+
+        for (payload in listOf(
+            InteractionPayload(1L, 42L, V2.INT_TAP),
+            InteractionPayload(2L, 7L, V2.INT_SLIDE, InteractionArgs(value = 0.75)),
+        )) {
+            val expected = PULPIT_JSON.encodeToString(
+                Frame.serializer(),
+                Frame(V2.PROTOCOL, "c9", type = V2.TYPE_INTERACTION, payload = PULPIT_JSON.encodeToJsonElement(InteractionPayload.serializer(), payload)),
+            )
+            assertEquals(expected, encodeOutFrame(PULPIT_JSON, "c9", V2.TYPE_INTERACTION, InteractionPayload.serializer(), payload))
+        }
+
+        NoDelaySocketFactory.createSocket().use { sock ->
+            assertTrue("expected TCP_NODELAY enabled", sock.tcpNoDelay)
+        }
     }
 }

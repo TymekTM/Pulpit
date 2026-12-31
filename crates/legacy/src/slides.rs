@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Default)]
-pub(crate) struct SlideLanes {
+pub struct SlideLanes {
     lanes: Mutex<HashMap<i64, Option<Job>>>,
 }
 
 impl SlideLanes {
-    pub(crate) fn submit(self: &Arc<Self>, tile: i64, job: impl FnOnce() + Send + 'static) {
+    pub fn submit(self: &Arc<Self>, tile: i64, job: impl FnOnce() + Send + 'static) {
         let mut lanes = self.lanes.lock().expect("slide lanes poisoned");
         match lanes.entry(tile) {
             Entry::Occupied(mut waiting) => {
@@ -26,6 +26,10 @@ impl SlideLanes {
         drop(lanes);
         let runner = self.clone();
         tokio::task::spawn_blocking(move || runner.run_lane(tile, Box::new(job)));
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.lanes.lock().expect("slide lanes poisoned").is_empty()
     }
 
     fn run_lane(self: &Arc<Self>, tile: i64, mut job: Job) {
@@ -72,7 +76,7 @@ mod tests {
 
     async fn wait_idle(lanes: &SlideLanes) {
         let end = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !lanes.lanes.lock().unwrap().is_empty() {
+        while !lanes.is_idle() {
             assert!(
                 tokio::time::Instant::now() < end,
                 "slide lanes did not drain"

@@ -470,6 +470,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
 
     let (pet, pet_rx) = pulpit_tools::spawn_pet(data_dir.join("pet.json"));
     let (discord_push_tx, discord_push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (vm_push_tx, vm_push_rx) = tokio::sync::mpsc::unbounded_channel();
     let backend = Arc::new(
         SqlBackend::new(db)
             .with_extensions(ext_manager.clone())
@@ -479,6 +480,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
                 Some(discord_push_tx),
             )
             .with_voicemeeter_override(pulpit_vm::load_dll_override(&settings))
+            .with_voicemeeter_push(Some(vm_push_tx))
             .with_spotify(spotify.clone())
             .with_tools(Some(tools.clone()))
             .with_pet(Some(pet.clone()))
@@ -569,12 +571,23 @@ fn setup_core(app: AppHandle) -> DesktopState {
         backend.clone() as Arc<dyn Backend>,
         make_consumers(),
     ));
+    let vm_board_gen: Arc<dyn Fn() -> u64 + Send + Sync> = {
+        let v2_gen = v2.clone();
+        Arc::new(move || v2_gen.as_ref().map_or(0, |s| s.generation.get()))
+    };
+    spawn(pulpit_host::voicemeeter_watch(
+        feed.clone(),
+        backend.clone() as Arc<dyn Backend>,
+        make_consumers(),
+        vm_board_gen,
+    ));
     for rx in [
         pulpit_sysinfo::spawn_push(make_consumers()),
         pulpit_aidev::spawn_push(pulpit_host::aidev_paths(aidev_config.clone())),
         tools_rx,
         pet_rx,
         discord_push_rx,
+        vm_push_rx,
         pulpit_season::spawn_push(season_rx),
         obs_push_rx,
     ] {

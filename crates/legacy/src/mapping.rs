@@ -224,12 +224,42 @@ fn transform_command(kind: &str, command: Option<&str>, props: &Props) -> String
         .unwrap_or_default()
 }
 
+fn vm_state_key(kind: &str, raw: &str) -> Option<String> {
+    let is_bus = match kind {
+        "vm-toggle-strip" | "vm-slider-strip" => false,
+        "vm-toggle-bus" | "vm-slider-bus" => true,
+        _ => return None,
+    };
+    let obj = serde_json::from_str::<Value>(raw).ok()?;
+    let n = obj
+        .get("number")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))?;
+    let param = obj.get("param")?.as_str()?.trim();
+    if !(0..=32).contains(&n)
+        || param.is_empty()
+        || !param
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+    {
+        return None;
+    }
+    Some(format!(
+        "vm-{}-{n}-{param}",
+        if is_bus { "bus" } else { "strip" }
+    ))
+}
+
 fn app_value(kind: &str, command: Option<&str>, cmd: &str, props: &Props) -> Option<String> {
     let custom = (kind == "vol" && cmd == "vol_mute")
         || (kind == "spotify-playback" && command == Some("play"))
         || matches!(
             kind,
-            "tool-timer" | "tool-stopwatch" | "tool-counter" | "pet"
+            "tool-timer"
+                | "tool-stopwatch"
+                | "tool-counter"
+                | "pet"
+                | "vm-toggle-strip"
+                | "vm-toggle-bus"
         );
     if custom {
         Some("custom-value".into())
@@ -263,6 +293,9 @@ fn extra_listener(kind: &str, command: Option<&str>, mode: &str, props: &Props) 
             } else {
                 format!("{kind}_{uid}")
             };
+        }
+        ("vm-toggle-strip" | "vm-toggle-bus" | "vm-slider-strip" | "vm-slider-bus", _) => {
+            return vm_state_key(kind, raw).unwrap_or_default();
         }
         _ => {}
     }

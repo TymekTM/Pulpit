@@ -279,26 +279,32 @@ async fn handle_interaction(state: &Arc<V2State>, session: &Arc<V2Session>, fram
             Ok(p) => p,
             Err(e) => return send_err(session, ack, error_code::BAD_FRAME, &e.to_string()),
         };
-    let (backend, tile, board) = (state.backend.clone(), payload.tile, payload.board);
-    let lookup = tokio::task::spawn_blocking(move || {
-        backend
-            .get_button_meta(tile)
-            .filter(|b| b.board_id == board)
-    })
-    .await;
-    let button = match lookup {
-        Ok(Some(b)) => b,
-        res => {
-            if let Err(e) = res {
+    let (tile, board) = (payload.tile, payload.board);
+    let button = if let Some(cached) = state.backend.try_get_button_meta_cached(tile) {
+        (cached.board_id == board).then_some(cached)
+    } else {
+        let backend = state.backend.clone();
+        match tokio::task::spawn_blocking(move || {
+            backend
+                .get_button_meta(tile)
+                .filter(|b| b.board_id == board)
+        })
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
                 tracing::error!(session = session.id, tile, error = %e, "tile lookup panicked");
+                None
             }
-            return send_err(
-                session,
-                ack,
-                error_code::UNKNOWN_TILE,
-                "no such tile on that board",
-            );
         }
+    };
+    let Some(button) = button else {
+        return send_err(
+            session,
+            ack,
+            error_code::UNKNOWN_TILE,
+            "no such tile on that board",
+        );
     };
     if !crate::boards::allowed_interactions(&button).contains(&payload.interaction) {
         return send_err(

@@ -184,6 +184,113 @@ pub async fn speaker_watch<F: ClientFeed>(
     speaker_watch_every(feed, backend, consumers, SPEAKER_TICK, SPEAKER_IDLE_POLL).await
 }
 
+/// Voicemeeter dirty-flag poll cadence while active consumers and VM tiles exist.
+const VM_POLL_TICK: Duration = Duration::from_millis(75);
+/// Re-check interval while no consumers or no Voicemeeter tiles exist.
+const VM_IDLE_POLL: Duration = Duration::from_millis(500);
+/// Periodic board target refresh when `board_gen()` is static (e.g. headless read-only server).
+const VM_TARGET_REFRESH: Duration = Duration::from_secs(30);
+
+fn collect_vm_targets(backend: &Arc<dyn Backend>) -> Vec<(bool, i64, String, bool)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for buttons in backend.all_buttons_by_board().into_values() {
+        for b in buttons {
+            if let Some(t) = pulpit_vm::parse_vm_target(&b.kind, b.command.as_deref()) {
+                let key = (t.is_bus, t.number, t.param.clone(), t.is_slider);
+                if seen.insert(key.clone()) {
+                    out.push(key);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Voicemeeter live-state watcher: polls `VBVMR_IsParametersDirty()` while at least one
+/// consumer is attached and at least one board has a Voicemeeter toggle or slider tile.
+/// No-op on non-Windows platforms.
+pub async fn voicemeeter_watch<F: ClientFeed>(
+    feed: Arc<F>,
+    backend: Arc<dyn Backend>,
+    consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
+    board_gen: Arc<dyn Fn() -> u64 + Send + Sync + 'static>,
+) {
+    if !pulpit_vm::SUPPORTED {
+        return;
+    }
+    voicemeeter_watch_every(
+        feed,
+        backend,
+        consumers,
+        board_gen,
+        VM_POLL_TICK,
+        VM_IDLE_POLL,
+        VM_TARGET_REFRESH,
+    )
+    .await
+}
+
+async fn voicemeeter_watch_every<F: ClientFeed>(
+    feed: Arc<F>,
+    backend: Arc<dyn Backend>,
+    consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
+    board_gen: Arc<dyn Fn() -> u64 + Send + Sync + 'static>,
+    tick: Duration,
+    idle_poll: Duration,
+    target_refresh: Duration,
+) {
+    let mut gate = ProducerGate::default();
+    let mut last_gen: Option<u64> = None;
+    let mut last_scan: Option<std::time::Instant> = None;
+    let mut targets: Vec<(bool, i64, String, bool)> = Vec::new();
+    let mut force_read = true;
+    let mut was_idle = true;
+
+    loop {
+        if consumers() == 0 {
+            was_idle = true;
+            tokio::time::sleep(idle_poll).await;
+            continue;
+        }
+        let g = board_gen();
+        let stale_scan = last_scan.is_none_or(|t| t.elapsed() >= target_refresh);
+        if last_gen != Some(g) || stale_scan {
+            let b = backend.clone();
+            if let Ok(next) = tokio::task::spawn_blocking(move || collect_vm_targets(&b)).await {
+                if next != targets {
+                    targets = next;
+                    force_read = true;
+                }
+            }
+            last_gen = Some(g);
+            last_scan = Some(std::time::Instant::now());
+        }
+        if was_idle {
+            was_idle = false;
+            force_read = true;
+        }
+        if targets.is_empty() {
+            tokio::time::sleep(idle_poll).await;
+            continue;
+        }
+        let (b, t, force) = (backend.clone(), targets.clone(), force_read);
+        if let Ok(Some(map)) =
+            tokio::task::spawn_blocking(move || b.poll_voicemeeter(&t, force)).await
+        {
+            force_read = false;
+            forward_snapshot(
+                &*feed,
+                StatusApp::CustomValue,
+                &mut gate,
+                &Value::Object(map),
+            )
+            .await;
+        }
+        tokio::time::sleep(tick).await;
+    }
+}
+
 async fn speaker_watch_every<F: ClientFeed>(
     feed: Arc<F>,
     backend: Arc<dyn Backend>,
@@ -610,6 +717,95 @@ mod tests {
         tokio::time::sleep(tick * 2).await;
         assert_eq!(calls.load(Relaxed), stopped);
         assert!(stopped >= 3);
+        watcher.abort();
+    }
+
+    #[tokio::test]
+    async fn voicemeeter_watch_gates_on_consumers_targets_and_board_gen() {
+        type Target = (bool, i64, String, bool);
+        struct FakeVmBackend {
+            buttons: Mutex<Vec<pulpit_db::ButtonRow>>,
+            polls: Mutex<Vec<(Vec<Target>, bool)>>,
+        }
+        impl Backend for FakeVmBackend {
+            fn all_buttons_by_board(
+                &self,
+            ) -> std::collections::HashMap<i64, Vec<pulpit_db::ButtonRow>> {
+                std::collections::HashMap::from([(1, self.buttons.lock().unwrap().clone())])
+            }
+            fn poll_voicemeeter(
+                &self,
+                targets: &[(bool, i64, String, bool)],
+                force_read: bool,
+            ) -> Option<serde_json::Map<String, Value>> {
+                self.polls
+                    .lock()
+                    .unwrap()
+                    .push((targets.to_vec(), force_read));
+                if !force_read {
+                    return None;
+                }
+                let mut map = serde_json::Map::new();
+                map.insert("vm-strip-0-Mute".into(), json!("ON"));
+                Some(map)
+            }
+        }
+
+        let b = Arc::new(FakeVmBackend {
+            buttons: Mutex::new(Vec::new()),
+            polls: Mutex::new(Vec::new()),
+        });
+        let live = Arc::new(AtomicUsize::new(0));
+        let gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let consumers: Arc<dyn Fn() -> usize + Send + Sync> = {
+            let live = live.clone();
+            Arc::new(move || live.load(Relaxed))
+        };
+        let board_gen: Arc<dyn Fn() -> u64 + Send + Sync> = {
+            let gen = gen.clone();
+            Arc::new(move || gen.load(Relaxed))
+        };
+        let feed = FakeFeed::new();
+        let watcher = tokio::spawn(voicemeeter_watch_every(
+            feed.clone(),
+            b.clone(),
+            consumers,
+            board_gen,
+            Duration::from_millis(15),
+            Duration::from_millis(10),
+            Duration::from_secs(60),
+        ));
+
+        // 0 consumers: never polls.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(b.polls.lock().unwrap().is_empty());
+
+        // Consumer attached, but 0 VM tiles: still never polls Voicemeeter.
+        live.store(1, Relaxed);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(b.polls.lock().unwrap().is_empty());
+
+        // Add a VM toggle tile and bump board generation -> immediate force_read poll.
+        b.buttons.lock().unwrap().push(pulpit_db::ButtonRow {
+            id: 1,
+            board_id: 1,
+            kind: "vm-toggle-strip".into(),
+            command: Some(r#"{"number":0,"param":"Mute"}"#.into()),
+            ..Default::default()
+        });
+        gen.store(2, Relaxed);
+
+        let start = Instant::now();
+        while b.polls.lock().unwrap().len() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let polls = b.polls.lock().unwrap().clone();
+        assert_eq!(polls[0].0, vec![(false, 0, "Mute".into(), false)]);
+        assert!(polls[0].1, "first poll must force initial read");
+        assert!(!polls[1].1, "subsequent poll must only read when dirty");
+        assert_eq!(feed.val("ext.vm-strip-0-Mute"), Some(json!("ON")));
+
         watcher.abort();
     }
 

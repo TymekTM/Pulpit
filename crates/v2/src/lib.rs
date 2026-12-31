@@ -10,7 +10,6 @@ pub mod discovery;
 mod hub;
 mod service;
 mod session;
-mod slides;
 mod state;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,14 +53,29 @@ impl Generation {
     }
 }
 
+/// Brief leading-edge coalescing window when idle: lets a synchronous multi-key
+/// producer update land in a single `state.patch` frame while cutting single-tap
+/// feedback latency from ~50-100 ms down to ~5 ms.
+const LEADING_COALESCE: Duration = Duration::from_millis(5);
+
 /// Flushes coalesced state changes as `state.patch` frames. Spawn once
 /// with the patch interval from `V2Config`.
+///
+/// Sleeps with zero wakeups while idle, flushes leading-edge updates after a
+/// brief micro-coalesce (`<= 5 ms`), and rate-limits sustained bursts to at
+/// most one frame per `interval`.
 pub async fn run_flusher(engine: Arc<StateEngine>, hub: Arc<V2Hub>, interval: Duration) {
-    let mut tick = tokio::time::interval(interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await; // interval ticks immediately the first time
+    let mut last_flush: Option<tokio::time::Instant> = None;
     loop {
-        tick.tick().await;
+        engine.wait_dirty().await;
+        let wait = match last_flush {
+            Some(prev) => interval.saturating_sub(prev.elapsed()),
+            None => Duration::ZERO,
+        };
+        let delay = wait.max(interval.min(LEADING_COALESCE));
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let changes = engine.drain_dirty();
         if !changes.is_empty() {
             let frame = Frame::push_typed(
@@ -74,7 +88,9 @@ pub async fn run_flusher(engine: Arc<StateEngine>, hub: Arc<V2Hub>, interval: Du
             // welcome; withhold it and re-arm the channels - the full
             // state.sync queued at welcome covers changes drained in
             // that window, later ones arrive with the next flush.
-            if hub.broadcast_patch_to_welcomed(&frame) {
+            let skipped = hub.broadcast_patch_to_welcomed(&frame);
+            last_flush = Some(tokio::time::Instant::now());
+            if skipped {
                 engine.mark_dirty(changes.iter().map(|c| c.channel.as_str()));
             }
         }
@@ -108,5 +124,58 @@ mod tests {
         assert_eq!(g.get(), 1); // never 0
         assert_eq!(g.bump(), 2);
         assert_eq!(g.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn flusher_leading_edge_coalesces_bursts_and_rate_limits() {
+        use tokio::sync::mpsc;
+
+        let engine = Arc::new(StateEngine::new(16));
+        let hub = Arc::new(V2Hub::new());
+        let (tx, mut rx) = mpsc::channel(16);
+        let session = hub.create(tx);
+        hub.attach(&session);
+        session.set_welcomed();
+
+        let interval = Duration::from_millis(250);
+        let flusher = tokio::spawn(run_flusher(engine.clone(), hub.clone(), interval));
+        // Yield so flusher parks on `wait_dirty()`.
+        tokio::task::yield_now().await;
+
+        // Leading edge after idle: two synchronous writes coalesce into ONE patch in ~5 ms
+        // (far below the 250 ms burst interval).
+        let t0 = tokio::time::Instant::now();
+        engine.set("ext.vm-strip-0-Mute", serde_json::json!("ON"));
+        engine.set("ext.vm-bus-1-Mute", serde_json::json!("OFF"));
+        let msg = tokio::time::timeout(Duration::from_millis(120), rx.recv())
+            .await
+            .expect("leading-edge patch did not arrive promptly")
+            .expect("channel closed");
+        let first_elapsed = t0.elapsed();
+        assert!(
+            first_elapsed < Duration::from_millis(120),
+            "expected leading-edge flush well under 250 ms, got {first_elapsed:?}"
+        );
+        let crate::session::WsOut::Text(raw) = msg else {
+            panic!("expected text frame");
+        };
+        let frame: Frame = serde_json::from_str(&raw).unwrap();
+        let patch: StatePatch = serde_json::from_value(frame.payload.unwrap()).unwrap();
+        assert_eq!(patch.changes.len(), 2);
+
+        // Sustained burst immediately after flush is rate-limited to `interval`.
+        let t1 = tokio::time::Instant::now();
+        engine.set("ext.vm-strip-0-Mute", serde_json::json!("OFF"));
+        let _msg2 = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("rate-limited patch did not arrive")
+            .expect("channel closed");
+        assert!(
+            t1.elapsed() >= Duration::from_millis(180),
+            "burst flush fired too early: {:?}",
+            t1.elapsed()
+        );
+
+        flusher.abort();
     }
 }

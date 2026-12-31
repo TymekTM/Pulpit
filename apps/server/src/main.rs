@@ -109,6 +109,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let (discord_push_tx, discord_push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (vm_push_tx, vm_push_rx) = tokio::sync::mpsc::unbounded_channel();
     let pet_on_exit = pet.clone();
     let backend = Arc::new(
         SqlBackend::new(db)
@@ -119,6 +120,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(discord_push_tx),
             )
             .with_voicemeeter_override(pulpit_vm::load_dll_override(&settings))
+            .with_voicemeeter_push(Some(vm_push_tx))
             .with_spotify(spotify.clone())
             .with_tools(Some(tools.clone()))
             .with_pet(Some(pet))
@@ -186,6 +188,12 @@ async fn main() -> anyhow::Result<()> {
         state.backend.clone(),
         consumers(),
     ));
+    tokio::spawn(pulpit_host::voicemeeter_watch(
+        feed.clone(),
+        state.backend.clone(),
+        consumers(),
+        Arc::new(|| 0),
+    ));
     let aidev_config = env_path("PULPIT_AIDEV_CONFIG", data_dir.join("aidev.json"));
     let season_mode =
         pulpit_season::Mode::from_editor_json(&read_json(data_dir.join("editor.json")));
@@ -197,6 +205,7 @@ async fn main() -> anyhow::Result<()> {
         pulpit_season::spawn_push_fixed(season_mode),
         obs_push_rx,
         discord_push_rx,
+        vm_push_rx,
     ] {
         tokio::spawn(pulpit_host::forward_producer(feed.clone(), rx));
     }

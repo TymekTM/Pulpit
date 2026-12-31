@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onUnmounted, ref, watchEffect } from "vue";
-import { stateActive, VM_SLIDER_RESET, parsePlanWindows, statusProgressAt, mmss, tileIconScale, clamp } from "../catalog";
+import { stateActive, vmStateKey, VM_SLIDER_RESET, parsePlanWindows, statusProgressAt, mmss, tileIconScale, clamp } from "../catalog";
 import { resolveStatusArt, payloadReceivedAt, windowVisible } from "../statusMedia";
 import { t } from "../i18n";
 import ToolTile from "./tiles/ToolTile.vue";
@@ -249,6 +249,7 @@ function sliderKey() {
   if (ty === "spotify-volume") return "spotify-volume-level";
   if (ty === "obs-audio-slider") { const d = cmd.value.device || cmd.value.source; return d ? `obs-audio-slider_${d}` : null; }
   if (ty === "user-volume") { const u = String(cmd.value.user_id ?? "").trim(); return u ? `user-volume_${u}` : null; }
+  if (ty === "vm-slider-strip" || ty === "vm-slider-bus") return vmStateKey(ty, cmd.value);
   return null;
 }
 
