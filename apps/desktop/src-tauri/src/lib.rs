@@ -558,16 +558,17 @@ fn setup_core(app: AppHandle) -> DesktopState {
         hub: hub.clone(),
     });
     spawn(pulpit_host::forward_ext_events(feed.clone(), ext_events));
-    spawn(pulpit_host::speaker_watch(
-        feed.clone(),
-        backend.clone() as Arc<dyn Backend>,
-    ));
     let make_consumers = || {
         let app_c = app.clone();
         let extra: Arc<dyn Fn() -> usize + Send + Sync> =
             Arc::new(move || main_window_visible(&app_c) as usize);
         pulpit_host::consumer_reader(hub.clone(), v2.as_ref().map(|v| v.hub.clone()), Some(extra))
     };
+    spawn(pulpit_host::speaker_watch(
+        feed.clone(),
+        backend.clone() as Arc<dyn Backend>,
+        make_consumers(),
+    ));
     for rx in [
         pulpit_sysinfo::spawn_push(make_consumers()),
         pulpit_aidev::spawn_push(pulpit_host::aidev_paths(aidev_config.clone())),

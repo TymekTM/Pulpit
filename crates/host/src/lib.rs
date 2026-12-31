@@ -163,13 +163,43 @@ async fn speaker_tick<F: ClientFeed>(
     }
 }
 
+/// Speaker poll period while at least one consumer is attached.
+const SPEAKER_TICK: Duration = Duration::from_secs(5);
+/// Default-output-device reads happen every sixth tick (~30 s).
+const SPEAKER_DEVICE_EVERY: u32 = 6;
+/// How often the consumer count is re-checked while nobody is attached.
+const SPEAKER_IDLE_POLL: Duration = Duration::from_millis(500);
+
 /// Speaker watcher: volume/mute every 5 s, default output device every ~30 s.
-pub async fn speaker_watch<F: ClientFeed>(feed: Arc<F>, backend: Arc<dyn Backend>) {
-    let (mut tick, mut gate, mut cycle) = (delay_tick(5), ProducerGate::default(), 0u32);
+///
+/// While `consumers()` is 0 the OS poll (two `pactl` forks on Linux, WASAPI COM on Windows)
+/// is skipped and only the count is re-checked, so a desktop with the window hidden or a
+/// server without clients stops touching the audio stack - and the first client after an
+/// idle stretch is served on the next check instead of after a whole tick.
+pub async fn speaker_watch<F: ClientFeed>(
+    feed: Arc<F>,
+    backend: Arc<dyn Backend>,
+    consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
+) {
+    speaker_watch_every(feed, backend, consumers, SPEAKER_TICK, SPEAKER_IDLE_POLL).await
+}
+
+async fn speaker_watch_every<F: ClientFeed>(
+    feed: Arc<F>,
+    backend: Arc<dyn Backend>,
+    consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
+    tick: Duration,
+    idle_poll: Duration,
+) {
+    let (mut gate, mut cycle) = (ProducerGate::default(), 0u32);
     loop {
-        tick.tick().await;
-        cycle = (cycle + 1) % 6;
+        if consumers() == 0 {
+            tokio::time::sleep(idle_poll).await;
+            continue;
+        }
+        cycle = (cycle + 1) % SPEAKER_DEVICE_EVERY;
         speaker_tick(&*feed, &backend, &mut gate, cycle == 1).await;
+        tokio::time::sleep(tick).await;
     }
 }
 
@@ -282,6 +312,7 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         Mutex,
     };
+    use std::time::Instant;
     use tokio::sync::mpsc::unbounded_channel as chan;
 
     struct FakeFeed {
@@ -526,6 +557,60 @@ mod tests {
             (vec![], vec![], 0)
         );
         assert_eq!(f.val("ext.toggle-microphone"), Some(json!("ON")));
+    }
+
+    #[tokio::test]
+    async fn speaker_watch_skips_polls_without_consumers_and_resumes_promptly() {
+        struct Counting(Arc<AtomicUsize>);
+        impl Backend for Counting {
+            fn speaker_snapshot(&self, _: bool) -> (Option<f32>, Option<bool>, Option<String>) {
+                self.0.fetch_add(1, Relaxed);
+                (Some(50.0), Some(false), None)
+            }
+        }
+        let (calls, live) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let consumers: Arc<dyn Fn() -> usize + Send + Sync> = {
+            let live = live.clone();
+            Arc::new(move || live.load(Relaxed))
+        };
+        let (tick, idle_poll) = (Duration::from_millis(200), Duration::from_millis(5));
+        let watcher = tokio::spawn(speaker_watch_every(
+            FakeFeed::new(),
+            Arc::new(Counting(calls.clone())),
+            consumers,
+            tick,
+            idle_poll,
+        ));
+
+        // Nobody attached: the OS audio stack is never polled, however long the idle stretch.
+        tokio::time::sleep(tick * 2).await;
+        assert_eq!(calls.load(Relaxed), 0);
+
+        // First consumer arrives: served on the next idle check, well before a whole tick.
+        live.store(1, Relaxed);
+        let attached = Instant::now();
+        while calls.load(Relaxed) == 0 {
+            assert!(
+                attached.elapsed() < tick / 2,
+                "no poll within {:?} of attaching",
+                attached.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        // Then it keeps ticking at the normal cadence.
+        let seen = calls.load(Relaxed);
+        tokio::time::sleep(tick * 2 + tick / 2).await;
+        assert!(calls.load(Relaxed) >= seen + 2);
+
+        // Last consumer leaves: once the in-flight tick ends, the polls stop again.
+        live.store(0, Relaxed);
+        tokio::time::sleep(tick * 2).await;
+        let stopped = calls.load(Relaxed);
+        tokio::time::sleep(tick * 2).await;
+        assert_eq!(calls.load(Relaxed), stopped);
+        assert!(stopped >= 3);
+        watcher.abort();
     }
 
     #[tokio::test]

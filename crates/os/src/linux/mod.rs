@@ -14,7 +14,8 @@ pub(crate) mod play;
 pub(crate) mod speaker;
 
 pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(3);
-const WAIT_TICK: Duration = Duration::from_millis(20);
+const WAIT_TICK_MIN: Duration = Duration::from_millis(1);
+const WAIT_TICK_MAX: Duration = Duration::from_millis(20);
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(crate) fn run_tool(
@@ -89,7 +90,7 @@ fn run_tool_inner(
         let _ = pipe.write_all(stdin.unwrap_or_default());
     }
 
-    let deadline = Instant::now() + timeout;
+    let (deadline, mut delay) = (Instant::now() + timeout, WAIT_TICK_MIN);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -114,10 +115,23 @@ fn run_tool_inner(
                 let _ = child.wait();
                 return Err(OsError::Failed(format!("{program} timed out")));
             }
-            Ok(None) => std::thread::sleep(WAIT_TICK),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(wait_tick(&mut delay, remaining));
+            }
             Err(e) => return Err(OsError::Failed(format!("{program}: {e}"))),
         }
     }
+}
+
+/// Sleep between `try_wait` polls of a child, advancing `delay` for the next call: it
+/// starts at 1 ms and doubles up to 20 ms, so a short-lived `pactl` / `busctl` call returns
+/// within a few milliseconds instead of paying a fixed 20 ms tick, while a slow tool still
+/// settles at the old cadence. Never sleeps past `remaining`.
+fn wait_tick(delay: &mut Duration, remaining: Duration) -> Duration {
+    let sleep = (*delay).min(remaining);
+    *delay = (*delay * 2).min(WAIT_TICK_MAX);
+    sleep
 }
 
 fn recv_drained(rx: Option<&mpsc::Receiver<Option<Vec<u8>>>>) -> Vec<u8> {
@@ -213,5 +227,35 @@ mod tests {
         )
         .unwrap();
         assert!(t2.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wait_tick_doubles_from_1ms_to_20ms_and_clamps_to_the_deadline() {
+        let (mut delay, long) = (WAIT_TICK_MIN, Duration::from_secs(1));
+        let cadence: Vec<_> = (0..7).map(|_| wait_tick(&mut delay, long)).collect();
+        assert_eq!(cadence, [1, 2, 4, 8, 16, 20, 20].map(Duration::from_millis));
+
+        let (mut delay, short) = (WAIT_TICK_MIN, Duration::from_micros(500));
+        assert_eq!(
+            (wait_tick(&mut delay, short), wait_tick(&mut delay, short)),
+            (short, short)
+        );
+        assert_eq!(wait_tick(&mut delay, Duration::ZERO), Duration::ZERO);
+        // The cadence keeps growing underneath the clamp, so it is not stuck at 1 ms.
+        assert_eq!(delay, Duration::from_millis(8));
+    }
+
+    #[test]
+    fn short_lived_tools_do_not_pay_the_maximum_tick() {
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            run_tool(NO_SH, "sh", &["-c", "exit 0"], None, TOOL_TIMEOUT).unwrap();
+        }
+        // A fixed 20 ms sleep after the first `try_wait` alone would cost 100 ms here.
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "five trivial tools took {:?}",
+            t0.elapsed()
+        );
     }
 }

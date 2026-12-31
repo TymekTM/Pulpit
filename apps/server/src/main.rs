@@ -180,14 +180,15 @@ async fn main() -> anyhow::Result<()> {
         hub: state.hub.clone(),
     });
     tokio::spawn(pulpit_host::forward_ext_events(feed.clone(), ext_events));
+    let consumers = || pulpit_host::consumer_reader(state.hub.clone(), Some(v2.hub.clone()), None);
     tokio::spawn(pulpit_host::speaker_watch(
         feed.clone(),
         state.backend.clone(),
+        consumers(),
     ));
     let aidev_config = env_path("PULPIT_AIDEV_CONFIG", data_dir.join("aidev.json"));
     let season_mode =
         pulpit_season::Mode::from_editor_json(&read_json(data_dir.join("editor.json")));
-    let consumers = || pulpit_host::consumer_reader(state.hub.clone(), Some(v2.hub.clone()), None);
     for rx in [
         pulpit_sysinfo::spawn_push(consumers()),
         pulpit_aidev::spawn_push(pulpit_host::aidev_paths(aidev_config)),
