@@ -296,10 +296,13 @@ impl Db {
         })
     }
 
-    fn list<R: SqlRow>(&self, tail: &str, p: impl Params) -> Result<Vec<R>> {
-        let mut s = self.conn.prepare_cached(&select_sql::<R>(tail, false))?;
+    fn list_with<R: SqlRow>(&self, tail: &str, p: impl Params, strip: bool) -> Result<Vec<R>> {
+        let mut s = self.conn.prepare_cached(&select_sql::<R>(tail, strip))?;
         let rows = s.query_map(p, R::map)?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+    fn list<R: SqlRow>(&self, tail: &str, p: impl Params) -> Result<Vec<R>> {
+        self.list_with(tail, p, false)
     }
     fn one<R: SqlRow>(&self, tail: &str, p: impl Params, strip: bool) -> Result<Option<R>> {
         let mut s = self.conn.prepare_cached(&select_sql::<R>(tail, strip))?;
@@ -365,6 +368,10 @@ impl Db {
     }
     pub fn get_button_meta(&self, id: i64) -> Result<Option<ButtonRow>> {
         self.one("WHERE id=?1", [id], true)
+    }
+    /// Every button row across all boards without `img`/`img2` blobs.
+    pub fn get_all_buttons_meta(&self) -> Result<Vec<ButtonRow>> {
+        self.list_with("ORDER BY rowid", [], true)
     }
     pub fn insert_board(&self, name: &str, bg: &str, w: i64, h: i64) -> Result<i64> {
         let q = "SELECT COALESCE(MAX(COALESCE(\"order\",0)),-1)+1 FROM Boards";

@@ -32,6 +32,7 @@ describe("api", () => {
     ["setSeason", ["on"], "set_season", { mode: "on" }],
     ["getPet", [], "get_pet", undefined],
     ["adoptPet", [{ created: 1 }], "adopt_pet", { saved: { created: 1 } }],
+    ["getVmState", [], "get_vm_state", undefined],
     ["readImageData", ["C:/a.png"], "read_image_data", { path: "C:/a.png" }],
     ["listKnownInputs", [], "list_known_inputs", undefined],
     ["listLanAddresses", [], "list_lan_addresses", undefined],
@@ -79,7 +80,7 @@ describe("api", () => {
   });
 
   it("covers every method in the table above", () => {
-    expect(Object.keys(api)).toHaveLength(66);
+    expect(Object.keys(api)).toHaveLength(67);
   });
 
   it("passes the command's result through", async () => {

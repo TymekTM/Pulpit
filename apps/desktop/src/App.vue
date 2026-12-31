@@ -282,6 +282,14 @@ function onStatusUpdate(payload) {
   applyStatusUpdate(payload);
 }
 
+function syncVmState() {
+  api.getVmState().then((s) => {
+    if (s && typeof s === "object" && Object.keys(s).length) {
+      applyStatusUpdate({ app: "APP_CUSTOM_VALUE", data: s });
+    }
+  }).catch(() => {});
+}
+
 function onVisibilityChange() {
   hidden = document.hidden;
   document.documentElement.classList.toggle("window-inactive", hidden);
@@ -289,8 +297,10 @@ function onVisibilityChange() {
   const buffered = pendingStatus;
   pendingStatus = {};
   for (const [app, data] of Object.entries(buffered)) applyStatusUpdate({ app, data });
-  // Re-sync the pet snapshot on restore: transitions emitted while hidden were dropped by the backend.
+  // Re-sync pet and Voicemeeter snapshots on restore: transitions emitted while hidden
+  // were dropped by the backend, and unchanged values are replayed on WebView rebuild.
   api.getPet().then((s) => { if (s) customValues.pet = s; }).catch(() => {});
+  syncVmState();
 }
 
 function applyStatusUpdate(payload) {
@@ -547,6 +557,7 @@ onMounted(async () => {
     await listen("change-board", (e) => { touchBoardId.value = e.payload; if (!touchMode.value) currentId.value = e.payload; }),
     await listen("app-status-update", (e) => onStatusUpdate(e.payload)),
   );
+  syncVmState();
   window.addEventListener("mousedown", onGlobalMousedown, true);
   window.addEventListener("keydown", onKeydown, true);
   document.addEventListener("visibilitychange", onVisibilityChange);

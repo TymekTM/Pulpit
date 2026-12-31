@@ -119,6 +119,18 @@ describe("App live state", () => {
     expect(document.documentElement.classList.contains("window-inactive")).toBe(false);
     expect(w.vm.customValues).toEqual({ cpu: 2, ram: 3 });
 
+    // Mount / visibility restore hydrates cached Voicemeeter live state even when unchanged.
+    handle("get_vm_state", () => ({ "vm-strip-0-Mute": "ON", "vm-strip-0-Gain": 0.75 }));
+    const w2 = await mountApp();
+    expect(w2.vm.customValues).toMatchObject({ "vm-strip-0-Mute": "ON", "vm-strip-0-Gain": 0.75 });
+    handle("get_vm_state", () => ({ "vm-strip-0-Mute": "OFF" }));
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await flushPromises();
+    expect(w2.vm.customValues["vm-strip-0-Mute"]).toBe("OFF");
+
     window.dispatchEvent(new Event("blur"));
     expect(document.documentElement.classList.contains("window-inactive")).toBe(false);
 

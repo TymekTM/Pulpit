@@ -20,6 +20,11 @@ const hdr = (header) => ({ header });
 
 export const VM_SLIDER_RESET = 60 / 72; // 0 dB in -60..12
 
+export function vmSliderReset(cmd) {
+  const p = String(cmd?.param || "").trim().toLowerCase();
+  return p === "comp" || p === "gate" ? 0 : VM_SLIDER_RESET;
+}
+
 export const CATALOG = [
   hdr("Pulpit"),
   item("board", "Switch Board", "th", "#2c3e50", { boardSelect: true }),
@@ -204,6 +209,20 @@ export const STATE_BINDINGS = {
   ].map((k) => [k, {}])),
 };
 
+export function vmStateKey(type, cmd) {
+  let kind;
+  if (type === "vm-toggle-strip" || type === "vm-slider-strip") kind = "strip";
+  else if (type === "vm-toggle-bus" || type === "vm-slider-bus") kind = "bus";
+  else return null;
+  if (!cmd || typeof cmd !== "object") return null;
+  const rawNum = cmd.number;
+  if (rawNum === "" || rawNum == null || typeof rawNum === "boolean") return null;
+  const n = Number(rawNum);
+  const param = typeof cmd.param === "string" ? cmd.param.trim() : "";
+  if (!Number.isInteger(n) || n < 0 || n > 32 || !/^[A-Za-z0-9._]+$/.test(param)) return null;
+  return `vm-${kind}-${n}-${param}`;
+}
+
 export function stateActive(tile, cmd, customValues, typeMeta) {
   const binding = STATE_BINDINGS[tile.type];
   let value;
@@ -217,6 +236,10 @@ export function stateActive(tile, cmd, customValues, typeMeta) {
     const uid = String(cmd?.user_id ?? "").trim();
     if (!uid) return null;
     value = customValues[`user-mute_${uid}`];
+  } else if (tile.type === "vm-toggle-strip" || tile.type === "vm-toggle-bus") {
+    const key = vmStateKey(tile.type, cmd);
+    if (!key) return null;
+    value = customValues[key];
   } else if (binding?.watch) {
     value = customValues[binding.watch];
   } else if (typeMeta?.[tile.type]?.mode === "custom-value") {

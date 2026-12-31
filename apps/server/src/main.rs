@@ -31,6 +31,9 @@ impl pulpit_host::ClientFeed for HeadlessFeed {
     fn has_legacy_clients(&self) -> bool {
         self.hub.try_len().unwrap_or(1) > 0
     }
+    fn legacy_connect_count(&self) -> u64 {
+        self.hub.connect_count()
+    }
     /// Nothing on a headless server listens for host events.
     fn has_host_ui(&self) -> bool {
         false
@@ -109,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let (discord_push_tx, discord_push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (vm_push_tx, vm_push_rx) = tokio::sync::mpsc::unbounded_channel();
     let pet_on_exit = pet.clone();
     let backend = Arc::new(
         SqlBackend::new(db)
@@ -119,6 +123,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(discord_push_tx),
             )
             .with_voicemeeter_override(pulpit_vm::load_dll_override(&settings))
+            .with_voicemeeter_push(Some(vm_push_tx))
             .with_spotify(spotify.clone())
             .with_tools(Some(tools.clone()))
             .with_pet(Some(pet))
@@ -185,6 +190,15 @@ async fn main() -> anyhow::Result<()> {
         feed.clone(),
         state.backend.clone(),
         consumers(),
+    ));
+    tokio::spawn(pulpit_host::voicemeeter_watch(
+        feed.clone(),
+        state.backend.clone(),
+        consumers(),
+        Arc::new(|| 0),
+        vm_push_rx,
+        None,
+        true,
     ));
     let aidev_config = env_path("PULPIT_AIDEV_CONFIG", data_dir.join("aidev.json"));
     let season_mode =
@@ -261,6 +275,7 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .tcp_nodelay(true)
     .with_graceful_shutdown(async move {
         wait_for_terminate().await;
         pet_on_exit.flush();

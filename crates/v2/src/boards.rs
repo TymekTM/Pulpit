@@ -143,13 +143,21 @@ pub fn hold_repeat_config(params: &Value) -> Option<(u64, u64)> {
     (d > 0 && i > 0).then_some((d.clamp(50, 60_000), i.clamp(50, 60_000)))
 }
 
-pub fn slider_reset_value(kind: &str, params: &Value) -> Option<f64> {
+pub fn slider_reset_value(kind: &str, command: Option<&str>, params: &Value) -> Option<f64> {
     params
         .get("slider_default")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
         .or(match kind {
-            "vm-slider-strip" | "vm-slider-bus" => Some(60.0 / 72.0),
+            "vm-slider-strip" | "vm-slider-bus" => {
+                let is_zero = command
+                    .and_then(|c| serde_json::from_str::<Value>(c).ok())
+                    .and_then(|v| v.get("param")?.as_str().map(str::to_string))
+                    .is_some_and(|p| {
+                        p.eq_ignore_ascii_case("Comp") || p.eq_ignore_ascii_case("Gate")
+                    });
+                Some(if is_zero { 0.0 } else { 60.0 / 72.0 })
+            }
             "spotify-volume" | "user-volume" => Some(0.5),
             _ => None,
         })
@@ -221,7 +229,7 @@ fn widget_kind_for(
                 WidgetKind::Knob
             };
             let mut ix = vec![Interaction::Slide];
-            if slider_reset_value(&row.kind, params).is_some() {
+            if slider_reset_value(&row.kind, row.command.as_deref(), params).is_some() {
                 ix.push(Interaction::DoubleTap);
             }
             (base, ix)
@@ -478,7 +486,7 @@ mod tests {
         assert_eq!(allowed_interactions(&sl), vec![Slide]);
 
         assert_eq!(
-            slider_reset_value("speaker-volume", &json!({"slider_default": 0.4})),
+            slider_reset_value("speaker-volume", None, &json!({"slider_default": 0.4})),
             Some(0.4)
         );
         for junk in [
@@ -487,19 +495,58 @@ mod tests {
             json!({"slider_default": "x"}),
             json!({}),
         ] {
-            assert_eq!(slider_reset_value("spotify-volume", &junk), Some(0.5));
+            assert_eq!(slider_reset_value("spotify-volume", None, &junk), Some(0.5));
         }
         assert!(
-            (slider_reset_value("vm-slider-strip", &Value::Null).unwrap() - 60.0 / 72.0).abs()
+            (slider_reset_value("vm-slider-strip", None, &Value::Null).unwrap() - 60.0 / 72.0)
+                .abs()
                 < 1e-9
         );
         assert_eq!(
-            slider_reset_value("vm-slider-bus", &Value::Null),
+            slider_reset_value(
+                "vm-slider-strip",
+                Some(r#"{"number":0,"param":"Gain"}"#),
+                &Value::Null
+            ),
             Some(60.0 / 72.0)
         );
-        assert_eq!(slider_reset_value("user-volume", &Value::Null), Some(0.5));
-        assert_eq!(slider_reset_value("speaker-volume", &Value::Null), None);
-        assert_eq!(slider_reset_value("media-seek", &Value::Null), None);
+        assert_eq!(
+            slider_reset_value(
+                "vm-slider-strip",
+                Some(r#"{"number":0,"param":"Comp"}"#),
+                &Value::Null
+            ),
+            Some(0.0)
+        );
+        assert_eq!(
+            slider_reset_value(
+                "vm-slider-strip",
+                Some(r#"{"number":0,"param":"Gate"}"#),
+                &Value::Null
+            ),
+            Some(0.0)
+        );
+        assert_eq!(
+            slider_reset_value(
+                "vm-slider-strip",
+                Some(r#"{"number":0,"param":"Comp"}"#),
+                &json!({"slider_default": 0.3})
+            ),
+            Some(0.3)
+        );
+        assert_eq!(
+            slider_reset_value("vm-slider-bus", None, &Value::Null),
+            Some(60.0 / 72.0)
+        );
+        assert_eq!(
+            slider_reset_value("user-volume", None, &Value::Null),
+            Some(0.5)
+        );
+        assert_eq!(
+            slider_reset_value("speaker-volume", None, &Value::Null),
+            None
+        );
+        assert_eq!(slider_reset_value("media-seek", None, &Value::Null), None);
 
         assert_eq!(
             allowed_interactions(&row("vm-slider-strip", "slider", None)),

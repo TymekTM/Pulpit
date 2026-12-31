@@ -33,11 +33,33 @@ pub trait Backend: Send + Sync + 'static {
             .map(|b| (b.id, self.get_buttons_by_board(b.id)))
             .collect()
     }
+    /// Every button across all boards without base64 image blobs, for lightweight
+    /// background target scans (e.g. Voicemeeter live-state watcher).
+    fn all_buttons_meta(&self) -> Vec<pulpit_db::ButtonRow> {
+        self.all_buttons_by_board()
+            .into_values()
+            .flatten()
+            .collect()
+    }
     fn get_button(&self, _id: i64) -> Option<pulpit_db::ButtonRow> {
         None
     }
     fn get_button_meta(&self, id: i64) -> Option<pulpit_db::ButtonRow> {
         self.get_button(id)
+    }
+    /// Non-blocking in-memory fast path for `get_button_meta` when the backend
+    /// caches button rows. Callers fall back to `spawn_blocking(|| get_button_meta(id))`
+    /// on `None`.
+    fn try_get_button_meta_cached(&self, _id: i64) -> Option<pulpit_db::ButtonRow> {
+        None
+    }
+    /// Poll Voicemeeter live state for `(is_bus, number, param, is_slider)` targets.
+    fn poll_voicemeeter(
+        &self,
+        _targets: &[(bool, i64, String, bool)],
+        _force_read: bool,
+    ) -> Option<serde_json::Map<String, Value>> {
+        None
     }
     /// Board names by id, without anything else `get_boards` carries (the
     /// image blobs first of all).
@@ -204,6 +226,9 @@ fn arg_id(arg: &Value) -> Option<i64> {
 
 async fn lookup_btn(state: &Arc<AppState>, args: &[Value]) -> Option<(i64, pulpit_db::ButtonRow)> {
     let id = arg_id(args.first()?)?;
+    if let Some(btn) = state.backend.try_get_button_meta_cached(id) {
+        return Some((id, btn));
+    }
     let b = state.backend.clone();
     let btn = tokio::task::spawn_blocking(move || b.get_button_meta(id))
         .await
@@ -290,12 +315,12 @@ async fn handle_event(state: &Arc<AppState>, session: &Arc<Session>, name: &str,
             });
         }
         "exec_slider" => {
-            let Some((_, btn)) = lookup_btn(state, &args).await else {
+            let Some((id, btn)) = lookup_btn(state, &args).await else {
                 return;
             };
             let val = args[0].get("value").and_then(Value::as_f64).unwrap_or(0.0);
             let b = state.backend.clone();
-            let _ = tokio::task::spawn_blocking(move || b.slider(btn, val)).await;
+            state.hub.slides().submit(id, move || b.slider(btn, val));
         }
         "client_capabilities" => {
             let caps = args.first().map(ToString::to_string).unwrap_or_default();
@@ -630,6 +655,12 @@ mod tests {
             r#"42["exec_slider",{}]"#,
         ] {
             handle_packet(&st, &s, p).await;
+            for _ in 0..400 {
+                if st.hub.slides().is_idle() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
         }
         assert_eq!(*rec.sliders.lock().unwrap(), [(10, 0.75), (10, 0.0)]);
     }

@@ -51,6 +51,7 @@ struct DesktopState {
     #[allow(dead_code)]
     tools: Option<Arc<pulpit_tools::ToolManager>>,
     pet: Option<Arc<pulpit_tools::PetManager>>,
+    vm_cache: pulpit_host::VmStateCache,
     season: tokio::sync::watch::Sender<pulpit_season::Mode>,
 }
 
@@ -276,6 +277,7 @@ pub fn run() {
             set_season,
             get_pet,
             adopt_pet,
+            get_vm_state,
             get_autostart,
             set_autostart,
             read_image_data,
@@ -383,6 +385,9 @@ impl pulpit_host::ClientFeed for DesktopFeed {
     fn has_legacy_clients(&self) -> bool {
         self.hub.try_len().unwrap_or(1) > 0
     }
+    fn legacy_connect_count(&self) -> u64 {
+        self.hub.connect_count()
+    }
 }
 
 fn setup_core(app: AppHandle) -> DesktopState {
@@ -424,6 +429,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
                 spotify_playlists: Mutex::new(None),
                 tools: None,
                 pet: None,
+                vm_cache: Arc::new(Mutex::new(serde_json::Map::new())),
                 season,
             };
         }
@@ -470,6 +476,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
 
     let (pet, pet_rx) = pulpit_tools::spawn_pet(data_dir.join("pet.json"));
     let (discord_push_tx, discord_push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (vm_push_tx, vm_push_rx) = tokio::sync::mpsc::unbounded_channel();
     let backend = Arc::new(
         SqlBackend::new(db)
             .with_extensions(ext_manager.clone())
@@ -479,6 +486,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
                 Some(discord_push_tx),
             )
             .with_voicemeeter_override(pulpit_vm::load_dll_override(&settings))
+            .with_voicemeeter_push(Some(vm_push_tx))
             .with_spotify(spotify.clone())
             .with_tools(Some(tools.clone()))
             .with_pet(Some(pet.clone()))
@@ -569,6 +577,20 @@ fn setup_core(app: AppHandle) -> DesktopState {
         backend.clone() as Arc<dyn Backend>,
         make_consumers(),
     ));
+    let vm_board_gen: Arc<dyn Fn() -> u64 + Send + Sync> = {
+        let v2_gen = v2.clone();
+        Arc::new(move || v2_gen.as_ref().map_or(0, |s| s.generation.get()))
+    };
+    let vm_cache: pulpit_host::VmStateCache = Arc::new(Mutex::new(serde_json::Map::new()));
+    spawn(pulpit_host::voicemeeter_watch(
+        feed.clone(),
+        backend.clone() as Arc<dyn Backend>,
+        make_consumers(),
+        vm_board_gen,
+        vm_push_rx,
+        Some(vm_cache.clone()),
+        v2.is_none(),
+    ));
     for rx in [
         pulpit_sysinfo::spawn_push(make_consumers()),
         pulpit_aidev::spawn_push(pulpit_host::aidev_paths(aidev_config.clone())),
@@ -636,6 +658,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
             listener,
             app_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .tcp_nodelay(true)
         .await
         {
             tracing::error!("legacy server stopped: {e}");
@@ -674,6 +697,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
         spotify_playlists: Mutex::new(None),
         tools: Some(tools),
         pet: Some(pet),
+        vm_cache,
         season,
     }
 }
@@ -2226,6 +2250,15 @@ fn adopt_pet(state: State<'_, DesktopState>, saved: Value) -> bool {
 }
 
 #[tauri::command]
+fn get_vm_state(state: State<'_, DesktopState>) -> serde_json::Map<String, Value> {
+    state
+        .vm_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+#[tauri::command]
 fn get_season(state: State<'_, DesktopState>) -> Value {
     let mode = *state.season.borrow();
     json!({ "mode": mode.as_str(), "season": pulpit_season::resolve(mode, pulpit_season::today()).wire_name() })
@@ -3180,6 +3213,7 @@ mod tests {
             spotify_playlists: Mutex::new(None),
             tools: None,
             pet: None,
+            vm_cache: Arc::new(Mutex::new(serde_json::Map::new())),
             season: tokio::sync::watch::channel(pulpit_season::Mode::from_editor_json(
                 &Value::Null,
             ))

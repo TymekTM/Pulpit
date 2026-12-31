@@ -27,6 +27,7 @@ pub struct SqlBackend {
     input: Mutex<Option<Box<dyn pulpit_actions::Input + Send>>>,
     extensions: Option<Arc<ExtManager>>,
     voicemeeter: Mutex<VoicemeeterState>,
+    vm_push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     discord: Mutex<Option<DiscordConfig>>,
     discord_settings_path: Option<PathBuf>,
     discord_settings_mtime: Mutex<Option<SystemTime>>,
@@ -57,6 +58,7 @@ impl SqlBackend {
             input: Mutex::new(None),
             extensions: None,
             voicemeeter: Mutex::new(VoicemeeterState::new()),
+            vm_push: None,
             discord: Mutex::new(None),
             discord_settings_path: None,
             discord_settings_mtime: Mutex::new(None),
@@ -112,6 +114,13 @@ impl SqlBackend {
             .lock()
             .unwrap()
             .set_override_path(override_path);
+        self
+    }
+    pub fn with_voicemeeter_push(
+        mut self,
+        push: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    ) -> Self {
+        self.vm_push = push;
         self
     }
     pub fn with_spotify(mut self, spotify: Option<pulpit_spotify::Spotify>) -> Self {
@@ -318,8 +327,10 @@ impl SqlBackend {
     }
 
     pub fn exec_tap(&self, button: ButtonRow, sink: &mut dyn EventSink) {
-        self.exec(button.clone(), true, sink);
-        std::thread::sleep(Duration::from_millis(50));
+        if button.kind == "key" {
+            self.exec(button.clone(), true, sink);
+            std::thread::sleep(Duration::from_millis(50));
+        }
         self.exec(button, false, sink);
     }
 
@@ -372,7 +383,7 @@ impl SqlBackend {
             }
             _ if pulpit_tools::is_tool_action(k) || pulpit_tools::is_pet_action(k) => true,
             _ => {
-                self.exec_voicemeeter(cmd, None)
+                self.exec_voicemeeter(cmd, None, Some(sink))
                     || self.exec_discord(cmd, sink)
                     || self.exec_spotify(cmd, None)
                     || self.exec_obs(cmd, None)
@@ -520,18 +531,35 @@ impl SqlBackend {
         args
     }
 
-    fn exec_voicemeeter(&self, cmd: &Command, slider_value: Option<f64>) -> bool {
+    fn exec_voicemeeter(
+        &self,
+        cmd: &Command,
+        slider_value: Option<f64>,
+        sink: Option<&mut dyn EventSink>,
+    ) -> bool {
         if !pulpit_vm::is_vm_action(&cmd.kind) {
             return false;
         }
         self.maybe_reload_hot_settings();
-        if let Err(e) = self
+        match self
             .voicemeeter
             .lock()
             .unwrap()
             .execute(&cmd.kind, &Self::args_with_slider(cmd, slider_value))
         {
-            tracing::warn!(kind = %cmd.kind, error = %e, "voicemeeter action failed");
+            Ok(Some((key, val))) => {
+                if let Some(tx) = &self.vm_push {
+                    // Route through the unified `voicemeeter_watch` ProducerGate so v2,
+                    // legacy, and desktop touch mode share one gate with zero double pushes.
+                    let _ = tx.send(json!({ key: val }));
+                } else if let Some(s) = sink {
+                    if let Some(text) = val.as_str() {
+                        s.app_value(&key, text);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(kind = %cmd.kind, error = %e, "voicemeeter action failed"),
         }
         true
     }
@@ -788,8 +816,37 @@ impl Backend for SqlBackend {
     fn all_buttons_by_board(&self) -> HashMap<i64, Vec<ButtonRow>> {
         self.db_or("get_buttons_grouped", |db| db.get_buttons_grouped())
     }
+    fn all_buttons_meta(&self) -> Vec<ButtonRow> {
+        self.db_or("get_all_buttons_meta", |db| db.get_all_buttons_meta())
+    }
     fn get_button(&self, id: i64) -> Option<ButtonRow> {
         self.db_or("get_button", |db| db.get_button(id))
+    }
+    fn try_get_button_meta_cached(&self, id: i64) -> Option<ButtonRow> {
+        if !self.cache_button_meta {
+            return None;
+        }
+        self.button_meta_cache.read().unwrap().get(&id).cloned()
+    }
+    fn poll_voicemeeter(
+        &self,
+        targets: &[(bool, i64, String, bool)],
+        force_read: bool,
+    ) -> Option<serde_json::Map<String, Value>> {
+        self.maybe_reload_hot_settings();
+        let parsed: Vec<pulpit_vm::VmTarget> = targets
+            .iter()
+            .map(|(is_bus, number, param, is_slider)| pulpit_vm::VmTarget {
+                is_bus: *is_bus,
+                number: *number,
+                param: param.clone(),
+                is_slider: *is_slider,
+            })
+            .collect();
+        self.voicemeeter
+            .lock()
+            .unwrap()
+            .poll_changes(&parsed, force_read)
     }
     fn get_button_meta(&self, id: i64) -> Option<ButtonRow> {
         if !self.cache_button_meta {
@@ -883,7 +940,7 @@ impl Backend for SqlBackend {
                     true
                 }
                 _ => {
-                    self.exec_voicemeeter(&cmd, Some(value))
+                    self.exec_voicemeeter(&cmd, Some(value), None)
                         || self.exec_spotify(&cmd, Some(value))
                         || self.exec_obs(&cmd, Some(value))
                         || self.exec_media(&cmd, Some(value))
