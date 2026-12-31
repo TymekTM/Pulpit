@@ -38,8 +38,10 @@ enum class Season(
     companion object { fun fromWire(name: String) = entries.firstOrNull { it.wire == name } }
 }
 
-fun seasonOf(values: Map<String, JsonElement>) =
-    (values[SEASON_CHANNEL] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(Season::fromWire)
+fun seasonOf(values: Map<String, JsonElement>) = seasonOf(values[SEASON_CHANNEL])
+
+/** Season from the season channel's live value; lets a screen observe that one channel instead of the whole value map. */
+fun seasonOf(value: JsonElement?) = (value as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(Season::fromWire)
 
 internal data class Flake(
     val x: Float, val phase: Float, val speed: Float, val radiusDp: Float,

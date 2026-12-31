@@ -328,24 +328,50 @@ pub(crate) fn prune_names_cache(cache: &mut HashMap<String, String>, present: &[
     cache.retain(|name, _| present.contains(name));
 }
 
-/// Cover art memo keyed by `mpris:artUrl`: the disk read in [`load_art`] and the SHA-256 in
-/// [`art_digest`] run only when the URL changes, not on every poll tick.
+/// Cover art memo keyed by `(mpris:artUrl, file mtime, file len)`: the disk read in
+/// [`load_art`] and the SHA-256 in [`art_digest`] run only when the URL or file metadata
+/// changes. Failed reads (`None`) are never cached, so a cover file written a moment after
+/// the player announces its URL appears on the next poll.
 #[derive(Default)]
 struct ArtMemo {
-    url: Option<String>,
+    key: Option<(String, Option<std::time::SystemTime>, u64)>,
     art: Option<(Vec<u8>, &'static str)>,
     digest: Option<String>,
 }
 
+fn art_file_stamp(url: &str) -> Option<(Option<std::time::SystemTime>, u64)> {
+    let path = percent_decode(url.strip_prefix("file://")?);
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
 impl ArtMemo {
-    /// `(art, digest)` for `url`, re-reading and re-hashing only when `url` differs from the
-    /// previous call (including becoming `None`).
+    /// `(art, digest)` for `url`, re-reading and re-hashing only when the URL or its
+    /// underlying file stamp changed (or the previous read returned `None`).
     fn get(&mut self, url: Option<&str>) -> (Option<&(Vec<u8>, &'static str)>, Option<&str>) {
-        if self.url.as_deref() != url {
-            let art = load_art(url);
-            self.digest = art.as_ref().map(|(b, _)| art_digest(b));
-            self.url = url.map(str::to_string);
-            self.art = art;
+        let Some(u) = url else {
+            *self = Self::default();
+            return (None, None);
+        };
+        let Some((mtime, len)) = art_file_stamp(u) else {
+            *self = Self::default();
+            return (None, None);
+        };
+        let hit = self
+            .key
+            .as_ref()
+            .is_some_and(|(cu, cm, cl)| cu == u && *cm == mtime && *cl == len);
+        if !hit || self.art.is_none() {
+            match load_art(Some(u)) {
+                Some(art) => {
+                    self.digest = Some(art_digest(&art.0));
+                    self.art = Some(art);
+                    self.key = Some((u.to_string(), mtime, len));
+                }
+                None => {
+                    *self = Self::default();
+                }
+            }
         }
         (self.art.as_ref(), self.digest.as_deref())
     }
@@ -605,21 +631,32 @@ mod tests {
     }
 
     #[test]
-    fn art_memo_rereads_only_when_the_url_changes() {
+    fn art_memo_rereads_on_url_or_file_change_and_never_caches_none() {
         let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
-        let (pa, pb) = (
+        let (a, b, late) = (
+            dir.path().join("a.png"),
+            dir.path().join("b.png"),
+            dir.path().join("late.png"),
+        );
+        let (pa, pb, pa2) = (
             b"\x89PNG\r\n\x1a\nAAAA".to_vec(),
             b"\x89PNG\r\n\x1a\nBBBB".to_vec(),
+            b"\x89PNG\r\n\x1a\nUPDATED-COVER".to_vec(),
         );
         std::fs::write(&a, &pa).unwrap();
         std::fs::write(&b, &pb).unwrap();
-        let (ua, ub) = (
+        let (ua, ub, ulate) = (
             format!("file://{}", a.display()),
             format!("file://{}", b.display()),
+            format!("file://{}", late.display()),
         );
         let mut memo = ArtMemo::default();
         assert_eq!(memo.get(None), (None, None));
+
+        // Missing file returns None and is NOT cached: creating it afterwards loads immediately.
+        assert_eq!(memo.get(Some(&ulate)), (None, None));
+        std::fs::write(&late, &pa).unwrap();
+        assert_eq!(memo.get(Some(&ulate)).0.unwrap().0, pa);
 
         let (art, digest) = memo.get(Some(&ua));
         assert_eq!(
@@ -629,21 +666,24 @@ mod tests {
         let digest = digest.unwrap().to_string();
         assert_eq!(digest, art_digest(&pa));
 
-        // Same URL after the file vanished from disk: still served from memory, so the
-        // poll loop did not touch the file system or the hash again.
-        std::fs::remove_file(&a).unwrap();
+        // Unchanged URL + stamp hits memo.
         let (art, again) = memo.get(Some(&ua));
         assert_eq!(
             (art.unwrap().0.as_slice(), again),
             (pa.as_slice(), Some(digest.as_str()))
         );
 
-        // A different URL loads that file; clearing the URL drops everything, and going
-        // back to the deleted one now really re-reads and finds nothing.
-        assert_eq!(memo.get(Some(&ub)).0.unwrap().0, pb);
-        assert_eq!(memo.get(None), (None, None));
+        // Player overwrites the same path with a new cover: stamp changes, so memo reloads.
+        std::fs::write(&a, &pa2).unwrap();
+        let (art, d2) = memo.get(Some(&ua));
+        assert_eq!(art.unwrap().0, pa2);
+        assert_eq!(d2, Some(art_digest(&pa2).as_str()));
+
+        // Deleting the file clears memo cleanly; switching URLs works as expected.
+        std::fs::remove_file(&a).unwrap();
         assert_eq!(memo.get(Some(&ua)), (None, None));
         assert_eq!(memo.get(Some(&ub)).0.unwrap().0, pb);
+        assert_eq!(memo.get(None), (None, None));
     }
 
     #[test]

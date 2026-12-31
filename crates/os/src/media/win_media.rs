@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use windows::core::{PCWSTR, PWSTR};
@@ -437,7 +437,11 @@ pub(crate) fn spawn_push(
     consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
 ) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let (waker, props_evt) = (global_waker(), Arc::new(AtomicBool::new(false)));
+    let (waker, props_evt, sessions_evt) = (
+        global_waker(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
 
     std::thread::Builder::new()
         .name("smtc-push".into())
@@ -449,8 +453,8 @@ pub(crate) fn spawn_push(
                     return;
                 }
             };
-            let _ = mgr.SessionsChanged(&wake_handler(&waker, Some(&props_evt)));
-            let _ = mgr.CurrentSessionChanged(&wake_handler(&waker, Some(&props_evt)));
+            let _ = mgr.SessionsChanged(&wake_handler(&waker, Some(&sessions_evt)));
+            let _ = mgr.CurrentSessionChanged(&wake_handler(&waker, Some(&sessions_evt)));
 
             let (mut active, mut slot, mut app_name) = (
                 ActiveSession::default(),
@@ -458,6 +462,7 @@ pub(crate) fn spawn_push(
                 String::new(),
             );
             let (mut gate, mut last_art, mut follow_up) = (PushGate::default(), None, false);
+            let mut last_refill: Option<Instant> = None;
 
             loop {
                 let follow_up_now = follow_up;
@@ -467,12 +472,16 @@ pub(crate) fn spawn_push(
                 }
                 if consumers() == 0 {
                     waker.wait_timeout(Duration::from_secs(5));
-                    // Events raised while nobody listens are not replayed, so the first
-                    // pass after a consumer returns re-reads instead of trusting the cache.
+                    // Events raised while nobody listens are not replayed, and a player may
+                    // restart under the same AUMID while idle: drop handlers and cache so
+                    // the first pass after a consumer returns re-subscribes and re-reads.
+                    active.switch("", None, &waker, &props_evt);
                     slot = PropsSlot::default();
+                    last_refill = None;
                     continue;
                 }
                 let props_fired = props_evt.swap(false, Ordering::AcqRel);
+                let sessions_fired = sessions_evt.swap(false, Ordering::AcqRel);
 
                 let session = mgr.GetCurrentSession().ok();
                 let cur_id = session
@@ -480,17 +489,25 @@ pub(crate) fn spawn_push(
                     .and_then(|s| s.SourceAppUserModelId().ok())
                     .map(|h| h.to_string())
                     .unwrap_or_default();
-                let session_changed = cur_id != active.id;
+                let session_changed = cur_id != active.id || sessions_fired;
                 if session_changed {
                     app_name = aumid_to_friendly_name(&cur_id);
                     active.switch(&cur_id, session.as_ref(), &waker, &props_evt);
                     slot = PropsSlot::default();
+                    last_refill = None;
                 }
 
                 let (props, pb, tl) = match &session {
                     Some(s) => {
-                        if props_fired || session_changed || follow_up_now || slot.props.is_none() {
+                        let stale = last_refill.is_none_or(|t| t.elapsed() >= POSITION_HEARTBEAT);
+                        if props_fired
+                            || session_changed
+                            || follow_up_now
+                            || slot.props.is_none()
+                            || stale
+                        {
                             slot.refill(s);
+                            last_refill = slot.props.as_ref().map(|_| Instant::now());
                         }
                         (
                             slot.props.as_ref(),

@@ -895,6 +895,20 @@ async fn interactions_patches_deltas_assets_pings_oversize_and_shutdown() {
     let (s, h, _) = http(addr, "GET", &path, None, &[("Range", "bytes=99-")]).await;
     assert_eq!((s, h["content-range"].as_str()), (416, "bytes */13"));
 
+    // A producer cover lives in memory only: same endpoint, whole and by range
+    let cover = st.assets.import_cover_bytes(b"cover-bytes", "jpg").unwrap();
+    let path = format!("/assets/{cover}?token={tok}");
+    let (s, h, b) = http(addr, "GET", &path, None, &[]).await;
+    assert_eq!(
+        (s, h["content-type"].as_str(), b.as_slice()),
+        (200, "image/jpeg", b"cover-bytes".as_slice())
+    );
+    let (s, h, b) = http(addr, "GET", &path, None, &[("Range", "bytes=2-4")]).await;
+    assert_eq!(
+        (s, b.as_slice(), h["content-range"].as_str()),
+        (206, b"ver".as_slice(), "bytes 2-4/11")
+    );
+
     // Oversized frame -> too-large + close
     let mut big_ws = ws_tok(addr, &tok).await;
     handshake(&mut big_ws, "pulpit-mobile").await;

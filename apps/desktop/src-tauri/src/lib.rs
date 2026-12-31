@@ -99,29 +99,44 @@ impl DesktopState {
             v2.publish_delta(ops);
         }
     }
-    fn publish_tile_set(&self, board_id: i64, tile_id: i64) {
-        if let Some(op) = self
-            .v2
-            .as_ref()
-            .and_then(|v2| v2.tile_set_op(board_id, tile_id))
-        {
-            self.publish_v2(vec![op]);
+    /// Publishes the ops `build` maps out for one editor write. Every write
+    /// calls this, tablet attached or not: with none attached nothing is
+    /// read, mapped or serialized - only the generation moves, which retires
+    /// the cached snapshot so the next client syncs boards from after the
+    /// write. With a tablet attached the mapping and the delta frame are
+    /// built on the blocking pool, off the async runtime.
+    async fn publish_v2_built(
+        &self,
+        build: impl FnOnce(&pulpit_v2::V2State) -> Vec<BoardOp> + Send + 'static,
+    ) {
+        let Some(v2) = self.v2.clone() else {
+            return;
+        };
+        if v2.hub.count() == 0 {
+            v2.invalidate_snapshot();
+            return;
+        }
+        if let Err(e) = blocking(move || v2.publish_delta(build(&v2))).await {
+            tracing::error!(error = %e, "v2 delta publish panicked");
         }
     }
-    fn publish_board_set(&self, board_id: i64) {
-        if let Some(op) = self.v2.as_ref().and_then(|v2| v2.board_set_op(board_id)) {
-            self.publish_v2(vec![op]);
-        }
+    async fn publish_tile_set(&self, board_id: i64, tile_id: i64) {
+        self.publish_v2_built(move |v2| v2.tile_set_op(board_id, tile_id).into_iter().collect())
+            .await;
     }
-    fn publish_board_set_many(&self, board_ids: &[i64]) {
-        if let Some(v2) = &self.v2 {
-            self.publish_v2(
-                board_ids
-                    .iter()
-                    .filter_map(|&id| v2.board_set_op(id))
-                    .collect(),
-            );
-        }
+    async fn publish_board_set(&self, board_id: i64) {
+        self.publish_v2_built(move |v2| v2.board_set_op(board_id).into_iter().collect())
+            .await;
+    }
+    async fn publish_board_set_many(&self, board_ids: &[i64]) {
+        let board_ids = board_ids.to_vec();
+        self.publish_v2_built(move |v2| {
+            board_ids
+                .iter()
+                .filter_map(|&id| v2.board_set_op(id))
+                .collect()
+        })
+        .await;
     }
 }
 
@@ -311,7 +326,7 @@ pub fn run() {
             tauri::RunEvent::ExitRequested {
                 code: None, api, ..
             } => api.prevent_exit(),
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => goodbye_v2(app),
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => say_goodbye(app),
             _ => {}
         });
 }
@@ -364,6 +379,9 @@ impl pulpit_host::ClientFeed for DesktopFeed {
     }
     fn emit_status(&self, payload: &Value) -> bool {
         emit_if_visible(&self.app, "app-status-update", payload)
+    }
+    fn has_legacy_clients(&self) -> bool {
+        self.hub.try_len().unwrap_or(1) > 0
     }
 }
 
@@ -552,7 +570,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
         make_consumers(),
     ));
     for rx in [
-        pulpit_sysinfo::spawn_push(),
+        pulpit_sysinfo::spawn_push(make_consumers()),
         pulpit_aidev::spawn_push(pulpit_host::aidev_paths(aidev_config.clone())),
         tools_rx,
         pet_rx,
@@ -710,6 +728,18 @@ fn show_main_window(app: &AppHandle) {
             let _ = w.unminimize();
             let _ = w.show();
             let _ = w.set_focus();
+            // Push the current pet snapshot on restore: events emitted while the window was
+            // hidden were dropped by `emit_if_visible`, and a settled/dead pet will not push
+            // again on its own.
+            if let Some(snap) = app
+                .try_state::<DesktopState>()
+                .and_then(|s| s.pet.as_ref().and_then(|p| p.get()))
+            {
+                let _ = w.emit(
+                    "app-status-update",
+                    json!({ "app": "APP_CUSTOM_VALUE", "data": { "pet": snap } }),
+                );
+            }
         }
         None => {
             tracing::info!("rebuilding the main window WebView");
@@ -720,10 +750,13 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-fn goodbye_v2(app: &AppHandle) {
+fn say_goodbye(app: &AppHandle) {
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.swap(true, Ordering::Relaxed) {
         return;
+    }
+    if let Some(pet) = app.try_state::<DesktopState>().and_then(|s| s.pet.clone()) {
+        pet.flush();
     }
     let Some(hub) = app
         .try_state::<DesktopState>()
@@ -790,7 +823,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             "quit" => {
-                goodbye_v2(app);
+                say_goodbye(app);
                 app.exit(0);
             }
             _ => {}
@@ -1802,7 +1835,7 @@ async fn create_board(
     let backend = state.backend()?;
     let id = blocking_try(move || backend.create_board(&name, &background, width, height)).await?;
     state.broadcaster()?.sync_boards().await;
-    state.publish_board_set(id);
+    state.publish_board_set(id).await;
     Ok(id)
 }
 
@@ -1811,7 +1844,7 @@ async fn update_board(state: State<'_, DesktopState>, board: BoardRow) -> Result
     let (backend, board_id) = (state.backend()?, board.id);
     blocking_try(move || backend.update_board(&board)).await?;
     state.broadcaster()?.sync_boards().await;
-    state.publish_board_set(board_id);
+    state.publish_board_set(board_id).await;
     Ok(())
 }
 
@@ -1832,7 +1865,7 @@ async fn reorder_boards(
     let backend = state.backend()?;
     let changed = blocking_try(move || backend.reorder_boards(&ordered_ids)).await?;
     state.broadcaster()?.sync_boards().await;
-    state.publish_board_set_many(&changed);
+    state.publish_board_set_many(&changed).await;
     Ok(())
 }
 
@@ -1848,7 +1881,7 @@ async fn create_button(
     let backend = state.backend()?;
     let id = blocking_try(move || backend.create_button(board_id, &kind, &mode, x, y)).await?;
     state.broadcaster()?.refresh_board(board_id).await;
-    state.publish_tile_set(board_id, id);
+    state.publish_tile_set(board_id, id).await;
     Ok(id)
 }
 
@@ -1857,7 +1890,7 @@ async fn update_button(state: State<'_, DesktopState>, button: ButtonRow) -> Res
     let (backend, board_id, tile_id) = (state.backend()?, button.board_id, button.id);
     blocking_try(move || backend.update_button(&button)).await?;
     state.broadcaster()?.refresh_board(board_id).await;
-    state.publish_tile_set(board_id, tile_id);
+    state.publish_tile_set(board_id, tile_id).await;
     Ok(())
 }
 
@@ -1873,7 +1906,8 @@ async fn move_button(
 ) -> Result<(), String> {
     let backend = state.backend()?;
     let b1 = backend.clone();
-    let prev = blocking(move || b1.get_button(id).map(|b| b.board_id)).await?;
+    // Only the owning board is needed; the stripped row skips the images.
+    let prev = blocking(move || b1.get_button_meta(id).map(|b| b.board_id)).await?;
     blocking_try(move || backend.move_button_to_board(id, board_id, x, y, w, h)).await?;
     if let Some(prev) = prev.filter(|&p| p != board_id) {
         if let Ok(br) = state.broadcaster() {
@@ -1885,7 +1919,7 @@ async fn move_button(
         }]);
     }
     state.broadcaster()?.refresh_board(board_id).await;
-    state.publish_tile_set(board_id, id);
+    state.publish_tile_set(board_id, id).await;
     Ok(())
 }
 
@@ -2322,7 +2356,7 @@ async fn import_boards(state: State<'_, DesktopState>, path: String) -> Result<V
     let ids = blocking_try(move || import_boards_blocking(backend, &path)).await?;
     state.broadcaster()?.sync_boards().await;
     for &id in &ids {
-        state.publish_board_set(id);
+        state.publish_board_set(id).await;
     }
     Ok(ids)
 }
@@ -3073,6 +3107,116 @@ mod tests {
         assert!(revoke_and_teardown(&devices, &hub, &device.id));
         assert!(devices.list().is_empty() && *session.cancelled().borrow());
         assert!(!revoke_and_teardown(&devices, &hub, &device.id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_publish_skips_mapping_without_tablets() {
+        use pulpit_legacy::Backend;
+        use std::sync::atomic::AtomicUsize;
+
+        /// v2 backend that counts tile reads, so "nothing was mapped" is
+        /// observable from the publish helpers.
+        struct Fake {
+            boards: Mutex<Vec<BoardRow>>,
+            tile_reads: AtomicUsize,
+        }
+        impl Backend for Fake {
+            fn get_boards(&self) -> Vec<BoardRow> {
+                self.boards.lock().unwrap().clone()
+            }
+            fn get_board_dims(&self, _: i64) -> Option<(i64, i64)> {
+                Some((4, 3))
+            }
+            fn get_button(&self, id: i64) -> Option<ButtonRow> {
+                self.tile_reads.fetch_add(1, Ordering::SeqCst);
+                Some(ButtonRow {
+                    id,
+                    board_id: 1,
+                    kind: "url".into(),
+                    title: Some("T".into()),
+                    ..Default::default()
+                })
+            }
+        }
+        let board = |id| BoardRow {
+            id,
+            name: format!("Board {id}"),
+            width: 4,
+            height: 3,
+            ..Default::default()
+        };
+        let dir = scratch_dir("v2-publish");
+        let fake = Arc::new(Fake {
+            boards: Mutex::new(vec![board(1)]),
+            tile_reads: AtomicUsize::new(0),
+        });
+        let v2 = Arc::new(pulpit_v2::V2State {
+            hub: Arc::new(pulpit_v2::V2Hub::new()),
+            backend: fake.clone(),
+            devices: Arc::new(pulpit_v2::DeviceStore::load(dir.join("devices.json")).unwrap()),
+            pairing: Arc::new(pulpit_v2::Pairing::new()),
+            assets: Arc::new(pulpit_v2::AssetStore::open(dir.join("assets")).unwrap()),
+            engine: Arc::new(pulpit_v2::StateEngine::new(pulpit_proto::SERIES_CAP)),
+            generation: pulpit_v2::Generation::starting_at(1),
+            boards_cache: Default::default(),
+            pair_requests: Default::default(),
+            config: Default::default(),
+        });
+        let state = DesktopState {
+            backend: None,
+            broadcaster: None,
+            hub: None,
+            port: 8500,
+            ext: None,
+            v2: Some(v2.clone()),
+            hotkey: Mutex::new(String::new()),
+            start_minimized: false,
+            settings_path: None,
+            aidev_config: None,
+            spotify: None,
+            spotify_path: None,
+            obs: None,
+            spotify_playlists: Mutex::new(None),
+            tools: None,
+            pet: None,
+            season: tokio::sync::watch::channel(pulpit_season::Mode::from_editor_json(
+                &Value::Null,
+            ))
+            .0,
+        };
+        let tile_reads = || fake.tile_reads.load(Ordering::SeqCst);
+        tauri::async_runtime::block_on(async {
+            v2.boards_snapshot().await;
+            fake.boards.lock().unwrap().push(board(2));
+            state.publish_tile_set(1, 7).await;
+            state.publish_board_set(1).await;
+            state.publish_board_set_many(&[1]).await;
+            assert_eq!(tile_reads(), 0, "no tablet attached: no tile is mapped");
+            assert_eq!(
+                v2.generation(),
+                4,
+                "one generation per write, as a delta would"
+            );
+            // The next client syncs boards from after the writes, not the
+            // snapshot cached before them.
+            let (frame, generation) = v2.boards_snapshot().await;
+            assert_eq!(generation, 4);
+            let sync: pulpit_proto::BoardsSync =
+                serde_json::from_value(frame.payload.clone().unwrap()).unwrap();
+            assert_eq!(sync.boards.len(), 2);
+
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            let session = v2.hub.create(tx);
+            v2.hub.attach(&session);
+            state.publish_tile_set(1, 7).await;
+            assert_eq!(
+                tile_reads(),
+                1,
+                "a tablet attached: the delta is built for it"
+            );
+            assert_eq!(v2.generation(), 5);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

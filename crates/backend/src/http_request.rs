@@ -255,15 +255,12 @@ pub(crate) fn execute_http_action(
         }
     }
 
-    let agent = pulpit_db::http_agent_insecure(
-        Duration::from_secs(cfg.timeout.unwrap_or(10).max(1)),
-        false,
-        cfg.ignore_cert_errors.is_some_and(|o| o.0),
-    );
+    let timeout = Duration::from_secs(cfg.timeout.unwrap_or(10).max(1));
+    let agent = backend.http_request_agent(cfg.ignore_cert_errors.is_some_and(|o| o.0));
     tracing::debug!(headers = ?redact_headers(&headers), "HTTP request headers");
     let method = cfg.method.trim().to_ascii_uppercase();
     let t0 = Instant::now();
-    let res = send_request(&agent, &method, &url, &headers, &body);
+    let res = send_request(agent, &method, &url, &headers, &body, timeout);
     let ms = t0.elapsed().as_millis();
 
     match res {
@@ -305,10 +302,12 @@ pub(crate) fn execute_http_action(
     }
 }
 
-fn with_headers<B>(
+fn with_config_and_headers<B>(
     mut req: ureq::RequestBuilder<B>,
     headers: &[(String, String)],
+    timeout: Duration,
 ) -> ureq::RequestBuilder<B> {
+    req = req.config().timeout_global(Some(timeout)).build();
     for (k, v) in headers {
         req = req.header(k, v);
     }
@@ -332,13 +331,23 @@ fn send_request(
     url: &str,
     headers: &[(String, String)],
     body: &str,
+    timeout: Duration,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     match method {
-        "POST" => send_body(with_headers(agent.post(url), headers), body),
-        "PUT" => send_body(with_headers(agent.put(url), headers), body),
-        "PATCH" => send_body(with_headers(agent.patch(url), headers), body),
-        "DELETE" => with_headers(agent.delete(url), headers).call(),
-        _ => with_headers(agent.get(url), headers).call(),
+        "POST" => send_body(
+            with_config_and_headers(agent.post(url), headers, timeout),
+            body,
+        ),
+        "PUT" => send_body(
+            with_config_and_headers(agent.put(url), headers, timeout),
+            body,
+        ),
+        "PATCH" => send_body(
+            with_config_and_headers(agent.patch(url), headers, timeout),
+            body,
+        ),
+        "DELETE" => with_config_and_headers(agent.delete(url), headers, timeout).call(),
+        _ => with_config_and_headers(agent.get(url), headers, timeout).call(),
     }
 }
 
@@ -640,5 +649,87 @@ mod tests {
         };
         bm.exec(row, false, &mut VarSink::default());
         assert!(sm.request().starts_with("GET /step HTTP/1.1"));
+    }
+
+    #[test]
+    fn pooled_agent_reuse_and_per_request_timeout() {
+        let b = SqlBackend::new(
+            pulpit_db::Db::open_or_create(std::path::Path::new(":memory:")).unwrap(),
+        );
+        let a1 = b.http_request_agent(false) as *const ureq::Agent;
+        let a2 = b.http_request_agent(false) as *const ureq::Agent;
+        let i1 = b.http_request_agent(true) as *const ureq::Agent;
+        let i2 = b.http_request_agent(true) as *const ureq::Agent;
+        assert_eq!(a1, a2);
+        assert_eq!(i1, i2);
+        assert_ne!(a1, i1);
+
+        // Verify two sequential requests reuse the pooled TCP connection (keep-alive).
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            for i in 1..=2 {
+                let (mut raw, mut buf) = (Vec::new(), [0u8; 2048]);
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    if n == 0 {
+                        return i - 1;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = format!(r#"{{"n":{i}}}"#);
+                let conn = if i == 2 { "close" } else { "keep-alive" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+            2
+        });
+        let mut sink = VarSink::default();
+        for _ in 0..2 {
+            let row = pulpit_db::ButtonRow {
+                kind: "http-request".into(),
+                command: Some(
+                    json!({ "url": format!("http://{addr}/ka"), "responseVar": "n", "jsonPath": "/n" })
+                        .to_string(),
+                ),
+                mode: "button".into(),
+                ..Default::default()
+            };
+            b.exec(row, false, &mut sink);
+        }
+        assert_eq!(srv.join().unwrap(), 2);
+        assert_eq!(
+            sink.0,
+            vec![("n".into(), "1".into()), ("n".into(), "2".into())]
+        );
+
+        // Verify per-request timeout overrides the pooled agent's default 10s timeout.
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s_addr = stalled.local_addr().unwrap();
+        let sh = std::thread::spawn(move || {
+            let _ = stalled.accept();
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        let t0 = Instant::now();
+        let row = pulpit_db::ButtonRow {
+            kind: "http-request".into(),
+            command: Some(
+                json!({ "url": format!("http://{s_addr}/slow"), "timeout": 1 }).to_string(),
+            ),
+            mode: "button".into(),
+            ..Default::default()
+        };
+        b.exec(row, false, &mut VarSink::default());
+        assert!(b.take_last_http_error().is_some());
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        let _ = sh.join();
     }
 }
