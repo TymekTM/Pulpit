@@ -146,14 +146,14 @@ private fun svg(k: String) = pathCache.getOrPut(k) { PathParser().parsePathStrin
 
 private fun DrawScope.fill(k: String, color: Color, alpha: Float = 1f) = drawPath(svg(k), color, alpha.coerceIn(0f, 1f))
 private fun DrawScope.line(k: String, color: Color, w: Float, alpha: Float = 1f) =
-    drawPath(svg(k), color, alpha.coerceIn(0f, 1f), style = Stroke(w, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    drawPath(svg(k), color, alpha.coerceIn(0f, 1f), style = roundStroke(w))
 private fun DrawScope.line2(a: String, b: String, color: Color, w: Float) { line(a, color, w); line(b, color, w) }
 private fun DrawScope.fill2(a: String, b: String, color: Color) { fill(a, color); fill(b, color) }
 private fun DrawScope.shape(k: String, f: Color, st: Color, w: Float) { fill(k, f); line(k, st, w) }
 private fun DrawScope.oval(cx: Float, cy: Float, rx: Float, ry: Float, col: Color, a: Float = 1f) =
     drawOval(col, Offset(cx - rx, cy - ry), Size(rx * 2f, ry * 2f), a.coerceIn(0f, 1f))
 private fun DrawScope.ovalShape(cx: Float, cy: Float, rx: Float, ry: Float, f: Color, st: Color, w: Float) {
-    oval(cx, cy, rx, ry, f); drawOval(st, Offset(cx - rx, cy - ry), Size(rx * 2f, ry * 2f), style = Stroke(w))
+    oval(cx, cy, rx, ry, f); drawOval(st, Offset(cx - rx, cy - ry), Size(rx * 2f, ry * 2f), style = roundStroke(w))
 }
 private fun DrawScope.dot(cx: Float, cy: Float, r: Float, col: Color) = drawCircle(col, r, Offset(cx, cy))
 private fun DrawScope.limb(cx: Float, cy: Float, rx: Float, ry: Float, pal: PetPalette, sw: Float) =
@@ -174,10 +174,47 @@ private fun DrawScope.xf(
 )
 
 private val layerPaint = Paint()
-private val LayerBounds = Rect(-400f, -400f, 400f, 400f)
+
+/**
+ * Bounds for the sprite's offscreen alpha layers. `Canvas.saveLayer(bounds, paint)` reads
+ * [bounds] in the *current local* space, and every layer (`enter`, the ghost body, the
+ * face fade) is opened inside `xf(100f, 172f)`: local (0, 0) is the pet's ground point,
+ * not a viewport corner, so the sprite straddles x = 0 and extends into negative y. A
+ * viewport-space rect clips the body and head.
+ *
+ * Traced worst case in that frame for a 1.5x adult mid play-bounce (pose scale 1.07/1.06,
+ * a 7 degree lean, 12 units of lift, with part rotations and stroke widths): the cat tail
+ * reaches |x| = 117 and the chick wing 114; the stink curls, cat ears and blob sprout
+ * bottom out at y = -187; the feet reach y = 7. The unscaled egg (y = -149) and ghost
+ * (y = -135) sit well inside. At 260x220 this is 11x smaller than the former -400..400
+ * square, which was sized for the whole viewport.
+ */
+internal val PetLayerBounds = Rect(-130f, -200f, 130f, 20f)
+
+/**
+ * Round-capped strokes keyed by width. The sprite strokes dozens of paths per frame and
+ * every `Stroke(...)` builds a fresh Paint, which the draw call then boxes; reusing one
+ * boxed instance per width keeps the frame loop free of those allocations once warm.
+ * Drawing is single-threaded, so there is nothing to lock.
+ */
+internal object RoundStrokes {
+    private var widths = FloatArray(16)
+    private var strokes = arrayOfNulls<DrawStyle>(16)
+    private var size = 0
+
+    fun of(width: Float): DrawStyle {
+        for (i in 0 until size) if (widths[i] == width) return strokes[i]!!
+        if (size == strokes.size) { widths = widths.copyOf(size * 2); strokes = strokes.copyOf(size * 2) }
+        val stroke: DrawStyle = Stroke(width, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        widths[size] = width; strokes[size] = stroke; size++
+        return stroke
+    }
+}
+
+private fun roundStroke(w: Float) = RoundStrokes.of(w)
 private fun DrawScope.group(alpha: Float, block: DrawScope.() -> Unit) {
     if (alpha >= 0.999f) block() else if (alpha > 0.001f) {
-        layerPaint.alpha = alpha; drawContext.canvas.saveLayer(LayerBounds, layerPaint); block(); drawContext.canvas.restore()
+        layerPaint.alpha = alpha; drawContext.canvas.saveLayer(PetLayerBounds, layerPaint); block(); drawContext.canvas.restore()
     }
 }
 
@@ -201,7 +238,8 @@ private val EAR_R = track(0f, 0f, 0.88f, 0f, 0.91f, 8f, 0.95f, -2f, 1f, 0f)
 // -- Sprite rendering -------------------------------------------------------
 
 internal class PetClock(val t: Long, val enter: Long, val face: Long)
-internal fun petSpriteBranch(stage: String) = if (stage in setOf("egg", "hatching", "dead")) stage else "creature"
+private val OWN_BRANCHES = setOf("egg", "hatching", "dead")
+internal fun petSpriteBranch(stage: String) = if (stage in OWN_BRANCHES) stage else "creature"
 internal fun petStrokeWidth(stage: String) = when (stage) { "adult" -> 1.9f; "dead" -> 2.2f; else -> 2.6f }
 internal fun petCreatureScale(stage: String) = if (stage == "adult") 1.5f else 1.1f
 
@@ -261,7 +299,7 @@ private fun DrawScope.drawGhost(species: String, clock: PetClock) {
             xf(ty = pulse(-12f, -22f, p) * 1.3f, sx = 1.3f) {
                 val hp = cssProgress(clock.t, 3000, alternate = true)
                 withTransform({ translate(0f, -96f); rotate(ramp(-5f, 5f, hp), Offset.Zero); translate(0f, ramp(0f, -1.5f, hp) + 96f) }) {
-                    drawOval(halo, Offset(-16f, -100.6f), Size(32f, 9.2f), style = Stroke(sw))
+                    drawOval(halo, Offset(-16f, -100.6f), Size(32f, 9.2f), style = roundStroke(sw))
                 }
                 group(0.8f) {
                     mirror { m -> xf(ox = m * 46f, oy = -40f, rot = m * 32f) { ovalShape(m * 46f, -40f, 5.5f, 8.5f, shade, stroke, sw) } }
@@ -275,13 +313,20 @@ private fun DrawScope.drawGhost(species: String, clock: PetClock) {
     }
 }
 
+private val POO_ORDER = intArrayOf(3, 2, 1)
 private val POO_X = floatArrayOf(176f, 24f, 189f)
+private val LIMBED = setOf("blob", "cat", "axolotl")
+private val FROG_SPOTS = floatArrayOf(-38f, -44f, 5.5f, -27f, -55f, 4f, 38f, -50f, 6f, 31f, -37f, 3.6f)
+private val CRUMB_COLORS = arrayOf(c(0xE8B36B), c(0xC98F45))
+private val CRUMBS = floatArrayOf(-9f, -41f, 3f, -7f, 0f, 0f, 10f, -42f, 2.6f, 8f, 400f, 1f, 1f, -37f, 2.2f, 2f, 800f, 0f)
+private val HEARTS = arrayOf(floatArrayOf(-38f, -78f, -4f, 0f), floatArrayOf(38f, -70f, 4f, 1100f))
+private val ZZZ = floatArrayOf(1.7f, 0f, 1.3f, 1200f, 1f, 2400f) // (scale, delayMs) pairs
 private val GILLS = floatArrayOf(37f, -63f, -56f, 42f, -52f, -4f, 41f, -41f, 42f)
 private val STINKS = listOf(Triple(-30f, -80f, 0), Triple(-16f, -86f, 900), Triple(30f, -80f, 1700))
 
 private fun DrawScope.drawCreature(pet: PetState, clock: PetClock) {
     val sp = pet.species; val spec = specOf(sp); val sw = petStrokeWidth(pet.stage)
-    for (n in intArrayOf(3, 2, 1)) if (pet.poos >= n) {
+    for (n in POO_ORDER) if (pet.poos >= n) {
         val p = cssProgress(clock.t, 2600, delayMs = -900 * n); val sc = if (n == 3) 0.82f else 1f
         xf(POO_X[n - 1], 173f, sx = sc * pulse(1f, 1.03f, p), sy = sc * pulse(1f, 0.95f, p)) {
             val dk = c(0x6E5636); val lt = c(0x8B6F47)
@@ -301,12 +346,14 @@ private fun DrawScope.drawCreature(pet: PetState, clock: PetClock) {
         enter(clock.enter) {
             xf(sx = petCreatureScale(pet.stage)) {
                 val t = clock.t
-                val (ty, rot, sx, sy) = when (pet.activity) {
-                    "eat" -> cssProgress(t, 600).let { floatArrayOf(MUNCH_Y.at(it, EaseInOut), MUNCH_R.at(it, EaseInOut), MUNCH_SX.at(it, EaseInOut), MUNCH_SY.at(it, EaseInOut)) }
-                    "play" -> cssProgress(t, 1100).let { val q = (it * 2f) % 1f; floatArrayOf(pulse(0f, -12f, q), BOUNCE_R.at(it, EaseInOut), pulse(1.07f, 0.96f, q), pulse(0.9f, 1.06f, q)) }
-                    "pet" -> cssProgress(t, 1800).let { floatArrayOf(0f, pulse(-2.5f, 2.5f, it), pulse(1.02f, 0.99f, it), pulse(0.98f, 1.02f, it)) }
-                    "sleep" -> cssProgress(t, 3600).let { floatArrayOf(0f, -4f, pulse(1.04f, 1.02f, it), pulse(0.93f, 0.96f, it)) }
-                    else -> cssProgress(t, 3000).let { floatArrayOf(pulse(0f, -3f, it), 0f, pulse(1f, 0.985f, it), pulse(1f, 1.025f, it)) }
+                val phase = cssProgress(t, when (pet.activity) { "eat" -> 600; "play" -> 1100; "pet" -> 1800; "sleep" -> 3600; else -> 3000 })
+                var ty = 0f; var rot = 0f; var sx = 1f; var sy = 1f
+                when (pet.activity) {
+                    "eat" -> { ty = MUNCH_Y.at(phase, EaseInOut); rot = MUNCH_R.at(phase, EaseInOut); sx = MUNCH_SX.at(phase, EaseInOut); sy = MUNCH_SY.at(phase, EaseInOut) }
+                    "play" -> { val q = (phase * 2f) % 1f; ty = pulse(0f, -12f, q); rot = BOUNCE_R.at(phase, EaseInOut); sx = pulse(1.07f, 0.96f, q); sy = pulse(0.9f, 1.06f, q) }
+                    "pet" -> { rot = pulse(-2.5f, 2.5f, phase); sx = pulse(1.02f, 0.99f, phase); sy = pulse(0.98f, 1.02f, phase) }
+                    "sleep" -> { rot = -4f; sx = pulse(1.04f, 1.02f, phase); sy = pulse(0.93f, 0.96f, phase) }
+                    else -> { ty = pulse(0f, -3f, phase); sx = pulse(1f, 0.985f, phase); sy = pulse(1f, 1.025f, phase) }
                 }
                 xf(ty = ty, rot = rot, sx = sx, sy = sy) { drawCreatureParts(pet, spec, sw, clock) }
             }
@@ -317,27 +364,27 @@ private fun DrawScope.drawCreature(pet: PetState, clock: PetClock) {
 private fun DrawScope.drawCreatureParts(pet: PetState, spec: SpeciesSpec, sw: Float, clock: PetClock) {
     val sp = pet.species; val adult = pet.stage == "adult"; val mood = pet.mood; val act = pet.activity; val t = clock.t; val pal = spec.pal
     val tailMs = when (act) { "play" -> 500; "pet" -> 900; "sleep" -> 6000; else -> 2600 }
-    val sproutRot = { ramp(-4f, 5f, cssProgress(t, 3400, alternate = true)) }
-    val tailRot = { ramp(-7f, 8f, cssProgress(t, tailMs, alternate = true)) }
+    val sproutRot = ramp(-4f, 5f, cssProgress(t, 3400, alternate = true))
+    val tailRot = ramp(-7f, 8f, cssProgress(t, tailMs, alternate = true))
 
-    if (sp == "blob" && adult) xf(ox = 0f, oy = -84f, rot = sproutRot()) {
+    if (sp == "blob" && adult) xf(ox = 0f, oy = -84f, rot = sproutRot) {
         line("spStem", c(0x0E7A65), sw); shape("spLeaf", c(0x86E0A0), c(0x0E7A65), sw); line("spVein", c(0x3FAE6A), sw * 0.5f)
     }
     when (sp) {
         "cat" -> {
-            xf(ox = 36f, oy = -12f, rot = tailRot()) { line("cTail", pal.stroke, 11f); line("cTail", pal.shade, 6.6f); line("cTip", c(0xF6EAD7), 6.6f) }
+            xf(ox = 36f, oy = -12f, rot = tailRot) { line("cTail", pal.stroke, 11f); line("cTail", pal.shade, 6.6f); line("cTip", c(0xF6EAD7), 6.6f) }
             val earIn = c(0xF4B6C2)
             xf(ox = -27f, oy = -76f, rot = EAR_L.at(cssProgress(t, 7000), EaseInOut)) { shape("cEarL", pal.shade, pal.stroke, sw); shape("cEarLI", earIn, earIn, 3f) }
             xf(ox = 27f, oy = -76f, rot = EAR_R.at(cssProgress(t, 5500, delayMs = 1200), EaseInOut)) { shape("cEarR", pal.shade, pal.stroke, sw); shape("cEarRI", earIn, earIn, 3f) }
         }
         "frog" -> mirror { s -> limb(s * 40f, -16f, 15f, 12f, pal, sw); limb(s * 32f, -3f, 15f, 4.4f, pal, sw) }
         "chick" -> {
-            if (adult) xf(ox = 0f, oy = -84f, rot = sproutRot()) { line("chCurl", c(0xD9A521), 3.4f) }
+            if (adult) xf(ox = 0f, oy = -84f, rot = sproutRot) { line("chCurl", c(0xD9A521), 3.4f) }
             mirror { s -> xf(s * 17f, -1f) { shape("chFoot", c(0xF39C12), c(0xC97A06), sw) } }
         }
         "axolotl" -> {
             val gSh = c(0xE06A92); val gSt = c(0xB6527A); val gHi = c(0xF6A0BD)
-            if (adult) xf(ox = 32f, oy = -14f, rot = tailRot()) { shape("axTail", gSh, gSt, sw); line("axRib", gHi, 3f) }
+            if (adult) xf(ox = 32f, oy = -14f, rot = tailRot) { shape("axTail", gSh, gSt, sw); line("axRib", gHi, 3f) }
             val gMs = when (act) { "play" -> 600; "pet" -> 1200; "sleep" -> 5000; else -> 2400 }
             for (i in 0..2) mirror { s ->
                 val p = cssProgress(t, gMs, delayMs = -500 * i - (if (s < 0) 800 else 0), alternate = true)
@@ -349,7 +396,7 @@ private fun DrawScope.drawCreatureParts(pet: PetState, spec: SpeciesSpec, sw: Fl
             }
         }
     }
-    if (sp in setOf("blob", "cat", "axolotl")) mirror { s ->
+    if (sp in LIMBED) mirror { s ->
         xf(ox = s * 46f, oy = -34f, rot = -s * 18f) { limb(s * 46f, -34f, 6f, 9.5f, pal, sw) }; limb(s * 21f, -3f, 11f, 4.2f, pal, sw)
     }
 
@@ -365,13 +412,12 @@ private fun DrawScope.drawCreatureParts(pet: PetState, spec: SpeciesSpec, sw: Fl
         }
         "frog" -> {
             if (adult) {
-                val pts = floatArrayOf(-38f, -44f, 5.5f, -27f, -55f, 4f, 38f, -50f, 6f, 31f, -37f, 3.6f)
-                for (i in pts.indices step 3) drawCircle(c(0x3F6F22), pts[i + 2], Offset(pts[i], pts[i + 1]), 0.45f)
+                for (i in FROG_SPOTS.indices step 3) drawCircle(c(0x3F6F22), FROG_SPOTS[i + 2], Offset(FROG_SPOTS[i], FROG_SPOTS[i + 1]), 0.45f)
             }
             mirror { s ->
                 limb(s * 15f, -6f, 9f, 5f, pal, sw)
                 drawCircle(c(0x9CCC65), 13.5f, Offset(s * 18f, -76f))
-                drawCircle(pal.stroke, 13.5f, Offset(s * 18f, -76f), style = Stroke(sw))
+                drawCircle(pal.stroke, 13.5f, Offset(s * 18f, -76f), style = roundStroke(sw))
                 drawCircle(c(0xF4F8DA), 9.6f, Offset(s * 18f, -76f))
             }
         }
@@ -399,23 +445,22 @@ private fun DrawScope.drawCreatureParts(pet: PetState, spec: SpeciesSpec, sw: Fl
         xf(x, y + ramp(4f, -6f, p)) { line("stink", c(0x8BC34A), sw * 0.85f, k3(0.3f, 0f, 0.9f, 0f, p)) }
     }
     if (act == "eat") {
-        val cols = arrayOf(c(0xE8B36B), c(0xC98F45))
-        val cr = floatArrayOf(-9f, -41f, 3f, -7f, 0f, 0f, 10f, -42f, 2.6f, 8f, 400f, 1f, 1f, -37f, 2.2f, 2f, 800f, 0f)
+        val cr = CRUMBS
         for (i in cr.indices step 6) {
             val p = cssProgress(t, 1200, delayMs = cr[i + 4].toInt())
             xf(cr[i] + k3(0.15f, 0f, cr[i + 3] * 0.4f, cr[i + 3], p, EaseIn), cr[i + 1] + k3(0.15f, 0f, -6f, 26f, p, EaseIn), sx = k3(0.15f, 0.3f, 1f, 0.8f, p, EaseIn)) {
-                drawCircle(cols[cr[i + 5].toInt()], cr[i + 2], Offset.Zero, k3(0.15f, 0f, 1f, 0f, p, EaseIn).coerceIn(0f, 1f))
+                drawCircle(CRUMB_COLORS[cr[i + 5].toInt()], cr[i + 2], Offset.Zero, k3(0.15f, 0f, 1f, 0f, p, EaseIn).coerceIn(0f, 1f))
             }
         }
     }
-    if (act == "pet") for (h in arrayOf(floatArrayOf(-38f, -78f, -4f, 0f), floatArrayOf(38f, -70f, 4f, 1100f))) {
+    if (act == "pet") for (h in HEARTS) {
         val p = cssProgress(t, 2200, delayMs = h[3].toInt())
         xf(h[0] + k3(0.2f, 0f, 0f, h[2], p, EaseOut), h[1] + k3(0.2f, 0f, -4f, -24f, p, EaseOut), sx = k3(0.2f, 0.4f, 1f, 0.9f, p, EaseOut) * 0.85f) {
             fill("heart", c(0xFF6B8B), k3(0.2f, 0f, 1f, 0f, p, EaseOut))
         }
     }
-    if (act == "sleep") for ((sc, d) in listOf(1.7f to 0, 1.3f to 1200, 1f to 2400)) {
-        val p = cssProgress(t, 3600, delayMs = d)
+    if (act == "sleep") for (i in ZZZ.indices step 2) {
+        val sc = ZZZ[i]; val p = cssProgress(t, 3600, delayMs = ZZZ[i + 1].toInt())
         xf(28f + ramp(0f, 16f, p, EaseOut), -74f + ramp(0f, -28f, p, EaseOut), sx = sc * (0.6f + 0.4f * EaseOut(p))) {
             line("z", c(0xCFE8F7), sw * 0.8f, k3(0.15f, 0f, 1f, 0f, p, EaseOut))
         }

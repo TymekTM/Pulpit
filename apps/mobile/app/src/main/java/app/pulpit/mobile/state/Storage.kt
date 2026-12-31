@@ -10,8 +10,10 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.KeyStore
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -31,18 +33,24 @@ fun readAtMost(input: InputStream, cap: Int): ByteArray? {
     }
 }
 
-/** Insertion-ordered cache that evicts oldest entries once running weight exceeds [maxWeight]. */
+/**
+ * Weight-bounded LRU. The backing map is access-ordered, so [get] moves an entry to the
+ * most-recently-used end just like [put] does and eviction drops the least recently
+ * *read* entry instead of the least recently stored one. [contains] only tests membership
+ * and leaves the order alone - read with [get] when an entry is about to be displayed.
+ * [snapshot] copies in recency order without reordering the original.
+ */
 class BoundedLru<K, V>(private val maxWeight: Long, private val weightOf: (V) -> Long) {
-    private val map = LinkedHashMap<K, V>()
+    private val map = LinkedHashMap<K, V>(16, 0.75f, true)
     private var weight = 0L
     var onEvict: ((K) -> Unit)? = null
 
-    operator fun contains(key: K) = key in map
-    operator fun get(key: K) = map[key]
-    fun clear() { map.clear(); weight = 0L }
-    fun snapshot(): Map<K, V> = LinkedHashMap(map)
+    @Synchronized operator fun contains(key: K) = map.containsKey(key)
+    @Synchronized operator fun get(key: K): V? = map[key]
+    @Synchronized fun clear() { map.clear(); weight = 0L }
+    @Synchronized fun snapshot(): Map<K, V> = LinkedHashMap(map)
 
-    fun put(key: K, value: V) {
+    @Synchronized fun put(key: K, value: V) {
         map.remove(key)?.let { weight -= weightOf(it) }
         map[key] = value
         weight += weightOf(value)
@@ -61,16 +69,121 @@ data class CachePayload(val boards: List<Board>, val values: Map<String, JsonEle
 
 fun decodeCache(text: String) = runCatching { PULPIT_JSON.decodeFromString<CachePayload>(text) }.getOrNull()
 
+/**
+ * Content-addressed disk cache for asset payloads: one immutable `<hash>` file per entry
+ * under [dir]. [get] refreshes an entry's mtime, so trimming oldest-mtime-first is a LRU
+ * that survives process restarts. [putStream] spools a download straight to disk through
+ * a fixed buffer - nothing is buffered on the heap - and only publishes the file once it
+ * is complete and within the per-entry cap.
+ */
+class AssetDiskCache(private val dir: File, private val maxBytes: Long = DEFAULT_MAX_BYTES) {
+    private val lock = Any()
+
+    init { require(maxBytes > 0) { "maxBytes must be positive" } }
+
+    /** The cached payload for [hash], or null when absent, empty, or [hash] is not a safe file name. */
+    fun get(hash: String): File? {
+        val f = file(hash) ?: return null
+        return synchronized(lock) { if (f.isFile && f.length() > 0L) { f.setLastModified(System.currentTimeMillis()); f } else null }
+    }
+
+    /**
+     * Copies [input] into the cache as [hash]. Returns the stored file, or null when the
+     * stream is empty, longer than [maxBytes] or fails to write; a rejected download never
+     * leaves a partial file behind. Readers never see a half-written entry: the temp file
+     * is renamed into place only once complete.
+     */
+    fun putStream(hash: String, input: InputStream, maxBytes: Long): File? {
+        val target = file(hash) ?: return null
+        val tmp = File(dir, "$hash.${UUID.randomUUID()}$TMP_SUFFIX")
+        var stored = false
+        return try {
+            dir.mkdirs()
+            FileOutputStream(tmp).use { out ->
+                val buf = ByteArray(BUFFER_BYTES)
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) return null
+                    out.write(buf, 0, n)
+                }
+                if (total == 0L) return null
+            }
+            tmp.setLastModified(System.currentTimeMillis())
+            synchronized(lock) { stored = publish(tmp, target) }
+            if (stored) target else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            if (!stored) tmp.delete()
+        }
+    }
+
+    private fun file(hash: String) = if (SAFE_NAME.matches(hash)) File(dir, hash) else null
+
+    /** Renames [tmp] over [target], then trims the directory. Runs under [lock]. */
+    private fun publish(tmp: File, target: File): Boolean {
+        if (!tmp.renameTo(target)) { target.delete(); if (!tmp.renameTo(target)) return false }
+        trim(target)
+        return target.isFile
+    }
+
+    /** Evicts oldest-mtime entries until the cache fits [maxBytes]; [keep] is evicted only if it alone overflows. */
+    private fun trim(keep: File) {
+        val files = dir.listFiles() ?: return
+        val now = System.currentTimeMillis()
+        var total = 0L
+        val evictable = ArrayList<File>()
+        for (f in files) when {
+            f == keep -> total += f.length()
+            f.name.endsWith(TMP_SUFFIX) -> if (now - f.lastModified() > STALE_TMP_MS) f.delete()   // orphaned by a killed download
+            f.isFile -> { total += f.length(); evictable += f }
+        }
+        if (total <= maxBytes) return
+        evictable.sortBy { it.lastModified() }
+        for (f in evictable) {
+            if (total <= maxBytes) break
+            val len = f.length()
+            if (f.delete()) total -= len
+        }
+        if (total > maxBytes) keep.delete()
+    }
+
+    companion object {
+        const val DEFAULT_MAX_BYTES = 64L * 1024 * 1024
+        private const val BUFFER_BYTES = 64 * 1024
+        private const val TMP_SUFFIX = ".tmp"
+        private const val STALE_TMP_MS = 60L * 60 * 1000
+        private val SAFE_NAME = Regex("[A-Za-z0-9_-]{1,128}")
+    }
+}
+
 class BoardCache(private val dir: File) {
     private val file = File(dir, "board-cache.json")
+    private val writeLock = Any()
     fun load() = runCatching { file.readText() }.getOrNull()?.let(::decodeCache)
     fun clear() { runCatching { file.delete() } }
+
+    /**
+     * Publishes [payload] through a unique temp file and an atomic rename. Saves are
+     * serialized by [writeLock]: `boards.sync` and `state.sync` arrive back-to-back, and
+     * two writers sharing one temp path could interleave their bytes and rename a torn
+     * JSON document into place.
+     */
     fun save(payload: CachePayload) {
         runCatching {
-            dir.mkdirs()
-            val tmp = File(dir, "board-cache.tmp")
-            tmp.writeText(PULPIT_JSON.encodeToString(payload))
-            if (!tmp.renameTo(file)) { file.delete(); tmp.renameTo(file) }
+            synchronized(writeLock) {
+                dir.mkdirs()
+                val tmp = File(dir, "board-cache.${UUID.randomUUID()}.tmp")
+                try {
+                    tmp.writeText(PULPIT_JSON.encodeToString(payload))
+                    if (!tmp.renameTo(file)) { file.delete(); check(tmp.renameTo(file)) }
+                } finally {
+                    tmp.delete()
+                }
+            }
         }
     }
 }
