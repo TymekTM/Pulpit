@@ -366,4 +366,35 @@ describe("EditTileModal extensions, styling, images, hotkeys & gestures", () => 
     expect(card().text()).toContain("Tile action (default)");
     expect(JSON.parse((await save(rec)).options).gestures).toEqual(["long-press"]);
   });
+
+  it("lazy-loads Spotify and Voicemeeter pickers only when needed", async () => {
+    handle("spotify_devices", () => [{ name: "Desk" }]);
+    handle("spotify_playlists", () => [{ uri: "spotify:playlist:1", name: "Mix" }]);
+    handle("vm_devices", () => ({ strips: [{ value: 0, label: "0 (Mic)" }], buses: [{ value: 0, label: "0 (A1)" }] }));
+    const count = (name) => calls.filter((c) => c.cmd === name).length;
+
+    const plain = mountEdit(existing({ type: "key" }));
+    await flushPromises();
+    expect([count("spotify_devices"), count("spotify_playlists"), count("vm_devices")]).toEqual([0, 0, 0]);
+
+    await pickAction(plain, "spotify-device");
+    await flushPromises();
+    expect([count("spotify_devices"), count("spotify_playlists"), count("vm_devices")]).toEqual([1, 0, 0]);
+    expect(plain.findComponent(SelectField).props("options")).toEqual([{ value: "Desk", label: "Desk" }]);
+
+    await pickAction(plain, "spotify-tracks");
+    await flushPromises();
+    expect([count("spotify_devices"), count("spotify_playlists"), count("vm_devices")]).toEqual([1, 1, 0]);
+    expect(plain.findComponent(SelectField).props("options")).toEqual([{ value: "spotify:playlist:1", label: "Mix" }]);
+
+    await pickAction(plain, "vm-toggle-bus");
+    await flushPromises();
+    expect([count("spotify_devices"), count("spotify_playlists"), count("vm_devices")]).toEqual([1, 1, 1]);
+
+    // Opening directly on a VM tile loads vm_devices immediately without calling Spotify.
+    const before = [count("spotify_devices"), count("spotify_playlists"), count("vm_devices")];
+    mountEdit(existing({ type: "vm-set-strip", command: JSON.stringify({ param: "Mute", number: 0, value: 1 }) }));
+    await flushPromises();
+    expect([count("spotify_devices") - before[0], count("spotify_playlists") - before[1], count("vm_devices") - before[2]]).toEqual([0, 0, 1]);
+  });
 });
