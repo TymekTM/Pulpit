@@ -93,24 +93,37 @@ class AssetDiskCacheTest {
     }
 
     @Test
-    fun sampleSizeIsTheSmallestPowerOfTwoThatFitsMaxDim() {
-        assertEquals(2, computeSampleSize(1023, 1023, 512)) // used to truncate 1023 / 512 to 1: a 4 MB icon
-        assertEquals(2, computeSampleSize(2500, 1400, 1280)) // used to be 1: a 14 MB background
-        assertEquals(1, computeSampleSize(512, 512, 512))
-        assertEquals(1, computeSampleSize(512, 300, 512))
-        assertEquals(2, computeSampleSize(1024, 512, 512)) // exactly maxDim after halving
-        assertEquals(4, computeSampleSize(1025, 100, 512)) // 1025 / 2 = 512.5 still over
-        assertEquals(4, computeSampleSize(2048, 4096, 1024)) // the larger dimension decides
-        assertEquals(4, computeSampleSize(100, 4000, 1000))
-        assertEquals(8, computeSampleSize(4096, 4096, 512))
-        assertEquals(1, computeSampleSize(-1, -1, 512)); assertEquals(1, computeSampleSize(0, 0, 0)); assertEquals(1, computeSampleSize(100, 100, 0))
+    fun decodePlanSubsamplesWithoutBlurAndScalesDownToMaxDim() {
+        assertEquals(DecodePlan(1), computeDecodePlan(512, 512, 512))
+        assertEquals(DecodePlan(1), computeDecodePlan(512, 300, 512))
+        assertEquals(DecodePlan(1, 600, 512), computeDecodePlan(600, 600, 512))
+        assertEquals(DecodePlan(1, 1023, 512), computeDecodePlan(1023, 1023, 512))
+        assertEquals(DecodePlan(1, 1920, 1280), computeDecodePlan(1920, 1080, 1280))
+        assertEquals(DecodePlan(1, 2500, 1280), computeDecodePlan(2500, 1400, 1280))
+        assertEquals(DecodePlan(2), computeDecodePlan(1024, 512, 512))
+        assertEquals(DecodePlan(2, 1500, 1280), computeDecodePlan(3000, 2000, 1280))
+        assertEquals(DecodePlan(4), computeDecodePlan(2048, 4096, 1024))
+        assertEquals(DecodePlan(8), computeDecodePlan(4096, 4096, 512))
+        assertEquals(DecodePlan(1), computeDecodePlan(-1, -1, 512))
+        assertEquals(DecodePlan(1), computeDecodePlan(0, 0, 0))
+        assertEquals(DecodePlan(1), computeDecodePlan(100, 100, 0))
 
-        for (w in listOf(1, 3, 511, 512, 513, 1023, 1024, 1025, 2000, 4096, 8000)) for (h in listOf(1, 100, 513, 1300, 5000)) for (m in listOf(128, 512, 1280)) {
-            val s = computeSampleSize(w, h, m)
-            val label = "${w}x$h@$m"
-            assertEquals("power of two for $label", 32, Integer.numberOfLeadingZeros(s) + Integer.numberOfTrailingZeros(s) + 1)
-            assertTrue("fits $label", w.toDouble() / s <= m && h.toDouble() / s <= m)
-            if (s > 1) assertTrue("smallest for $label", w.toDouble() / (s / 2) > m || h.toDouble() / (s / 2) > m)
+        for (w in listOf(1, 3, 511, 512, 513, 600, 1023, 1024, 1025, 1920, 2500, 4096, 8000)) {
+            for (h in listOf(1, 100, 513, 1080, 1300, 5000)) {
+                for (m in listOf(128, 512, 1280)) {
+                    val p = computeDecodePlan(w, h, m)
+                    val label = "${w}x$h@$m"
+                    assertEquals("power of two for $label", 32, Integer.numberOfLeadingZeros(p.inSampleSize) + Integer.numberOfTrailingZeros(p.inSampleSize) + 1)
+                    val largest = maxOf(w, h)
+                    val sampled = largest / p.inSampleSize
+                    if (largest > m) {
+                        assertTrue("never over-subsamples below maxDim for $label", sampled >= m)
+                        assertTrue("next power of two would fall below maxDim for $label", largest / (p.inSampleSize * 2) < m)
+                    }
+                    val finalLargest = if (p.inDensity > 0) (sampled.toDouble() * p.inTargetDensity / p.inDensity) else sampled.toDouble()
+                    assertTrue("final size fits maxDim for $label ($finalLargest)", finalLargest <= m + 1e-6)
+                }
+            }
         }
     }
 }

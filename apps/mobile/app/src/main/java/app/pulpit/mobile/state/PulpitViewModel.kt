@@ -75,14 +75,15 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
             // The first SharedPreferences read, the KeyStore decrypt and the cache parse all hit
             // disk. Running them here rather than in the constructor leaves the first frame free.
             val boot = withContext(Dispatchers.IO) {
+                val cfg = loadConfig()
                 Boot(
-                    loadConfig(),
+                    cfg,
                     HapticConfig.fromPreferences(prefs.getBoolean(HapticConfig.PREF_KEY_ENABLED, true), prefs.getString(HapticConfig.PREF_KEY_INTENSITY, HapticIntensity.Normal.name)),
-                    cache.load(),
+                    if (!cfg.token.isNullOrBlank()) cache.load() else null,
                 )
             }
             _config.value = boot.config; _hapticConfig.value = boot.haptics
-            boot.cached?.let(::showCache)
+            if (!boot.config.token.isNullOrBlank()) boot.cached?.let(::showCache)
             _ready.value = true
             if (!boot.config.token.isNullOrBlank()) { connect(); keepAlive(true) }
         }
@@ -216,12 +217,18 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }.getOrNull()
 
-    /** Decodes [file] subsampled to [maxDim]. Opaque JPEGs halve their footprint as RGB_565; PNG/WebP keep their alpha. */
+    /** Decodes [file] to fit [maxDim] without over-subsampling into blurry bitmaps. Opaque JPEGs use RGB_565; PNG/WebP keep alpha. */
     private fun decodeAsset(file: File, maxDim: Int): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, bounds)
+        val plan = computeDecodePlan(bounds.outWidth, bounds.outHeight, maxDim)
         val opts = BitmapFactory.Options().apply {
-            inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
+            inSampleSize = plan.inSampleSize
+            if (plan.inDensity > 0) {
+                inScaled = true
+                inDensity = plan.inDensity
+                inTargetDensity = plan.inTargetDensity
+            }
             if (bounds.outMimeType == "image/jpeg") inPreferredConfig = Bitmap.Config.RGB_565
         }
         val bitmap = BitmapFactory.decodeFile(file.path, opts)
@@ -382,17 +389,22 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
+internal data class DecodePlan(val inSampleSize: Int, val inDensity: Int = 0, val inTargetDensity: Int = 0)
+
 /**
- * Smallest power-of-two `inSampleSize` that fits both dimensions in [maxDim]:
- * `outWidth / size <= maxDim && outHeight / size <= maxDim`. The truncating
- * `maxOf(w / maxDim, h / maxDim, 1)` it replaces left a 1023x1023 icon at size 1 -
- * a 4 MB bitmap for a 512 px tile - because 1023 / 512 truncates to 1.
+ * Picks the largest power-of-two `inSampleSize` whose subsampled largest side stays `>= maxDim`,
+ * then uses `inDensity`/`inTargetDensity` to scale down to exact [maxDim] when needed.
+ * That avoids both the old 4 MB/14 MB unscaled decodes (e.g. 1023px icon, 2500px wallpaper)
+ * and blurry half-size decodes (e.g. 1920x1080 -> 960x540 or 600px -> 300px).
  */
-internal fun computeSampleSize(outWidth: Int, outHeight: Int, maxDim: Int): Int {
-    if (outWidth <= 0 || outHeight <= 0 || maxDim <= 0) return 1
-    var size = 1
-    while (outWidth > maxDim.toLong() * size || outHeight > maxDim.toLong() * size) size *= 2
-    return size
+internal fun computeDecodePlan(outWidth: Int, outHeight: Int, maxDim: Int): DecodePlan {
+    if (outWidth <= 0 || outHeight <= 0 || maxDim <= 0) return DecodePlan(1)
+    val largest = maxOf(outWidth, outHeight)
+    if (largest <= maxDim) return DecodePlan(1)
+    var sample = 1
+    while (largest / (sample * 2) >= maxDim) sample *= 2
+    val sampledLargest = largest / sample
+    return if (sampledLargest > maxDim) DecodePlan(sample, sampledLargest, maxDim) else DecodePlan(sample)
 }
 
 internal suspend fun pollPairDecisionLoop(
