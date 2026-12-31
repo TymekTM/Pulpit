@@ -20,6 +20,17 @@ pub trait ClientFeed: Send + Sync + 'static {
         payload: &'a str,
     ) -> impl std::future::Future<Output = ()> + Send + 'a;
     fn emit_status(&self, payload: &Value) -> bool;
+    /// Whether a legacy (socket.io) client is connected. With none, producers
+    /// skip the broadcast lane and leave its gate untouched, so a client that
+    /// connects later receives everything that changed in the meantime.
+    fn has_legacy_clients(&self) -> bool {
+        true
+    }
+    /// Whether anything listens for `emit_status` at all (a headless server
+    /// has no host UI, so its packet building is skipped entirely).
+    fn has_host_ui(&self) -> bool {
+        true
+    }
 }
 
 /// Legacy `app_status_update` app names.
@@ -73,6 +84,7 @@ fn record(lane: &mut BTreeMap<String, Value>, delta: &Value) {
 }
 
 /// Forward one producer snapshot to v2 (ungated), legacy hub, and host sink.
+/// A lane nobody is listening to is skipped wholesale - gate included.
 pub async fn forward_snapshot(
     feed: &impl ClientFeed,
     app: StatusApp,
@@ -80,13 +92,17 @@ pub async fn forward_snapshot(
     snapshot: &Value,
 ) {
     push_engine(feed, snapshot);
-    if let Some(d) = pending(&gate.hub, snapshot) {
-        feed.broadcast_status(&packet(app, &d).to_string()).await;
-        record(&mut gate.hub, &d);
+    if feed.has_legacy_clients() {
+        if let Some(d) = pending(&gate.hub, snapshot) {
+            feed.broadcast_status(&packet(app, &d).to_string()).await;
+            record(&mut gate.hub, &d);
+        }
     }
-    if let Some(d) = pending(&gate.host, snapshot) {
-        if feed.emit_status(&packet(app, &d)) {
-            record(&mut gate.host, &d);
+    if feed.has_host_ui() {
+        if let Some(d) = pending(&gate.host, snapshot) {
+            if feed.emit_status(&packet(app, &d)) {
+                record(&mut gate.host, &d);
+            }
         }
     }
 }
@@ -94,9 +110,12 @@ pub async fn forward_snapshot(
 /// Ungated one-shot value fan-out for user-driven exec pushes.
 pub async fn push_values(feed: &impl ClientFeed, app: StatusApp, data: &Value) {
     push_engine(feed, data);
-    let p = packet(app, data);
-    feed.broadcast_status(&p.to_string()).await;
-    feed.emit_status(&p);
+    if feed.has_legacy_clients() {
+        feed.broadcast_status(&packet(app, data).to_string()).await;
+    }
+    if feed.has_host_ui() {
+        feed.emit_status(&packet(app, data));
+    }
 }
 
 /// Forward a snapshot stream from any producer onto every client lane.
@@ -271,6 +290,8 @@ mod tests {
         attempts: AtomicUsize,
         emits: Mutex<Vec<Value>>,
         delivers: AtomicBool,
+        legacy: AtomicBool,
+        host_ui: AtomicBool,
     }
 
     impl FakeFeed {
@@ -281,6 +302,8 @@ mod tests {
                 attempts: AtomicUsize::new(0),
                 emits: Mutex::default(),
                 delivers: AtomicBool::new(true),
+                legacy: AtomicBool::new(true),
+                host_ui: AtomicBool::new(true),
             })
         }
         fn emits(&self) -> Vec<Value> {
@@ -308,6 +331,12 @@ mod tests {
             }
             self.emits.lock().unwrap().push(p.clone());
             true
+        }
+        fn has_legacy_clients(&self) -> bool {
+            self.legacy.load(Relaxed)
+        }
+        fn has_host_ui(&self) -> bool {
+            self.host_ui.load(Relaxed)
         }
     }
 
@@ -445,6 +474,58 @@ mod tests {
         let nxt = (43.0f32 / 100.0 * 1000.0).round() / 1000.0;
         let p2 = json!({"app":"APP_CUSTOM_VALUE","data":{"speaker-volume":nxt}}).to_string();
         assert_eq!((f.bcast().len(), f.bcast()[2].as_str()), (3, p2.as_str()));
+    }
+
+    #[tokio::test]
+    async fn lanes_without_consumers_are_skipped_and_catch_up_when_they_return() {
+        let (f, mut g) = (FakeFeed::new(), ProducerGate::default());
+        f.legacy.store(false, Relaxed);
+        f.host_ui.store(false, Relaxed);
+        let (a, b) = (
+            json!({ "speaker-volume": 0.5, "speaker-muted": false }),
+            json!({ "speaker-volume": 0.7, "speaker-muted": false }),
+        );
+        fwd(&f, &mut g, &a).await;
+        fwd(&f, &mut g, &b).await;
+        // v2 is fed regardless; for the other lanes nothing is even serialized.
+        assert_eq!(
+            (f.bcast(), f.emits(), f.attempts.load(Relaxed)),
+            (vec![], vec![], 0)
+        );
+        assert_eq!(f.val("ext.speaker-volume"), Some(json!(0.7)));
+
+        // A legacy client connects: its gate never advanced, so it gets the whole
+        // current state - not just the last delta - and then settles back to deltas.
+        f.legacy.store(true, Relaxed);
+        fwd(&f, &mut g, &b).await;
+        let full =
+            r#"{"app":"APP_CUSTOM_VALUE","data":{"speaker-muted":false,"speaker-volume":0.7}}"#;
+        assert_eq!(f.bcast(), [full]);
+        fwd(&f, &mut g, &b).await;
+        assert_eq!(f.bcast().len(), 1);
+
+        // The host UI lane is skipped the same way, and fed the current state on return.
+        f.host_ui.store(true, Relaxed);
+        fwd(&f, &mut g, &b).await;
+        assert_eq!((f.attempts.load(Relaxed), f.emits().len()), (1, 1));
+        assert_eq!(
+            f.emits()[0]["data"],
+            json!({"speaker-muted": false, "speaker-volume": 0.7})
+        );
+        fwd(&f, &mut g, &b).await;
+        assert_eq!(f.attempts.load(Relaxed), 1);
+
+        // User-driven exec pushes follow the same lanes.
+        let f = FakeFeed::new();
+        f.legacy.store(false, Relaxed);
+        f.host_ui.store(false, Relaxed);
+        let val = json!({ "toggle-microphone": "ON" });
+        push_values(&*f, StatusApp::CustomValue, &val).await;
+        assert_eq!(
+            (f.bcast(), f.emits(), f.attempts.load(Relaxed)),
+            (vec![], vec![], 0)
+        );
+        assert_eq!(f.val("ext.toggle-microphone"), Some(json!("ON")));
     }
 
     #[tokio::test]

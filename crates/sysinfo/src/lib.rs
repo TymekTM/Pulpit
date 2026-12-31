@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -11,6 +12,9 @@ type Times = (u64, u64, u64);
 const TICK: Duration = Duration::from_secs(2);
 /// Short first measurement, so a real load is out before clients connect.
 const WARMUP: Duration = Duration::from_millis(250);
+/// How often to re-check for consumers while nobody listens. One atomic read,
+/// so it stays short: a tablet that connects sees fresh numbers within ~1 s.
+const IDLE_TICK: Duration = Duration::from_secs(1);
 /// CPU load is averaged over this many ticks: calm enough to read, still live.
 const WINDOW: usize = 3;
 /// Binary gigabytes, labelled "GB" the way Task Manager does.
@@ -28,25 +32,54 @@ pub fn is_sysinfo_action(kind: &str) -> bool {
 pub fn execute(kind: &str) {
     tracing::debug!(kind, "system-info action accepted (no-op)");
 }
-pub fn spawn_push() -> UnboundedReceiver<Value> {
+pub fn spawn_push(
+    consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
+) -> UnboundedReceiver<Value> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("sysinfo-push".into())
         .spawn(move || {
-            let brand = os::cpu_brand();
-            let mut window = VecDeque::from([os::cpu_times()]);
-            std::thread::sleep(WARMUP);
-            while send(
-                &tx,
-                &brand,
-                windowed_load(&mut window, os::cpu_times()),
-                os::mem_info(),
-            ) {
-                std::thread::sleep(TICK);
-            }
+            push_loop(tx, consumers, os::cpu_brand(), IDLE_TICK, || {
+                (os::cpu_times(), os::mem_info())
+            })
         })
         .expect("spawn sysinfo thread");
     rx
+}
+
+/// Sample every [`TICK`] while somebody listens; with nobody listening, look
+/// again every `idle_tick`. Waking up re-baselines the CPU counters first:
+/// the delta against a reading from before the nap would be an average over
+/// the whole nap, not the load right now.
+fn push_loop<R: FnMut() -> (Times, (u64, u64))>(
+    tx: UnboundedSender<Value>,
+    consumers: Arc<dyn Fn() -> usize + Send + Sync>,
+    brand: String,
+    idle_tick: Duration,
+    mut read: R,
+) {
+    let mut window = VecDeque::new();
+    let mut live = false;
+    loop {
+        if consumers() == 0 {
+            if tx.is_closed() {
+                return;
+            }
+            std::thread::sleep(idle_tick);
+            live = false;
+            continue;
+        }
+        if !live {
+            window = VecDeque::from([read().0]);
+            std::thread::sleep(WARMUP);
+            live = true;
+        }
+        let (times, mem) = read();
+        if !send(&tx, &brand, windowed_load(&mut window, times), mem) {
+            return;
+        }
+        std::thread::sleep(TICK);
+    }
 }
 
 /// Mean load between the oldest reading in the window and `next`.
@@ -285,7 +318,7 @@ mod tests {
     }
     #[tokio::test]
     async fn spawn_push_delivers_initial_sample() {
-        let mut rx = spawn_push();
+        let mut rx = spawn_push(Arc::new(|| 1usize));
         let p = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
@@ -293,6 +326,50 @@ mod tests {
         let load: f64 = p["si-load-cpu"]["value"].as_str().unwrap().parse().unwrap();
         assert!((0.0..=100.0).contains(&load));
         assert!(p["si-load-gb-ram"]["value"].is_string());
+    }
+    #[tokio::test]
+    async fn gated_poller_sleeps_without_consumers_and_rebaselines_on_wake() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::Relaxed},
+            Mutex,
+        };
+        use std::time::Instant;
+        let consumers = Arc::new(AtomicUsize::new(0));
+        // Counters driven by the clock: 100 % busy until `flip`, 50 % after.
+        // Whatever moment the poller samples, a fresh delta is exactly 50 %
+        // while one stretched across `flip` reads higher.
+        let (start, flip) = (Instant::now(), Arc::new(Mutex::new(None::<Duration>)));
+        let read = {
+            let flip = flip.clone();
+            move || {
+                let t = start.elapsed().as_micros() as u64;
+                let f = flip.lock().unwrap().map_or(t, |f| f.as_micros() as u64);
+                let busy = f + (t - f) / 2;
+                ((t - busy, t - busy, busy), (8 << 30, 4 << 30))
+            }
+        };
+        let counting = {
+            let n = consumers.clone();
+            Arc::new(move || n.load(Relaxed)) as Arc<dyn Fn() -> usize + Send + Sync>
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            push_loop(tx, counting, "CPU".into(), Duration::from_millis(5), read)
+        });
+        // Nobody listens: a live poller would have sent by now (WARMUP).
+        std::thread::sleep(WARMUP + Duration::from_millis(100));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        // A tablet connects.
+        *flip.lock().unwrap() = Some(start.elapsed());
+        consumers.store(1, Relaxed);
+        let p = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p["si-load-cpu"]["value"], "50");
     }
     #[cfg(target_os = "linux")]
     #[test]
