@@ -712,6 +712,18 @@ fn show_main_window(app: &AppHandle) {
             let _ = w.unminimize();
             let _ = w.show();
             let _ = w.set_focus();
+            // Push the current pet snapshot on restore: events emitted while the window was
+            // hidden were dropped by `emit_if_visible`, and a settled/dead pet will not push
+            // again on its own.
+            if let Some(snap) = app
+                .try_state::<DesktopState>()
+                .and_then(|s| s.pet.as_ref().and_then(|p| p.get()))
+            {
+                let _ = w.emit(
+                    "app-status-update",
+                    json!({ "app": "APP_CUSTOM_VALUE", "data": { "pet": snap } }),
+                );
+            }
         }
         None => {
             tracing::info!("rebuilding the main window WebView");

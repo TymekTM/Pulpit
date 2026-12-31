@@ -594,8 +594,9 @@ fn write_if_newer(path: &Path, disk: &Mutex<Disk>, pet: &Pet, rev: u64) {
     if rev <= d.rev || same_saved_state(pet, &d.pet) {
         return;
     }
-    write_pet(path, pet);
-    (d.rev, d.pet) = (rev, pet.clone());
+    if write_pet(path, pet) {
+        (d.rev, d.pet) = (rev, pet.clone());
+    }
 }
 
 fn same_saved_state(a: &Pet, b: &Pet) -> bool {
@@ -604,17 +605,22 @@ fn same_saved_state(a: &Pet, b: &Pet) -> bool {
     a == *b
 }
 
-fn write_pet(path: &Path, pet: &Pet) {
+fn write_pet(path: &Path, pet: &Pet) -> bool {
     if let Some(p) = path.parent() {
         let _ = std::fs::create_dir_all(p);
     }
     match serde_json::to_vec_pretty(pet) {
-        Ok(b) => {
-            if let Err(e) = pulpit_db::write_atomic(path, &b) {
+        Ok(b) => match pulpit_db::write_atomic(path, &b) {
+            Ok(()) => true,
+            Err(e) => {
                 tracing::warn!("pet.json write failed: {e}");
+                false
             }
+        },
+        Err(e) => {
+            tracing::warn!("pet state serialization failed: {e}");
+            false
         }
-        Err(e) => tracing::warn!("pet state serialization failed: {e}"),
     }
 }
 
