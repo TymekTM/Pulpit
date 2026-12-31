@@ -548,13 +548,14 @@ impl SqlBackend {
             .execute(&cmd.kind, &Self::args_with_slider(cmd, slider_value))
         {
             Ok(Some((key, val))) => {
-                if let Some(s) = sink {
+                if let Some(tx) = &self.vm_push {
+                    // Route through the unified `voicemeeter_watch` ProducerGate so v2,
+                    // legacy, and desktop touch mode share one gate with zero double pushes.
+                    let _ = tx.send(json!({ key: val }));
+                } else if let Some(s) = sink {
                     if let Some(text) = val.as_str() {
                         s.app_value(&key, text);
                     }
-                }
-                if let Some(tx) = &self.vm_push {
-                    let _ = tx.send(json!({ key: val }));
                 }
             }
             Ok(None) => {}
@@ -814,6 +815,9 @@ impl Backend for SqlBackend {
     }
     fn all_buttons_by_board(&self) -> HashMap<i64, Vec<ButtonRow>> {
         self.db_or("get_buttons_grouped", |db| db.get_buttons_grouped())
+    }
+    fn all_buttons_meta(&self) -> Vec<ButtonRow> {
+        self.db_or("get_all_buttons_meta", |db| db.get_all_buttons_meta())
     }
     fn get_button(&self, id: i64) -> Option<ButtonRow> {
         self.db_or("get_button", |db| db.get_button(id))

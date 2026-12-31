@@ -16,8 +16,8 @@ pub enum VmError {
     Unavailable,
     #[error("DLL symbol missing: {0}")]
     Symbol(&'static str),
-    #[error("Voicemeeter call failed: {0}")]
-    Call(&'static str),
+    #[error("Voicemeeter call failed: {0} (rc={1})")]
+    Call(&'static str, i32),
     #[error("bad payload for {0}: {1}")]
     BadPayload(&'static str, String),
     #[error("not logged in")]
@@ -111,6 +111,27 @@ pub fn slider_gain(value: f64) -> f32 {
 pub fn gain_to_slider(gain: f32) -> f64 {
     ((gain.clamp(GAIN_MIN, GAIN_MAX) - GAIN_MIN) / (GAIN_MAX - GAIN_MIN)) as f64
 }
+pub fn slider_param_range(param: &str) -> (f32, f32) {
+    if param.eq_ignore_ascii_case("Comp") || param.eq_ignore_ascii_case("Gate") {
+        (0.0, 10.0)
+    } else {
+        (GAIN_MIN, GAIN_MAX)
+    }
+}
+pub fn slider_value_for_param(param: &str, value: f64) -> f32 {
+    let (min, max) = slider_param_range(param);
+    let v = value.clamp(0.0, 1.0) as f32;
+    (min + (max - min) * v).clamp(min, max)
+}
+pub fn param_to_slider(param: &str, raw: f32) -> f64 {
+    let (min, max) = slider_param_range(param);
+    ((raw.clamp(min, max) - min) / (max - min)) as f64
+}
+fn is_slider_param(param: &str) -> bool {
+    param.eq_ignore_ascii_case("Gain")
+        || param.eq_ignore_ascii_case("Comp")
+        || param.eq_ignore_ascii_case("Gate")
+}
 fn round3(v: f64) -> f64 {
     (v.clamp(0.0, 1.0) * 1000.0).round() / 1000.0
 }
@@ -201,8 +222,8 @@ fn vm_state_update(
     raw: f32,
 ) -> Option<(String, Value)> {
     let key = vm_key(is_bus, number, param);
-    if param.eq_ignore_ascii_case("Gain") {
-        Some((key, json!(round3(gain_to_slider(raw)))))
+    if is_slider_param(param) {
+        Some((key, json!(round3(param_to_slider(param, raw)))))
     } else if force_toggle || is_toggle_param(param) {
         Some((key, json!(if raw.round() != 0.0 { "ON" } else { "OFF" })))
     } else {
@@ -305,10 +326,18 @@ pub struct Remote {
 }
 fn check_rc(rc: i32, name: S) -> Result<()> {
     if rc < 0 {
-        Err(VmError::Call(name))
+        Err(VmError::Call(name, rc))
     } else {
         Ok(())
     }
+}
+/// `-3` (unknown parameter) and `-5` (structure mismatch) mean the specific target does not
+/// exist on the active Voicemeeter edition — not that Voicemeeter itself went away.
+fn is_param_error(err: &VmError) -> bool {
+    matches!(err, VmError::Call(_, -3 | -5))
+}
+fn is_connection_error(err: &VmError) -> bool {
+    matches!(err, VmError::Call(_, _)) && !is_param_error(err)
 }
 const INITIAL_SYNC_WAIT_MAX: Duration = Duration::from_millis(150);
 const INITIAL_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -377,7 +406,18 @@ fn wait_for_param_value(
     max_wait: Duration,
     poll_interval: Duration,
 ) -> Option<f32> {
-    let tol = if require_exact { 0.01 } else { 0.05 };
+    let tol = if require_exact {
+        0.01
+    } else {
+        before.map_or(0.05, |b| {
+            let delta = (expected - b).abs();
+            if delta == 0.0 {
+                0.05
+            } else {
+                (delta * 0.25).clamp(1e-4, 0.05)
+            }
+        })
+    };
     let deadline = Instant::now() + max_wait;
     let mut saw_dirty = false;
     loop {
@@ -432,13 +472,13 @@ impl Remote {
         &self.path
     }
     /// Logs in to the Voicemeeter Remote DLL.
-    /// Returns `Ok(true)` when Voicemeeter is running (`rc == 0`), `Ok(false)` when the DLL
-    /// logged in while Voicemeeter is not yet launched (`rc == 1`).
+    /// Returns `Ok(true)` when Voicemeeter is running (`rc == 0` or `-2` already logged in),
+    /// `Ok(false)` when the DLL logged in while Voicemeeter is not yet launched (`rc == 1`).
     pub fn login(&self) -> Result<bool> {
         match (self.symbols.login)() {
-            0 => Ok(true),
+            0 | -2 => Ok(true),
             1 => Ok(false),
-            _ => Err(VmError::Call("VBVMR_Login")),
+            rc => Err(VmError::Call("VBVMR_Login", rc)),
         }
     }
     pub fn logout(&self) -> Result<()> {
@@ -597,6 +637,7 @@ pub struct VoicemeeterState {
     logged_in: bool,
     vm_running: bool,
     initial_synced: bool,
+    needs_refresh: bool,
     override_path: Option<PathBuf>,
     recent_writes: HashMap<String, (f32, Instant)>,
     last_poll_connect_attempt: Option<Instant>,
@@ -635,6 +676,7 @@ impl VoicemeeterState {
         self.logged_in = false;
         self.vm_running = false;
         self.initial_synced = false;
+        self.needs_refresh = true;
         self.recent_writes.clear();
     }
     pub fn reconnect(&mut self) -> Result<()> {
@@ -652,6 +694,7 @@ impl VoicemeeterState {
             self.logged_in = true;
             self.vm_running = running;
             self.initial_synced = false;
+            self.needs_refresh = true;
         }
         Ok(self.remote.as_ref().unwrap())
     }
@@ -662,6 +705,7 @@ impl VoicemeeterState {
             if r.get_voicemeeter_type().is_ok() {
                 self.vm_running = true;
                 self.initial_synced = false;
+                self.needs_refresh = true;
             } else {
                 return Err(VmError::NotRunning);
             }
@@ -677,13 +721,14 @@ impl VoicemeeterState {
                 INITIAL_SYNC_POLL_INTERVAL,
             );
             self.initial_synced = true;
+            self.needs_refresh = true;
         }
         Ok(self.remote.as_ref().unwrap())
     }
     fn with_remote<T>(&mut self, f: impl FnOnce(&Remote) -> Result<T>) -> Result<T> {
         self.ensure_connected()?;
         let res = f(self.remote.as_ref().unwrap());
-        if matches!(res, Err(VmError::Call(_))) {
+        if res.as_ref().is_err_and(is_connection_error) {
             self.drop_session();
         }
         res
@@ -760,7 +805,7 @@ impl VoicemeeterState {
             .as_ref()
             .unwrap()
             .run_voicemeeter(v_type.unwrap_or(2));
-        if matches!(res, Err(VmError::Call(_))) {
+        if res.as_ref().is_err_and(is_connection_error) {
             self.drop_session();
         }
         res
@@ -771,11 +816,13 @@ impl VoicemeeterState {
     pub fn execute(&mut self, action: &str, args: &Value) -> Result<Option<(String, Value)>> {
         if action == "vm-restart" {
             self.recent_writes.clear();
+            self.needs_refresh = true;
             return self
                 .with_remote(|r| r.set_parameters("Command.Restart=1;"))
                 .map(|()| None);
         }
         if action == "vm-set-output" {
+            self.needs_refresh = true;
             return self.set_output(args).map(|()| None);
         }
         let bad = |f, m: &str| VmError::BadPayload(f, m.into());
@@ -803,7 +850,7 @@ impl VoicemeeterState {
             .ok_or_else(|| bad("param", "missing"))?;
         check_target(num, param)?;
         let idx = format!("{kind}[{num}].{param}");
-        let is_gain = param.eq_ignore_ascii_case("Gain");
+        let slider_bounds = is_slider_param(param).then(|| slider_param_range(param));
 
         // Validate payload values before attempting to connect so bad payloads fail fast.
         let parsed_val = match base {
@@ -812,15 +859,18 @@ impl VoicemeeterState {
         };
 
         self.ensure_connected()?;
+        // Any execute() call may consume `VBVMR_IsParametersDirty()` (either draining before
+        // write or polling after write), so the next background poll must re-read all tracked
+        // targets rather than trusting a cleared dirty flag.
+        self.needs_refresh = true;
         let res = (|| -> Result<Option<(String, Value)>> {
             let r = self.remote.as_ref().unwrap();
             match base {
                 "vm-set" => {
                     let raw_v = parsed_val.unwrap() as f32;
-                    let v = if is_gain {
-                        raw_v.clamp(GAIN_MIN, GAIN_MAX)
-                    } else {
-                        raw_v
+                    let v = match slider_bounds {
+                        Some((min, max)) => raw_v.clamp(min, max),
+                        None => raw_v,
                     };
                     let before = r.get_parameter_float(&idx).ok();
                     let synced = r.set_parameter_float(&idx, v, before, false)?;
@@ -864,10 +914,9 @@ impl VoicemeeterState {
                         r.get_parameter_float(&idx)
                     })?;
                     let raw_target = cur + d;
-                    let target = if is_gain {
-                        raw_target.clamp(GAIN_MIN, GAIN_MAX)
-                    } else {
-                        raw_target
+                    let target = match slider_bounds {
+                        Some((min, max)) => raw_target.clamp(min, max),
+                        None => raw_target,
                     };
                     let synced = r.set_parameter_float(&idx, target, Some(cur), false)?;
                     if synced.is_some() {
@@ -886,15 +935,15 @@ impl VoicemeeterState {
                 }
                 "vm-slider" => {
                     let slider_v = parsed_val.unwrap().clamp(0.0, 1.0);
-                    let g = slider_gain(slider_v);
-                    r.set_parameter_float_nowait(&idx, g)?;
-                    self.recent_writes.insert(idx, (g, Instant::now()));
+                    let raw = slider_value_for_param(param, slider_v);
+                    r.set_parameter_float_nowait(&idx, raw)?;
+                    self.recent_writes.insert(idx, (raw, Instant::now()));
                     Ok(Some((vm_key(is_bus, num, param), json!(round3(slider_v)))))
                 }
                 other => Err(bad("action", other)),
             }
         })();
-        if matches!(res, Err(VmError::Call(_))) {
+        if res.as_ref().is_err_and(is_connection_error) {
             self.drop_session();
         }
         res
@@ -902,13 +951,24 @@ impl VoicemeeterState {
 
     /// Cheap background poll for Voicemeeter live state: checks `VBVMR_IsParametersDirty()`
     /// and reads only the requested `targets` when Voicemeeter reports a change (or when
-    /// `force_read` is true on initial connect / board update).
+    /// `force_read` / `needs_refresh` is true).
     pub fn poll_changes(
         &mut self,
         targets: &[VmTarget],
         force_read: bool,
     ) -> Option<serde_json::Map<String, Value>> {
-        if !SUPPORTED || targets.is_empty() {
+        if !SUPPORTED {
+            return None;
+        }
+        self.poll_changes_inner(targets, force_read)
+    }
+
+    fn poll_changes_inner(
+        &mut self,
+        targets: &[VmTarget],
+        force_read: bool,
+    ) -> Option<serde_json::Map<String, Value>> {
+        if targets.is_empty() {
             return None;
         }
         let was_connected = self.logged_in && self.vm_running;
@@ -924,12 +984,13 @@ impl VoicemeeterState {
                 return None;
             }
         }
-        let force = force_read || !was_connected;
+        let force = force_read || !was_connected || self.needs_refresh;
         let r = self.remote.as_ref()?;
         let rc = r.is_parameters_dirty();
         if rc < 0 {
             self.vm_running = false;
             self.initial_synced = false;
+            self.needs_refresh = true;
             self.last_poll_connect_attempt = Some(Instant::now());
             return None;
         }
@@ -944,32 +1005,42 @@ impl VoicemeeterState {
             );
         }
         let mut out = serde_json::Map::new();
+        let mut skipped_recent = false;
         for t in targets {
             let path = t.param_path();
             match r.get_parameter_float_raw(&path) {
                 Ok(raw) => {
                     if let Some(&(expected, at)) = self.recent_writes.get(&path) {
                         if at.elapsed() < RECENT_WRITE_TTL && (raw - expected).abs() > 0.05 {
+                            skipped_recent = true;
                             continue;
                         }
                         self.recent_writes.remove(&path);
                     }
-                    let val = if t.is_slider || t.param.eq_ignore_ascii_case("Gain") {
-                        json!(round3(gain_to_slider(raw)))
+                    let val = if t.is_slider || is_slider_param(&t.param) {
+                        json!(round3(param_to_slider(&t.param, raw)))
                     } else {
                         json!(if raw.round() != 0.0 { "ON" } else { "OFF" })
                     };
                     out.insert(t.state_key(), val);
                 }
-                Err(VmError::Call(_)) => {
+                Err(ref e) if is_param_error(e) => {
+                    // Unsupported strip/bus index or parameter on this Voicemeeter edition
+                    // (rc == -3 / -5): skip just this tile so the rest keep syncing.
+                }
+                Err(ref e) if is_connection_error(e) => {
                     self.vm_running = false;
                     self.initial_synced = false;
+                    self.needs_refresh = true;
                     self.last_poll_connect_attempt = Some(Instant::now());
                     return None;
                 }
                 Err(_) => {}
             }
         }
+        // Keep `needs_refresh` armed if any target was skipped by a `recent_writes` TTL so
+        // the next poll after expiry reconciles any missed external change or timed-out write.
+        self.needs_refresh = skipped_recent;
         (!out.is_empty()).then_some(out)
     }
 
@@ -982,6 +1053,7 @@ impl VoicemeeterState {
     fn read_param(&mut self, kind: &str, n: i64, p: &str) -> Result<f32> {
         check_target(n, p)?;
         let idx = format!("{kind}[{n}].{p}");
+        self.needs_refresh = true;
         self.with_remote(|r| r.get_parameter_float(&idx))
     }
     fn set_output(&mut self, args: &Value) -> Result<()> {
@@ -1411,7 +1483,251 @@ mod tests {
             vm_state_update(false, 2, "Gain", false, 0.0),
             Some(("vm-strip-2-Gain".into(), json!(0.833)))
         );
+        assert_eq!(
+            vm_state_update(false, 0, "Comp", false, 0.0),
+            Some(("vm-strip-0-Comp".into(), json!(0.0)))
+        );
+        assert_eq!(
+            vm_state_update(false, 0, "Gate", false, 5.0),
+            Some(("vm-strip-0-Gate".into(), json!(0.5)))
+        );
+        assert!((slider_value_for_param("Comp", 0.5) - 5.0).abs() < 1e-6);
         assert_eq!(vm_state_update(false, 0, "Pan_x", false, 0.5), None);
+    }
+
+    #[test]
+    fn small_increment_does_not_match_pre_write_value() {
+        use std::cell::Cell;
+        let applied = Cell::new(false);
+        let polls = Cell::new(0);
+        let got = wait_for_param_value(
+            || {
+                let n = polls.get() + 1;
+                polls.set(n);
+                if n == 3 {
+                    applied.set(true);
+                    1
+                } else {
+                    0
+                }
+            },
+            || Ok(if applied.get() { 0.02 } else { 0.0 }),
+            0.02,
+            Some(0.0),
+            false,
+            SET_PARAMS_WAIT_MAX,
+            Duration::from_millis(1),
+        );
+        assert_eq!(got, Some(0.02));
+        assert!(
+            polls.get() >= 3,
+            "small step +0.02 must wait until applied, not match before=0.0"
+        );
+    }
+
+    #[test]
+    fn mock_dll_unsupported_param_skips_and_consumed_dirty_still_refreshes() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct MockDll {
+            login_rc: i32,
+            type_rc: i32,
+            dirty: i32,
+            params: HashMap<String, std::result::Result<f32, i32>>,
+            defer_writes: bool,
+        }
+        static MOCK: Mutex<Option<MockDll>> = Mutex::new(None);
+        fn with_mock<R>(f: impl FnOnce(&mut MockDll) -> R) -> R {
+            let mut g = MOCK.lock().unwrap_or_else(|p| p.into_inner());
+            f(g.get_or_insert_with(MockDll::default))
+        }
+
+        extern "system" fn m_login() -> i32 {
+            with_mock(|m| m.login_rc)
+        }
+        extern "system" fn m_logout() -> i32 {
+            0
+        }
+        extern "system" fn m_dirty() -> i32 {
+            with_mock(|m| {
+                let d = m.dirty;
+                if d == 1 {
+                    m.dirty = 0;
+                }
+                d
+            })
+        }
+        extern "system" fn m_get(name: *const u8, out: *mut f32) -> i32 {
+            let k = unsafe { CStr::from_ptr(name as *const _) }
+                .to_string_lossy()
+                .into_owned();
+            with_mock(|m| match m.params.get(&k).copied() {
+                Some(Ok(v)) => {
+                    unsafe { *out = v };
+                    0
+                }
+                Some(Err(rc)) => rc,
+                None => -3,
+            })
+        }
+        extern "system" fn m_set_float(name: *const u8, val: f32) -> i32 {
+            let k = unsafe { CStr::from_ptr(name as *const _) }
+                .to_string_lossy()
+                .into_owned();
+            with_mock(|m| {
+                if !m.defer_writes {
+                    m.params.insert(k, Ok(val));
+                    m.dirty = 1;
+                }
+                0
+            })
+        }
+        extern "system" fn m_set_params(_: *const u8) -> i32 {
+            0
+        }
+        extern "system" fn m_type(out: *mut i32) -> i32 {
+            with_mock(|m| {
+                if m.type_rc == 0 {
+                    unsafe { *out = 1 };
+                }
+                m.type_rc
+            })
+        }
+
+        fn mock_state() -> VoicemeeterState {
+            let mut s = VoicemeeterState::new();
+            s.remote = Some(Remote {
+                symbols: Symbols {
+                    login: m_login,
+                    logout: m_logout,
+                    is_parameters_dirty: m_dirty,
+                    get_parameter_float: m_get,
+                    set_parameters: m_set_params,
+                    set_parameter_float: Some(m_set_float),
+                    get_voicemeeter_type: Some(m_type),
+                    get_voicemeeter_version: None,
+                    get_parameter_string: None,
+                    run_voicemeeter: None,
+                    module: std::ptr::null_mut(),
+                },
+                path: PathBuf::from("mock.dll"),
+            });
+            s
+        }
+
+        let _lock = live_lock();
+        with_mock(|m| {
+            *m = MockDll {
+                login_rc: -2, // already logged in should succeed
+                type_rc: 0,
+                dirty: 1,
+                params: HashMap::from([
+                    ("Strip[0].Mute".into(), Ok(1.0)),
+                    ("Strip[1].Mute".into(), Ok(0.0)),
+                    ("Strip[0].Comp".into(), Ok(0.0)),
+                    ("Strip[7].Mute".into(), Err(-3)), // unsupported on Basic/Banana
+                ]),
+                defer_writes: false,
+            };
+        });
+
+        let mut vm = mock_state();
+        let targets = vec![
+            VmTarget {
+                is_bus: false,
+                number: 0,
+                param: "Mute".into(),
+                is_slider: false,
+            },
+            VmTarget {
+                is_bus: false,
+                number: 1,
+                param: "Mute".into(),
+                is_slider: false,
+            },
+            VmTarget {
+                is_bus: false,
+                number: 0,
+                param: "Comp".into(),
+                is_slider: true,
+            },
+            VmTarget {
+                is_bus: false,
+                number: 7,
+                param: "Mute".into(),
+                is_slider: false,
+            },
+        ];
+
+        // Blocker #1: Strip[7] returning -3 skips only Strip[7]; Strip[0]/Strip[1]/Comp succeed
+        // and Voicemeeter stays marked running.
+        let snap = vm.poll_changes_inner(&targets, true).unwrap();
+        assert_eq!(snap.get("vm-strip-0-Mute"), Some(&json!("ON")));
+        assert_eq!(snap.get("vm-strip-1-Mute"), Some(&json!("OFF")));
+        assert_eq!(snap.get("vm-strip-0-Comp"), Some(&json!(0.0)));
+        assert!(!snap.contains_key("vm-strip-7-Mute"));
+        assert!(vm.logged_in && vm.vm_running && !vm.needs_refresh);
+
+        // Execute against an unsupported parameter (-3) returns Call(_, -3) without dropping session.
+        let err = vm
+            .execute("vm-toggle-strip", &json!({"number": 7, "param": "Mute"}))
+            .unwrap_err();
+        assert!(matches!(err, VmError::Call("VBVMR_GetParameterFloat", -3)));
+        assert!(vm.remote.is_some() && vm.logged_in && vm.vm_running);
+
+        // Blocker #4 (case A): external change on Strip[1] happens right before a tap on Strip[0].
+        // The tap consumes `dirty == 1`, yet `needs_refresh` forces the next poll to read Strip[1].
+        with_mock(|m| {
+            m.params.insert("Strip[1].Mute".into(), Ok(1.0));
+            m.dirty = 1;
+        });
+        let upd = vm
+            .execute("vm-toggle-strip", &json!({"number": 0, "param": "Mute"}))
+            .unwrap();
+        assert_eq!(upd, Some(("vm-strip-0-Mute".into(), json!("OFF"))));
+        with_mock(|m| assert_eq!(m.dirty, 0));
+        let snap = vm.poll_changes_inner(&targets, false).unwrap();
+        assert_eq!(snap.get("vm-strip-0-Mute"), Some(&json!("OFF")));
+        assert_eq!(snap.get("vm-strip-1-Mute"), Some(&json!("ON")));
+        assert!(!vm.needs_refresh);
+
+        // Subsequent clean poll returns None.
+        assert!(vm.poll_changes_inner(&targets, false).is_none());
+
+        // Blocker #4 (case C): external change during an active recent_writes TTL keeps
+        // `needs_refresh` armed so the poll after TTL expiry reconciles even with dirty == 0.
+        vm.recent_writes
+            .insert("Strip[0].Mute".into(), (1.0, Instant::now()));
+        with_mock(|m| {
+            m.params.insert("Strip[0].Mute".into(), Ok(0.0));
+            m.dirty = 1;
+        });
+        let snap = vm.poll_changes_inner(&targets, false).unwrap();
+        assert!(!snap.contains_key("vm-strip-0-Mute"));
+        assert!(
+            vm.needs_refresh,
+            "TTL skip must keep needs_refresh armed for post-TTL reconciliation"
+        );
+        // Age the recent_writes entry past TTL and poll again with dirty == 0 -> reconciles!
+        vm.recent_writes.insert(
+            "Strip[0].Mute".into(),
+            (
+                1.0,
+                Instant::now() - RECENT_WRITE_TTL - Duration::from_millis(5),
+            ),
+        );
+        let snap = vm.poll_changes_inner(&targets, false).unwrap();
+        assert_eq!(snap.get("vm-strip-0-Mute"), Some(&json!("OFF")));
+        assert!(!vm.needs_refresh);
+
+        // Real connection loss (-2) DOES mark vm_running = false and return None.
+        with_mock(|m| {
+            m.params.insert("Strip[0].Mute".into(), Err(-2));
+            m.dirty = 1;
+        });
+        assert!(vm.poll_changes_inner(&targets, false).is_none());
+        assert!(!vm.vm_running && vm.needs_refresh);
     }
 
     fn live_lock() -> std::sync::MutexGuard<'static, ()> {

@@ -188,59 +188,85 @@ pub async fn speaker_watch<F: ClientFeed>(
 const VM_POLL_TICK: Duration = Duration::from_millis(75);
 /// Re-check interval while no consumers or no Voicemeeter tiles exist.
 const VM_IDLE_POLL: Duration = Duration::from_millis(500);
-/// Periodic board target refresh when `board_gen()` is static (e.g. headless read-only server).
+/// Periodic board target refresh when `board_gen()` is static (headless read-only server).
 const VM_TARGET_REFRESH: Duration = Duration::from_secs(30);
 
 fn collect_vm_targets(backend: &Arc<dyn Backend>) -> Vec<(bool, i64, String, bool)> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for buttons in backend.all_buttons_by_board().into_values() {
-        for b in buttons {
-            if let Some(t) = pulpit_vm::parse_vm_target(&b.kind, b.command.as_deref()) {
-                let key = (t.is_bus, t.number, t.param.clone(), t.is_slider);
-                if seen.insert(key.clone()) {
-                    out.push(key);
-                }
+    for b in backend.all_buttons_meta() {
+        if let Some(t) = pulpit_vm::parse_vm_target(&b.kind, b.command.as_deref()) {
+            let key = (t.is_bus, t.number, t.param.clone(), t.is_slider);
+            if seen.insert(key.clone()) {
+                out.push(key);
             }
         }
     }
     out
 }
 
-/// Voicemeeter live-state watcher: polls `VBVMR_IsParametersDirty()` while at least one
-/// consumer is attached and at least one board has a Voicemeeter toggle or slider tile.
-/// No-op on non-Windows platforms.
+/// Voicemeeter live-state watcher and push forwarder.
+///
+/// Owns both `vm_push_rx` (immediate updates from taps/sliders) and the Windows
+/// `VBVMR_IsParametersDirty()` poll under a single `ProducerGate` and merged `latest` map,
+/// so external changes in Voicemeeter are never suppressed by a separate gate and
+/// late-joining legacy clients or re-opened desktop windows receive current state cleanly.
+/// Pass `periodic_target_refresh = true` only when `board_gen()` does not advance on edits
+/// (e.g. read-only headless `pulpit-server`).
 pub async fn voicemeeter_watch<F: ClientFeed>(
     feed: Arc<F>,
     backend: Arc<dyn Backend>,
     consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
     board_gen: Arc<dyn Fn() -> u64 + Send + Sync + 'static>,
+    vm_push_rx: Rx<Value>,
+    periodic_target_refresh: bool,
 ) {
-    if !pulpit_vm::SUPPORTED {
-        return;
-    }
     voicemeeter_watch_every(
         feed,
         backend,
         consumers,
         board_gen,
+        vm_push_rx,
+        pulpit_vm::SUPPORTED,
         VM_POLL_TICK,
         VM_IDLE_POLL,
-        VM_TARGET_REFRESH,
+        periodic_target_refresh.then_some(VM_TARGET_REFRESH),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn voicemeeter_watch_every<F: ClientFeed>(
     feed: Arc<F>,
     backend: Arc<dyn Backend>,
     consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
     board_gen: Arc<dyn Fn() -> u64 + Send + Sync + 'static>,
+    mut vm_push_rx: Rx<Value>,
+    poll_enabled: bool,
     tick: Duration,
     idle_poll: Duration,
-    target_refresh: Duration,
+    target_refresh: Option<Duration>,
 ) {
     let mut gate = ProducerGate::default();
+    let mut latest = serde_json::Map::new();
+    let mut rx_open = true;
+
+    if !poll_enabled {
+        while let Some(snap) = vm_push_rx.recv().await {
+            if let Value::Object(obj) = snap {
+                latest.extend(obj);
+                forward_snapshot(
+                    &*feed,
+                    StatusApp::CustomValue,
+                    &mut gate,
+                    &Value::Object(latest.clone()),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
     let mut last_gen: Option<u64> = None;
     let mut last_scan: Option<std::time::Instant> = None;
     let mut targets: Vec<(bool, i64, String, bool)> = Vec::new();
@@ -248,46 +274,87 @@ async fn voicemeeter_watch_every<F: ClientFeed>(
     let mut was_idle = true;
 
     loop {
-        if consumers() == 0 {
+        let sleep_dur = if consumers() == 0 {
             was_idle = true;
-            tokio::time::sleep(idle_poll).await;
-            continue;
-        }
-        let g = board_gen();
-        let stale_scan = last_scan.is_none_or(|t| t.elapsed() >= target_refresh);
-        if last_gen != Some(g) || stale_scan {
-            let b = backend.clone();
-            if let Ok(next) = tokio::task::spawn_blocking(move || collect_vm_targets(&b)).await {
-                if next != targets {
-                    targets = next;
-                    force_read = true;
+            idle_poll
+        } else {
+            let g = board_gen();
+            let stale_scan =
+                target_refresh.is_some_and(|dur| last_scan.is_none_or(|t| t.elapsed() >= dur));
+            if last_gen != Some(g) || stale_scan {
+                let b = backend.clone();
+                if let Ok(next) = tokio::task::spawn_blocking(move || collect_vm_targets(&b)).await
+                {
+                    if next != targets {
+                        targets = next;
+                        force_read = true;
+                    }
                 }
+                last_gen = Some(g);
+                last_scan = Some(std::time::Instant::now());
             }
-            last_gen = Some(g);
-            last_scan = Some(std::time::Instant::now());
+            if was_idle {
+                was_idle = false;
+                force_read = true;
+            }
+            if targets.is_empty() {
+                if !latest.is_empty() {
+                    forward_snapshot(
+                        &*feed,
+                        StatusApp::CustomValue,
+                        &mut gate,
+                        &Value::Object(latest.clone()),
+                    )
+                    .await;
+                }
+                idle_poll
+            } else {
+                let (b, t, force) = (backend.clone(), targets.clone(), force_read);
+                if let Ok(Some(map)) =
+                    tokio::task::spawn_blocking(move || b.poll_voicemeeter(&t, force)).await
+                {
+                    force_read = false;
+                    latest.extend(map);
+                }
+                // Forward merged `latest` every active tick: gates and `StateEngine` drop
+                // unchanged scalars in O(k), while a re-opened desktop window or newly
+                // connected legacy client catches up automatically on the very next tick.
+                if !latest.is_empty() {
+                    forward_snapshot(
+                        &*feed,
+                        StatusApp::CustomValue,
+                        &mut gate,
+                        &Value::Object(latest.clone()),
+                    )
+                    .await;
+                }
+                tick
+            }
+        };
+
+        // Wake immediately on user-driven `vm_push_rx` updates instead of waiting for `sleep_dur`.
+        if rx_open {
+            tokio::select! {
+                biased;
+                pushed = vm_push_rx.recv() => match pushed {
+                    Some(Value::Object(obj)) => {
+                        latest.extend(obj);
+                        forward_snapshot(
+                            &*feed,
+                            StatusApp::CustomValue,
+                            &mut gate,
+                            &Value::Object(latest.clone()),
+                        )
+                        .await;
+                    }
+                    Some(_) => {}
+                    None => rx_open = false,
+                },
+                _ = tokio::time::sleep(sleep_dur) => {}
+            }
+        } else {
+            tokio::time::sleep(sleep_dur).await;
         }
-        if was_idle {
-            was_idle = false;
-            force_read = true;
-        }
-        if targets.is_empty() {
-            tokio::time::sleep(idle_poll).await;
-            continue;
-        }
-        let (b, t, force) = (backend.clone(), targets.clone(), force_read);
-        if let Ok(Some(map)) =
-            tokio::task::spawn_blocking(move || b.poll_voicemeeter(&t, force)).await
-        {
-            force_read = false;
-            forward_snapshot(
-                &*feed,
-                StatusApp::CustomValue,
-                &mut gate,
-                &Value::Object(map),
-            )
-            .await;
-        }
-        tokio::time::sleep(tick).await;
     }
 }
 
@@ -765,15 +832,18 @@ mod tests {
             let gen = gen.clone();
             Arc::new(move || gen.load(Relaxed))
         };
+        let (_push_tx, push_rx) = chan();
         let feed = FakeFeed::new();
         let watcher = tokio::spawn(voicemeeter_watch_every(
             feed.clone(),
             b.clone(),
             consumers,
             board_gen,
+            push_rx,
+            true,
             Duration::from_millis(15),
             Duration::from_millis(10),
-            Duration::from_secs(60),
+            None,
         ));
 
         // 0 consumers: never polls.
@@ -805,6 +875,115 @@ mod tests {
         assert!(polls[0].1, "first poll must force initial read");
         assert!(!polls[1].1, "subsequent poll must only read when dirty");
         assert_eq!(feed.val("ext.vm-strip-0-Mute"), Some(json!("ON")));
+
+        watcher.abort();
+    }
+
+    #[tokio::test]
+    async fn voicemeeter_watch_unified_gate_and_late_consumer_catchup() {
+        struct ToggleVmBackend {
+            next_poll: Mutex<Option<serde_json::Map<String, Value>>>,
+        }
+        impl Backend for ToggleVmBackend {
+            fn all_buttons_meta(&self) -> Vec<pulpit_db::ButtonRow> {
+                vec![pulpit_db::ButtonRow {
+                    id: 1,
+                    board_id: 1,
+                    kind: "vm-toggle-strip".into(),
+                    command: Some(r#"{"number":0,"param":"Mute"}"#.into()),
+                    ..Default::default()
+                }]
+            }
+            fn poll_voicemeeter(
+                &self,
+                _: &[(bool, i64, String, bool)],
+                _: bool,
+            ) -> Option<serde_json::Map<String, Value>> {
+                self.next_poll.lock().unwrap().take()
+            }
+        }
+
+        let mut init = serde_json::Map::new();
+        init.insert("vm-strip-0-Mute".into(), json!("OFF"));
+        let b = Arc::new(ToggleVmBackend {
+            next_poll: Mutex::new(Some(init)),
+        });
+        let (push_tx, push_rx) = chan();
+        let feed = FakeFeed::new();
+        let watcher = tokio::spawn(voicemeeter_watch_every(
+            feed.clone(),
+            b.clone(),
+            Arc::new(|| 1),
+            Arc::new(|| 1),
+            push_rx,
+            true,
+            Duration::from_millis(15),
+            Duration::from_millis(10),
+            None,
+        ));
+
+        // 1. Initial poll delivers OFF on all lanes.
+        let t0 = Instant::now();
+        while feed.bcast().is_empty() || feed.emits().is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            feed.emits().last().unwrap()["data"]["vm-strip-0-Mute"],
+            "OFF"
+        );
+
+        // 2. Tablet tap pushes ON through vm_push -> unified gate delivers ON immediately.
+        push_tx.send(json!({ "vm-strip-0-Mute": "ON" })).unwrap();
+        let t1 = Instant::now();
+        while feed.bcast().len() < 2 || feed.emits().len() < 2 {
+            assert!(t1.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            feed.emits().last().unwrap()["data"]["vm-strip-0-Mute"],
+            "ON"
+        );
+
+        // 3. External unmute in Voicemeeter -> watcher polls OFF -> MUST NOT be suppressed!
+        let mut ext_off = serde_json::Map::new();
+        ext_off.insert("vm-strip-0-Mute".into(), json!("OFF"));
+        *b.next_poll.lock().unwrap() = Some(ext_off);
+        let t2 = Instant::now();
+        while feed.bcast().len() < 3 || feed.emits().len() < 3 {
+            assert!(t2.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            feed.emits().last().unwrap()["data"]["vm-strip-0-Mute"],
+            "OFF"
+        );
+        assert!(feed.bcast().last().unwrap().contains("\"OFF\""));
+
+        // 4. Desktop window hides & legacy leaves while state flips to ON, then both return
+        //    with NO new Voicemeeter dirty pulse -> both catch up automatically!
+        feed.delivers.store(false, Relaxed);
+        feed.legacy.store(false, Relaxed);
+        push_tx.send(json!({ "vm-strip-0-Mute": "ON" })).unwrap();
+        let t3 = Instant::now();
+        while feed.val("ext.vm-strip-0-Mute") != Some(json!("ON")) {
+            assert!(t3.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!((feed.bcast().len(), feed.emits().len()), (3, 3));
+
+        feed.delivers.store(true, Relaxed);
+        feed.legacy.store(true, Relaxed);
+        let t4 = Instant::now();
+        while feed.bcast().len() < 4 || feed.emits().len() < 4 {
+            assert!(t4.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            feed.emits().last().unwrap()["data"]["vm-strip-0-Mute"],
+            "ON"
+        );
+        assert!(feed.bcast().last().unwrap().contains("\"ON\""));
 
         watcher.abort();
     }

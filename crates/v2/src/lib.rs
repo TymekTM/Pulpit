@@ -66,10 +66,11 @@ const LEADING_COALESCE: Duration = Duration::from_millis(5);
 /// most one frame per `interval`.
 pub async fn run_flusher(engine: Arc<StateEngine>, hub: Arc<V2Hub>, interval: Duration) {
     let mut last_flush: Option<tokio::time::Instant> = None;
+    let mut retry_delay = Duration::ZERO;
     loop {
         engine.wait_dirty().await;
         let wait = match last_flush {
-            Some(prev) => interval.saturating_sub(prev.elapsed()),
+            Some(prev) => interval.max(retry_delay).saturating_sub(prev.elapsed()),
             None => Duration::ZERO,
         };
         let delay = wait.max(interval.min(LEADING_COALESCE));
@@ -91,7 +92,10 @@ pub async fn run_flusher(engine: Arc<StateEngine>, hub: Arc<V2Hub>, interval: Du
             let skipped = hub.broadcast_patch_to_welcomed(&frame);
             last_flush = Some(tokio::time::Instant::now());
             if skipped {
+                retry_delay = LEADING_COALESCE;
                 engine.mark_dirty(changes.iter().map(|c| c.channel.as_str()));
+            } else {
+                retry_delay = Duration::ZERO;
             }
         }
     }

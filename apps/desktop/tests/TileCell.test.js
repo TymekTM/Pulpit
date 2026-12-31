@@ -222,6 +222,22 @@ describe("TileCell interaction & sliders", () => {
     }
     expect(vm.emitted("slider").at(-1)[0]).toBeCloseTo(VM_SLIDER_RESET, 10);
 
+    // After dragging a live-synced slider, subsequent external live updates move the fill.
+    const synced = slider(
+      { type: "vm-slider-strip", command: JSON.stringify({ number: 0, param: "Gain" }) },
+      { customValues: { "vm-strip-0-Gain": 0.5 } },
+    );
+    const sCap = stubRect(synced);
+    await sCap.trigger("pointerdown", { clientY: 25, pointerId: 1 });
+    // Live update arriving mid-drag does not snap the slider away from the pointer.
+    await synced.setProps({ customValues: { "vm-strip-0-Gain": 0.1 } });
+    expect(synced.find(".slider-fill").attributes("style")).toContain("height: 75%");
+    window.dispatchEvent(new MouseEvent("pointerup", { clientY: 25 }));
+    expect(synced.find(".slider-fill").attributes("style")).toContain("height: 75%");
+    // Once released, a new external live value takes over cleanly.
+    await synced.setProps({ customValues: { "vm-strip-0-Gain": 0.2 } });
+    expect(synced.find(".slider-fill").attributes("style")).toContain("height: 20%");
+
     const spk = slider(), spkCap = stubRect(spk);
     for (let i = 0; i < 2; i++) {
       await spkCap.trigger("pointerdown", { clientY: 10, pointerId: 1 });

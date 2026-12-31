@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onUnmounted, ref, watchEffect } from "vue";
+import { computed, onUnmounted, ref, watch, watchEffect } from "vue";
 import { stateActive, vmStateKey, VM_SLIDER_RESET, parsePlanWindows, statusProgressAt, mmss, tileIconScale, clamp } from "../catalog";
 import { resolveStatusArt, payloadReceivedAt, windowVisible } from "../statusMedia";
 import { t } from "../i18n";
@@ -233,6 +233,8 @@ function onTap() {
 }
 
 const sliderVal = ref(null);
+let draggingSlider = false;
+let liveAtRelease = null;
 let lastTapAt = -Infinity;
 
 function sliderResetValue() {
@@ -253,14 +255,25 @@ function sliderKey() {
   return null;
 }
 
-function sliderValue() {
-  if (sliderVal.value != null) return sliderVal.value;
+const liveSliderVal = computed(() => {
   const k = sliderKey();
   const live = k ? Number(props.customValues[k]) : NaN;
-  return Number.isFinite(live) ? clamp(live, 0, 1) : 0.5;
+  return Number.isFinite(live) ? clamp(live, 0, 1) : null;
+});
+
+watch(liveSliderVal, (next) => {
+  if (!draggingSlider && sliderVal.value != null && next != null && next !== liveAtRelease) {
+    sliderVal.value = null;
+  }
+});
+
+function sliderValue() {
+  if (sliderVal.value != null) return sliderVal.value;
+  return liveSliderVal.value ?? 0.5;
 }
 
 function startSlider(event) {
+  draggingSlider = true;
   const rect = event.currentTarget.getBoundingClientRect();
   try { event.currentTarget.setPointerCapture(event.pointerId); } catch {}
   const setVal = (e) => { sliderVal.value = clamp(1 - (e.clientY - rect.top) / rect.height, 0, 1); };
@@ -280,6 +293,8 @@ function startSlider(event) {
   const onUp = (e) => {
     for (const ev of ["pointermove", "pointerup", "pointercancel"]) window.removeEventListener(ev, ev === "pointermove" ? onMove : onUp);
     send(true);
+    draggingSlider = false;
+    liveAtRelease = liveSliderVal.value;
     lastTapAt = Math.abs(e.clientY - startY) < 6 ? performance.now() : -Infinity;
   };
   window.addEventListener("pointermove", onMove);
@@ -300,6 +315,7 @@ function onTileKeydown(event) {
   if (!props.touch || props.tile.mode !== "slider" || step === undefined) return;
   event.preventDefault();
   event.stopPropagation();
+  liveAtRelease = liveSliderVal.value;
   sliderVal.value = clamp(sliderValue() + step, 0, 1);
   emit("slider", sliderVal.value);
 }

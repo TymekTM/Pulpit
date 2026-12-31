@@ -580,6 +580,8 @@ fn setup_core(app: AppHandle) -> DesktopState {
         backend.clone() as Arc<dyn Backend>,
         make_consumers(),
         vm_board_gen,
+        vm_push_rx,
+        v2.is_none(),
     ));
     for rx in [
         pulpit_sysinfo::spawn_push(make_consumers()),
@@ -587,7 +589,6 @@ fn setup_core(app: AppHandle) -> DesktopState {
         tools_rx,
         pet_rx,
         discord_push_rx,
-        vm_push_rx,
         pulpit_season::spawn_push(season_rx),
         obs_push_rx,
     ] {
@@ -649,6 +650,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
             listener,
             app_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .tcp_nodelay(true)
         .await
         {
             tracing::error!("legacy server stopped: {e}");

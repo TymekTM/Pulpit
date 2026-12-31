@@ -33,6 +33,14 @@ pub trait Backend: Send + Sync + 'static {
             .map(|b| (b.id, self.get_buttons_by_board(b.id)))
             .collect()
     }
+    /// Every button across all boards without base64 image blobs, for lightweight
+    /// background target scans (e.g. Voicemeeter live-state watcher).
+    fn all_buttons_meta(&self) -> Vec<pulpit_db::ButtonRow> {
+        self.all_buttons_by_board()
+            .into_values()
+            .flatten()
+            .collect()
+    }
     fn get_button(&self, _id: i64) -> Option<pulpit_db::ButtonRow> {
         None
     }

@@ -193,6 +193,8 @@ async fn main() -> anyhow::Result<()> {
         state.backend.clone(),
         consumers(),
         Arc::new(|| 0),
+        vm_push_rx,
+        true,
     ));
     let aidev_config = env_path("PULPIT_AIDEV_CONFIG", data_dir.join("aidev.json"));
     let season_mode =
@@ -205,7 +207,6 @@ async fn main() -> anyhow::Result<()> {
         pulpit_season::spawn_push_fixed(season_mode),
         obs_push_rx,
         discord_push_rx,
-        vm_push_rx,
     ] {
         tokio::spawn(pulpit_host::forward_producer(feed.clone(), rx));
     }
@@ -270,6 +271,7 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .tcp_nodelay(true)
     .with_graceful_shutdown(async move {
         wait_for_terminate().await;
         pet_on_exit.flush();
