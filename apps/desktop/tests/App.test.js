@@ -120,11 +120,11 @@ describe("App live state", () => {
     expect(w.vm.customValues).toEqual({ cpu: 2, ram: 3 });
 
     window.dispatchEvent(new Event("blur"));
-    expect(document.documentElement.classList.contains("window-inactive")).toBe(true);
-    window.dispatchEvent(new Event("focus"));
     expect(document.documentElement.classList.contains("window-inactive")).toBe(false);
 
-    window.dispatchEvent(new Event("blur"));
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(document.documentElement.classList.contains("window-inactive")).toBe(true);
     w.unmount();
     expect(document.documentElement.classList.contains("window-inactive")).toBe(false);
   });

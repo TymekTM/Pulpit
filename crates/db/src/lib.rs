@@ -231,9 +231,13 @@ fn wal_sidecars_missing(path: &Path) -> bool {
 #[derive(Debug)]
 pub struct Db {
     conn: Connection,
+    read_only: bool,
 }
 
 impl Db {
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
     pub fn open_read_only(path: Option<&Path>) -> Result<Db> {
         let path = path.map(Path::to_path_buf).unwrap_or_else(default_db_path);
         if !path.exists() {
@@ -250,13 +254,19 @@ impl Db {
             }
         })?;
         tracing::info!(path = %path.display(), "opened pulpitApp database (read-only)");
-        Ok(Db { conn })
+        Ok(Db {
+            conn,
+            read_only: true,
+        })
     }
     pub fn open_or_create(path: &Path) -> Result<Db> {
         let conn = Connection::open(path)?;
         conn.execute_batch(RW_TUNING)?;
         create_schema(&conn)?;
-        Ok(Db { conn })
+        Ok(Db {
+            conn,
+            read_only: false,
+        })
     }
     pub fn open_read_write(path: Option<&Path>) -> Result<Db> {
         let path = path.map(Path::to_path_buf).unwrap_or_else(default_db_path);
@@ -280,7 +290,10 @@ impl Db {
         }
         conn.execute_batch(INDEX_SHORTCUTS_BOARD)?;
         tracing::info!(path = %path.display(), "opened pulpitApp database (read-write)");
-        Ok(Db { conn })
+        Ok(Db {
+            conn,
+            read_only: false,
+        })
     }
 
     fn list<R: SqlRow>(&self, tail: &str, p: impl Params) -> Result<Vec<R>> {

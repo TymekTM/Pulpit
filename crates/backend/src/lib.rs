@@ -22,7 +22,8 @@ const HOT_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct SqlBackend {
     db: Mutex<Db>,
-    button_meta_cache: RwLock<HashMap<i64, Option<ButtonRow>>>,
+    cache_button_meta: bool,
+    button_meta_cache: RwLock<HashMap<i64, ButtonRow>>,
     input: Mutex<Option<Box<dyn pulpit_actions::Input + Send>>>,
     extensions: Option<Arc<ExtManager>>,
     voicemeeter: Mutex<VoicemeeterState>,
@@ -48,8 +49,10 @@ pub struct SqlBackend {
 
 impl SqlBackend {
     pub fn new(db: Db) -> Self {
+        let cache_button_meta = !db.is_read_only();
         Self {
             db: Mutex::new(db),
+            cache_button_meta,
             button_meta_cache: RwLock::new(HashMap::new()),
             input: Mutex::new(None),
             extensions: None,
@@ -789,18 +792,22 @@ impl Backend for SqlBackend {
         self.db_or("get_button", |db| db.get_button(id))
     }
     fn get_button_meta(&self, id: i64) -> Option<ButtonRow> {
+        if !self.cache_button_meta {
+            return self.db_or("get_button_meta", |db| db.get_button_meta(id));
+        }
         if let Some(hit) = self.button_meta_cache.read().unwrap().get(&id) {
-            return hit.clone();
+            return Some(hit.clone());
         }
         let db = self.db.lock().unwrap();
         match db.get_button_meta(id) {
-            Ok(row) => {
+            Ok(Some(row)) => {
                 self.button_meta_cache
                     .write()
                     .unwrap()
                     .insert(id, row.clone());
-                row
+                Some(row)
             }
+            Ok(None) => None,
             Err(e) => {
                 tracing::error!("get_button_meta failed: {e}");
                 None
@@ -1656,12 +1663,12 @@ mod tests {
         b.move_button_to_board(t1, b2, 1, 1, 1, 1).unwrap();
         assert_eq!(b.get_button_meta(t1).unwrap().board_id, b2);
 
-        // delete_button invalidates cache and caches None.
+        // delete_button invalidates cache and does not negative-cache None.
         b.delete_button(t1).unwrap();
         assert!(b.get_button_meta(t1).is_none());
-        assert!(b.button_meta_cache.read().unwrap().contains_key(&t1));
+        assert!(!b.button_meta_cache.read().unwrap().contains_key(&t1));
 
-        // create_button clears cache (including cached misses).
+        // create_button clears cache.
         let t2 = b.create_button(b2, "url", "button", 0, 0).unwrap();
         assert!(b.button_meta_cache.read().unwrap().is_empty());
         assert_eq!(b.get_button_meta(t2).unwrap().kind, "url");
@@ -1677,9 +1684,23 @@ mod tests {
         assert!(b.get_button_meta(t3).is_none());
 
         // import_boards clears cache.
-        assert!(b.get_button_meta(9999).is_none());
+        let t4 = b.create_button(b1, "url", "button", 0, 0).unwrap();
+        assert_eq!(b.get_button_meta(t4).unwrap().kind, "url");
         b.import_boards(&[sample_board()]).unwrap();
         assert!(b.button_meta_cache.read().unwrap().is_empty());
+
+        // Read-only connections (headless server) skip the cache so external edits are seen immediately.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ro.db");
+        let rw = SqlBackend::new(Db::open_read_write(Some(&db_path)).unwrap());
+        let bid = rw.create_board("RO", "#2c3e50", 4, 3).unwrap();
+        let tid = rw.create_button(bid, "url", "button", 0, 0).unwrap();
+        let ro = SqlBackend::new(Db::open_read_only(Some(&db_path)).unwrap());
+        assert_eq!(ro.get_button_meta(tid).unwrap().kind, "url");
+        let mut edited = rw.get_button(tid).unwrap();
+        edited.kind = "key".into();
+        rw.update_button(&edited).unwrap();
+        assert_eq!(ro.get_button_meta(tid).unwrap().kind, "key");
     }
 
     #[test]

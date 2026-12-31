@@ -207,7 +207,7 @@ fn check_rc(rc: i32, name: S) -> Result<()> {
         Ok(())
     }
 }
-const SET_PARAMS_WAIT_MAX: Duration = Duration::from_millis(25);
+const SET_PARAMS_WAIT_MAX: Duration = Duration::from_millis(200);
 const SET_PARAMS_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const GET_PARAM_WAIT_MAX: Duration = Duration::from_millis(20);
 const GET_PARAM_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -219,6 +219,36 @@ fn wait_while_dirty(
 ) {
     let deadline = Instant::now() + max_wait;
     while is_dirty() == 1 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(poll_interval.min(deadline - now));
+    }
+}
+
+/// Waits for Voicemeeter to apply a just-written parameter update: `VBVMR_SetParameters` is
+/// asynchronous (processed on Voicemeeter's ~20 ms tick), so `VBVMR_IsParametersDirty` starts
+/// at `0` immediately after the write, flips to `1` once Voicemeeter publishes the updated
+/// mirror, and then returns to `0`. Polling until `1` is observed and drained (capped at
+/// `max_wait`) avoids both the old fixed 200 ms sleep and returning before the write lands.
+fn wait_for_param_sync(
+    mut is_dirty: impl FnMut() -> i32,
+    max_wait: Duration,
+    poll_interval: Duration,
+) {
+    let deadline = Instant::now() + max_wait;
+    let mut saw_dirty = false;
+    loop {
+        let rc = is_dirty();
+        if rc < 0 {
+            break;
+        }
+        if rc == 1 {
+            saw_dirty = true;
+        } else if saw_dirty {
+            break;
+        }
         let now = Instant::now();
         if now >= deadline {
             break;
@@ -307,8 +337,15 @@ impl Remote {
         Ok(v)
     }
     pub fn set_parameters(&self, text: &str) -> Result<()> {
-        self.set_parameters_nowait(text)?;
+        // Clear any pending dirty flag from earlier unrelated changes so we observe the
+        // `0 -> 1 -> 0` transition caused by this write.
         wait_while_dirty(
+            || (self.symbols.is_parameters_dirty)(),
+            GET_PARAM_WAIT_MAX,
+            GET_PARAM_POLL_INTERVAL,
+        );
+        self.set_parameters_nowait(text)?;
+        wait_for_param_sync(
             || (self.symbols.is_parameters_dirty)(),
             SET_PARAMS_WAIT_MAX,
             SET_PARAMS_POLL_INTERVAL,
@@ -753,42 +790,54 @@ mod tests {
     }
 
     #[test]
-    fn wait_while_dirty_returns_immediately_polls_and_caps() {
-        let mut calls = 0;
-        let t0 = Instant::now();
-        wait_while_dirty(
-            || {
-                calls += 1;
-                0
-            },
-            SET_PARAMS_WAIT_MAX,
-            SET_PARAMS_POLL_INTERVAL,
-        );
-        assert_eq!(calls, 1);
-        assert!(t0.elapsed() < Duration::from_millis(20));
-
+    fn wait_helpers_sync_dirty_transition_and_cap() {
         let mut calls = 0;
         wait_while_dirty(
             || {
                 calls += 1;
                 i32::from(calls < 4)
             },
-            SET_PARAMS_WAIT_MAX,
-            SET_PARAMS_POLL_INTERVAL,
+            Duration::from_millis(25),
+            Duration::from_millis(1),
         );
         assert_eq!(calls, 4);
 
-        let mut calls = 0;
-        let t1 = Instant::now();
-        wait_while_dirty(
+        // Models Voicemeeter's ~15 ms async apply: dirty stays 0, flips to 1 when applied, then 0.
+        let t0 = Instant::now();
+        let mut phase = 0;
+        wait_for_param_sync(
             || {
-                calls += 1;
-                1
+                if phase == 0 && t0.elapsed() >= Duration::from_millis(12) {
+                    phase = 1;
+                    1
+                } else if phase == 1 {
+                    phase = 2;
+                    0
+                } else {
+                    0
+                }
             },
-            Duration::from_millis(15),
-            Duration::from_millis(3),
+            SET_PARAMS_WAIT_MAX,
+            SET_PARAMS_POLL_INTERVAL,
         );
-        assert!(calls >= 2);
+        assert_eq!(phase, 2);
+        assert!(t0.elapsed() >= Duration::from_millis(10));
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        // Negative return code aborts immediately; never-dirty caps at max_wait.
+        let mut err_calls = 0;
+        wait_for_param_sync(
+            || {
+                err_calls += 1;
+                -1
+            },
+            SET_PARAMS_WAIT_MAX,
+            SET_PARAMS_POLL_INTERVAL,
+        );
+        assert_eq!(err_calls, 1);
+
+        let t1 = Instant::now();
+        wait_for_param_sync(|| 0, Duration::from_millis(15), Duration::from_millis(3));
         assert!(t1.elapsed() >= Duration::from_millis(10));
         assert!(t1.elapsed() < Duration::from_millis(100));
     }

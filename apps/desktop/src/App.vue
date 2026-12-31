@@ -282,23 +282,10 @@ function onStatusUpdate(payload) {
   applyStatusUpdate(payload);
 }
 
-function onWindowBlur() {
-  document.documentElement.classList.add("window-inactive");
-}
-
-function onWindowFocus() {
-  document.documentElement.classList.toggle("window-inactive", document.hidden);
-}
-
 function onVisibilityChange() {
   hidden = document.hidden;
-  if (hidden) {
-    document.documentElement.classList.add("window-inactive");
-    return;
-  }
-  if (typeof document.hasFocus !== "function" || document.hasFocus()) {
-    document.documentElement.classList.remove("window-inactive");
-  }
+  document.documentElement.classList.toggle("window-inactive", hidden);
+  if (hidden) return;
   const buffered = pendingStatus;
   pendingStatus = {};
   for (const [app, data] of Object.entries(buffered)) applyStatusUpdate({ app, data });
@@ -562,8 +549,6 @@ onMounted(async () => {
   );
   window.addEventListener("mousedown", onGlobalMousedown, true);
   window.addEventListener("keydown", onKeydown, true);
-  window.addEventListener("blur", onWindowBlur);
-  window.addEventListener("focus", onWindowFocus);
   document.addEventListener("visibilitychange", onVisibilityChange);
   document.documentElement.classList.toggle("window-inactive", document.hidden);
   load().catch((e) => console.error("initial load failed", e)).finally(() => {
@@ -573,8 +558,6 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener("mousedown", onGlobalMousedown, true);
   window.removeEventListener("keydown", onKeydown, true);
-  window.removeEventListener("blur", onWindowBlur);
-  window.removeEventListener("focus", onWindowFocus);
   document.removeEventListener("visibilitychange", onVisibilityChange);
   document.documentElement.classList.remove("window-inactive");
   unlisteners.forEach((f) => f());
