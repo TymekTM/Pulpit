@@ -20,6 +20,11 @@ const hdr = (header) => ({ header });
 
 export const VM_SLIDER_RESET = 60 / 72; // 0 dB in -60..12
 
+export function vmSliderReset(cmd) {
+  const p = String(cmd?.param || "").trim().toLowerCase();
+  return p === "comp" || p === "gate" ? 0 : VM_SLIDER_RESET;
+}
+
 export const CATALOG = [
   hdr("Pulpit"),
   item("board", "Switch Board", "th", "#2c3e50", { boardSelect: true }),

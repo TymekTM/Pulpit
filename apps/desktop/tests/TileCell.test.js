@@ -222,6 +222,17 @@ describe("TileCell interaction & sliders", () => {
     }
     expect(vm.emitted("slider").at(-1)[0]).toBeCloseTo(VM_SLIDER_RESET, 10);
 
+    // Comp and Gate sliders reset to 0 on double-tap (not 60/72 which is 8.33 on 0..10).
+    for (const param of ["Comp", "Gate"]) {
+      const cg = slider({ type: "vm-slider-strip", command: JSON.stringify({ number: 0, param }) });
+      const cgCap = stubRect(cg);
+      for (let i = 0; i < 2; i++) {
+        await cgCap.trigger("pointerdown", { clientY: 10, pointerId: 1 });
+        window.dispatchEvent(new MouseEvent("pointerup", { clientY: 10 }));
+      }
+      expect(cg.emitted("slider").at(-1)[0]).toBe(0);
+    }
+
     // After dragging a live-synced slider, subsequent external live updates move the fill.
     const synced = slider(
       { type: "vm-slider-strip", command: JSON.stringify({ number: 0, param: "Gain" }) },

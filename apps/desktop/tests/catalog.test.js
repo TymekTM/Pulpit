@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
-  tileIconScale, CATALOG, STATE_BINDINGS, VM_SLIDER_RESET, vmStateKey, stateActive,
+  tileIconScale, CATALOG, STATE_BINDINGS, VM_SLIDER_RESET, vmSliderReset, vmStateKey, stateActive,
   boardDim, clamp, statusProgressAt, mmss, parsePlanWindows, setPlanWindows,
 } from "../src/catalog.js";
 
@@ -132,6 +132,10 @@ describe("helpers: boardDim, clamp, VM_SLIDER_RESET, statusProgressAt, mmss, pla
     expect([clamp(5, 0, 10), clamp(-1, 0, 10), clamp(11, 0, 10), clamp(0, 0, 0), clamp(10, 0, 10)]).toEqual([5, 0, 10, 0, 10]);
     expect(VM_SLIDER_RESET).toBeCloseTo(60 / 72, 10);
     expect(-60 + VM_SLIDER_RESET * 72).toBeCloseTo(0, 10);
+    expect(vmSliderReset({ param: "Gain" })).toBeCloseTo(VM_SLIDER_RESET, 10);
+    expect(vmSliderReset({})).toBeCloseTo(VM_SLIDER_RESET, 10);
+    expect(vmSliderReset({ param: "Comp" })).toBe(0);
+    expect(vmSliderReset({ param: "Gate" })).toBe(0);
     for (const [w, h, want] of [[1, 1, 1], [2, 1, 1.25], [1, 2, 1.25], [2, 2, 1.5], [3, 2, 1.6], [8, 8, 1.6], [0, 0, 1], [-3, 1, 1], [undefined, undefined, 1]]) {
       expect(tileIconScale(w, h)).toBe(want);
     }

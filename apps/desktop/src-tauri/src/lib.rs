@@ -51,6 +51,7 @@ struct DesktopState {
     #[allow(dead_code)]
     tools: Option<Arc<pulpit_tools::ToolManager>>,
     pet: Option<Arc<pulpit_tools::PetManager>>,
+    vm_cache: pulpit_host::VmStateCache,
     season: tokio::sync::watch::Sender<pulpit_season::Mode>,
 }
 
@@ -276,6 +277,7 @@ pub fn run() {
             set_season,
             get_pet,
             adopt_pet,
+            get_vm_state,
             get_autostart,
             set_autostart,
             read_image_data,
@@ -383,6 +385,9 @@ impl pulpit_host::ClientFeed for DesktopFeed {
     fn has_legacy_clients(&self) -> bool {
         self.hub.try_len().unwrap_or(1) > 0
     }
+    fn legacy_connect_count(&self) -> u64 {
+        self.hub.connect_count()
+    }
 }
 
 fn setup_core(app: AppHandle) -> DesktopState {
@@ -424,6 +429,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
                 spotify_playlists: Mutex::new(None),
                 tools: None,
                 pet: None,
+                vm_cache: Arc::new(Mutex::new(serde_json::Map::new())),
                 season,
             };
         }
@@ -575,12 +581,14 @@ fn setup_core(app: AppHandle) -> DesktopState {
         let v2_gen = v2.clone();
         Arc::new(move || v2_gen.as_ref().map_or(0, |s| s.generation.get()))
     };
+    let vm_cache: pulpit_host::VmStateCache = Arc::new(Mutex::new(serde_json::Map::new()));
     spawn(pulpit_host::voicemeeter_watch(
         feed.clone(),
         backend.clone() as Arc<dyn Backend>,
         make_consumers(),
         vm_board_gen,
         vm_push_rx,
+        Some(vm_cache.clone()),
         v2.is_none(),
     ));
     for rx in [
@@ -689,6 +697,7 @@ fn setup_core(app: AppHandle) -> DesktopState {
         spotify_playlists: Mutex::new(None),
         tools: Some(tools),
         pet: Some(pet),
+        vm_cache,
         season,
     }
 }
@@ -2241,6 +2250,15 @@ fn adopt_pet(state: State<'_, DesktopState>, saved: Value) -> bool {
 }
 
 #[tauri::command]
+fn get_vm_state(state: State<'_, DesktopState>) -> serde_json::Map<String, Value> {
+    state
+        .vm_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+#[tauri::command]
 fn get_season(state: State<'_, DesktopState>) -> Value {
     let mode = *state.season.borrow();
     json!({ "mode": mode.as_str(), "season": pulpit_season::resolve(mode, pulpit_season::today()).wire_name() })
@@ -3195,6 +3213,7 @@ mod tests {
             spotify_playlists: Mutex::new(None),
             tools: None,
             pet: None,
+            vm_cache: Arc::new(Mutex::new(serde_json::Map::new())),
             season: tokio::sync::watch::channel(pulpit_season::Mode::from_editor_json(
                 &Value::Null,
             ))

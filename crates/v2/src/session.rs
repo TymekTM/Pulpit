@@ -371,7 +371,11 @@ async fn handle_interaction(state: &Arc<V2State>, session: &Arc<V2Session>, fram
             };
             let params = parse_opts(&target);
             if gesture == "double-tap" {
-                if let Some(reset) = crate::boards::slider_reset_value(&target.kind, &params) {
+                if let Some(reset) = crate::boards::slider_reset_value(
+                    &target.kind,
+                    target.command.as_deref(),
+                    &params,
+                ) {
                     let backend = state.backend.clone();
                     state
                         .hub

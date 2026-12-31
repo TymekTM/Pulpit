@@ -31,6 +31,9 @@ impl pulpit_host::ClientFeed for HeadlessFeed {
     fn has_legacy_clients(&self) -> bool {
         self.hub.try_len().unwrap_or(1) > 0
     }
+    fn legacy_connect_count(&self) -> u64 {
+        self.hub.connect_count()
+    }
     /// Nothing on a headless server listens for host events.
     fn has_host_ui(&self) -> bool {
         false
@@ -194,6 +197,7 @@ async fn main() -> anyhow::Result<()> {
         consumers(),
         Arc::new(|| 0),
         vm_push_rx,
+        None,
         true,
     ));
     let aidev_config = env_path("PULPIT_AIDEV_CONFIG", data_dir.join("aidev.json"));

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onUnmounted, ref, watch, watchEffect } from "vue";
-import { stateActive, vmStateKey, VM_SLIDER_RESET, parsePlanWindows, statusProgressAt, mmss, tileIconScale, clamp } from "../catalog";
+import { stateActive, vmStateKey, vmSliderReset, parsePlanWindows, statusProgressAt, mmss, tileIconScale, clamp } from "../catalog";
 import { resolveStatusArt, payloadReceivedAt, windowVisible } from "../statusMedia";
 import { t } from "../i18n";
 import ToolTile from "./tiles/ToolTile.vue";
@@ -241,7 +241,7 @@ function sliderResetValue() {
   const v = Number(optsObj.value.slider_default);
   if (Number.isFinite(v) && v >= 0 && v <= 1) return v;
   const ty = props.tile.type;
-  if (ty === "vm-slider-strip" || ty === "vm-slider-bus") return VM_SLIDER_RESET;
+  if (ty === "vm-slider-strip" || ty === "vm-slider-bus") return vmSliderReset(cmd.value);
   return ty === "spotify-volume" || ty === "user-volume" ? 0.5 : null;
 }
 

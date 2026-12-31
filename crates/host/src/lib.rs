@@ -26,6 +26,11 @@ pub trait ClientFeed: Send + Sync + 'static {
     fn has_legacy_clients(&self) -> bool {
         true
     }
+    /// Monotonic counter of legacy client connections (incremented on every
+    /// connect/reconnect) so watchers can replay unchanged state to new clients.
+    fn legacy_connect_count(&self) -> u64 {
+        0
+    }
     /// Whether anything listens for `emit_status` at all (a headless server
     /// has no host UI, so its packet building is skipped entirely).
     fn has_host_ui(&self) -> bool {
@@ -64,6 +69,14 @@ fn push_engine(feed: &impl ClientFeed, data: &Value) {
 pub struct ProducerGate {
     hub: BTreeMap<String, Value>,
     host: BTreeMap<String, Value>,
+}
+
+impl ProducerGate {
+    /// Clears the legacy-hub gate so the next `forward_snapshot` replays all
+    /// keys to newly connected or reconnected legacy clients.
+    pub fn reset_hub(&mut self) {
+        self.hub.clear();
+    }
 }
 
 fn pending(lane: &BTreeMap<String, Value>, snap: &Value) -> Option<Value> {
@@ -205,12 +218,18 @@ fn collect_vm_targets(backend: &Arc<dyn Backend>) -> Vec<(bool, i64, String, boo
     out
 }
 
+/// Shared snapshot of the latest Voicemeeter live values, read by the desktop
+/// frontend on mount / WebView rebuild / visibility restore so tiles show
+/// accurate mute & slider states even when nothing changed while hidden.
+pub type VmStateCache = Arc<std::sync::Mutex<serde_json::Map<String, Value>>>;
+
 /// Voicemeeter live-state watcher and push forwarder.
 ///
 /// Owns both `vm_push_rx` (immediate updates from taps/sliders) and the Windows
 /// `VBVMR_IsParametersDirty()` poll under a single `ProducerGate` and merged `latest` map,
-/// so external changes in Voicemeeter are never suppressed by a separate gate and
-/// late-joining legacy clients or re-opened desktop windows receive current state cleanly.
+/// so external changes in Voicemeeter are never suppressed by a separate gate, new or
+/// reconnecting legacy clients get a full replay of `latest` even when values are unchanged,
+/// and the desktop UI can read `vm_cache` directly on mount or WebView rebuild.
 /// Pass `periodic_target_refresh = true` only when `board_gen()` does not advance on edits
 /// (e.g. read-only headless `pulpit-server`).
 pub async fn voicemeeter_watch<F: ClientFeed>(
@@ -219,6 +238,7 @@ pub async fn voicemeeter_watch<F: ClientFeed>(
     consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
     board_gen: Arc<dyn Fn() -> u64 + Send + Sync + 'static>,
     vm_push_rx: Rx<Value>,
+    vm_cache: Option<VmStateCache>,
     periodic_target_refresh: bool,
 ) {
     voicemeeter_watch_every(
@@ -227,12 +247,19 @@ pub async fn voicemeeter_watch<F: ClientFeed>(
         consumers,
         board_gen,
         vm_push_rx,
+        vm_cache,
         pulpit_vm::SUPPORTED,
         VM_POLL_TICK,
         VM_IDLE_POLL,
         periodic_target_refresh.then_some(VM_TARGET_REFRESH),
     )
     .await
+}
+
+fn sync_vm_cache(cache: &Option<VmStateCache>, latest: &serde_json::Map<String, Value>) {
+    if let Some(c) = cache {
+        *c.lock().unwrap_or_else(|p| p.into_inner()) = latest.clone();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -242,6 +269,7 @@ async fn voicemeeter_watch_every<F: ClientFeed>(
     consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
     board_gen: Arc<dyn Fn() -> u64 + Send + Sync + 'static>,
     mut vm_push_rx: Rx<Value>,
+    vm_cache: Option<VmStateCache>,
     poll_enabled: bool,
     tick: Duration,
     idle_poll: Duration,
@@ -249,12 +277,19 @@ async fn voicemeeter_watch_every<F: ClientFeed>(
 ) {
     let mut gate = ProducerGate::default();
     let mut latest = serde_json::Map::new();
+    let mut last_legacy_connects = feed.legacy_connect_count();
     let mut rx_open = true;
 
     if !poll_enabled {
         while let Some(snap) = vm_push_rx.recv().await {
             if let Value::Object(obj) = snap {
                 latest.extend(obj);
+                sync_vm_cache(&vm_cache, &latest);
+                let cur_connects = feed.legacy_connect_count();
+                if cur_connects != last_legacy_connects {
+                    last_legacy_connects = cur_connects;
+                    gate.reset_hub();
+                }
                 forward_snapshot(
                     &*feed,
                     StatusApp::CustomValue,
@@ -278,6 +313,11 @@ async fn voicemeeter_watch_every<F: ClientFeed>(
             was_idle = true;
             idle_poll
         } else {
+            let cur_connects = feed.legacy_connect_count();
+            if cur_connects != last_legacy_connects {
+                last_legacy_connects = cur_connects;
+                gate.reset_hub();
+            }
             let g = board_gen();
             let stale_scan =
                 target_refresh.is_some_and(|dur| last_scan.is_none_or(|t| t.elapsed() >= dur));
@@ -315,10 +355,11 @@ async fn voicemeeter_watch_every<F: ClientFeed>(
                 {
                     force_read = false;
                     latest.extend(map);
+                    sync_vm_cache(&vm_cache, &latest);
                 }
                 // Forward merged `latest` every active tick: gates and `StateEngine` drop
-                // unchanged scalars in O(k), while a re-opened desktop window or newly
-                // connected legacy client catches up automatically on the very next tick.
+                // unchanged scalars in O(k), while a reconnected or newly joined legacy client
+                // (whose `legacy_connect_count()` reset `gate.hub`) receives the full snapshot.
                 if !latest.is_empty() {
                     forward_snapshot(
                         &*feed,
@@ -339,6 +380,12 @@ async fn voicemeeter_watch_every<F: ClientFeed>(
                 pushed = vm_push_rx.recv() => match pushed {
                     Some(Value::Object(obj)) => {
                         latest.extend(obj);
+                        sync_vm_cache(&vm_cache, &latest);
+                        let cur_connects = feed.legacy_connect_count();
+                        if cur_connects != last_legacy_connects {
+                            last_legacy_connects = cur_connects;
+                            gate.reset_hub();
+                        }
                         forward_snapshot(
                             &*feed,
                             StatusApp::CustomValue,
@@ -496,6 +543,7 @@ mod tests {
         emits: Mutex<Vec<Value>>,
         delivers: AtomicBool,
         legacy: AtomicBool,
+        legacy_connects: std::sync::atomic::AtomicU64,
         host_ui: AtomicBool,
     }
 
@@ -508,6 +556,7 @@ mod tests {
                 emits: Mutex::default(),
                 delivers: AtomicBool::new(true),
                 legacy: AtomicBool::new(true),
+                legacy_connects: std::sync::atomic::AtomicU64::new(0),
                 host_ui: AtomicBool::new(true),
             })
         }
@@ -539,6 +588,9 @@ mod tests {
         }
         fn has_legacy_clients(&self) -> bool {
             self.legacy.load(Relaxed)
+        }
+        fn legacy_connect_count(&self) -> u64 {
+            self.legacy_connects.load(Relaxed)
         }
         fn has_host_ui(&self) -> bool {
             self.host_ui.load(Relaxed)
@@ -840,6 +892,7 @@ mod tests {
             consumers,
             board_gen,
             push_rx,
+            None,
             true,
             Duration::from_millis(15),
             Duration::from_millis(10),
@@ -910,12 +963,14 @@ mod tests {
         });
         let (push_tx, push_rx) = chan();
         let feed = FakeFeed::new();
+        let cache: VmStateCache = Arc::new(Mutex::new(serde_json::Map::new()));
         let watcher = tokio::spawn(voicemeeter_watch_every(
             feed.clone(),
             b.clone(),
             Arc::new(|| 1),
             Arc::new(|| 1),
             push_rx,
+            Some(cache.clone()),
             true,
             Duration::from_millis(15),
             Duration::from_millis(10),
@@ -983,6 +1038,21 @@ mod tests {
             feed.emits().last().unwrap()["data"]["vm-strip-0-Mute"],
             "ON"
         );
+        assert!(feed.bcast().last().unwrap().contains("\"ON\""));
+        assert_eq!(
+            cache.lock().unwrap().get("vm-strip-0-Mute"),
+            Some(&json!("ON"))
+        );
+
+        // 5. A second legacy client joins (or reconnects after a drop) while the value is
+        //    UNCHANGED: `legacy_connect_count()` advances, resetting `gate.hub` so the new
+        //    client receives the full current state without waiting for a Voicemeeter change.
+        feed.legacy_connects.fetch_add(1, Relaxed);
+        let t5 = Instant::now();
+        while feed.bcast().len() < 5 {
+            assert!(t5.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(feed.bcast().last().unwrap().contains("\"ON\""));
 
         watcher.abort();

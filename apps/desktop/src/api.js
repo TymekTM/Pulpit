@@ -30,6 +30,7 @@ export const api = {
   execButton: cmd("exec_button", "id"),
   getPet: cmd("get_pet"),
   adoptPet: cmd("adopt_pet", "saved"),
+  getVmState: cmd("get_vm_state"),
   execButtonGesture: cmd("exec_button_gesture", "id", "gesture"),
   execSlider: cmd("exec_slider", "id", "value"),
   getSettings: cmd("get_settings"),
