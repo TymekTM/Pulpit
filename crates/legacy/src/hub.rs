@@ -184,8 +184,16 @@ impl Hub {
     }
 
     pub async fn broadcast(&self, event: &str, payload: Option<&str>) {
+        let targets: Vec<_> = {
+            let sessions = self.sessions.lock().await;
+            if sessions.is_empty() {
+                return;
+            }
+            sessions.values().cloned().collect()
+        };
+        // Formatted only once somebody is listening: status producers call
+        // this several times a second with no tablet in range.
         let pkt = event_packet(event, payload);
-        let targets: Vec<_> = self.sessions.lock().await.values().cloned().collect();
         for s in targets {
             s.send(pkt.clone()).await;
         }

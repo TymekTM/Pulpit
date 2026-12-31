@@ -199,3 +199,31 @@ over HTTPS with a size cap, verifies the manifest sha256, swaps the
 exe (rename dance safe against crashes - rollback restores the
 running build) and restarts through a detached cmd intermediary so
 the single-instance guard never sees two live processes.
+
+## ADR-015: Broadcasts are built for an audience; the database runs in WAL
+
+Status: accepted (2026-12-30)
+
+Every editor write fans out on both wires and the state producers
+push several times a second, whether or not a tablet is in range.
+Payloads are therefore built only for an audience: the legacy
+broadcaster and the v2 hub check their sessions before touching the
+database or serializing a frame, and a v2 write made with no session
+attached only advances the generation - which retires the cached
+snapshot, so the next client syncs boards from after the write
+(ADR-006: deltas are an optimization, snapshots recover). The work
+that does run - DB reads, mapping, JSON - happens on the blocking
+pool, never on a Tokio worker. The v2 wire builds its tiles from
+`Mapper::tile_meta`, the resolver half `shortcut_payload` is made of,
+so a tile never copies the base64 images it does not need and the two
+wires cannot drift apart.
+
+The database runs in SQLite write-ahead logging (`journal_mode=WAL`,
+`synchronous=NORMAL`, a busy timeout, a 16 MiB page cache): the
+desktop writes while the headless server keeps serving from its
+read-only connection (ADR-001), instead of trading locks with it.
+Consequences: `database.db-wal` and `database.db-shm` sit next to the
+database while the desktop runs (a live backup needs both), and a
+reader of a closed database needs the directory writable so SQLite
+can recreate them - which the server already requires for
+`devices.json` and the asset store.
