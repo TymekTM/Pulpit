@@ -394,8 +394,12 @@ Client → server, one frame per user gesture:
 
 - Store: `~/pulpitApp/assets/<sha256-hex>.<ext>` (env
   `PULPIT_ASSETS`). Content-addressed, so imports are idempotent.
-  Producer covers (media/Spotify art) live in `assets/covers/`, which is
-  wiped at every server start; clients re-fetch on demand.
+  Startup indexes the file names without reading them; a file's bytes are
+  checked against its hash name on first use, and one that does not match
+  (a write torn by a power loss) is dropped and re-imported by the next
+  board build. Producer covers (media/Spotify art) never touch the disk:
+  they live in memory, bounded by the shared art LRU, and clients re-fetch
+  them after a restart.
 - Endpoint: `GET /assets/<sha256-hex>?token=<device token>` -
   `Cache-Control: immutable, max-age=31536000`, content type from the
   stored extension. Wrong/missing token: 401. Unknown hash: 404.

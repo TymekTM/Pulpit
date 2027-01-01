@@ -5,8 +5,12 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -22,6 +26,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             DeckboardTheme {
                 val vm: PulpitViewModel = viewModel()
+                val ready by vm.ready.collectAsState()
                 val conn by vm.connState.collectAsState()
                 val boards by vm.boards.collectAsState()
                 val serverDown by vm.serverDown.collectAsState()
@@ -41,9 +46,9 @@ class MainActivity : ComponentActivity() {
                         onDispose { owner.lifecycle.removeObserver(obs) }
                     }
 
-                    val board = showsBoard(conn, boards.isNotEmpty(), serverDown, menuOpen)
+                    val board = ready && showsBoard(conn, boards.isNotEmpty(), serverDown, menuOpen)
                     val keepOn = keepsScreenOn(board, linkStandby)
-                    DisposableEffect(keepOn) {
+                    if (ready) DisposableEffect(keepOn) {
                         Plog.i("MainActivity", "keep-screen-on=$keepOn (board=$board serverDown=$serverDown standby=$linkStandby conn=${conn::class.simpleName})")
                         if (keepOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -63,6 +68,9 @@ class MainActivity : ComponentActivity() {
                     }
 
                     when {
+                        // Config, token and offline cache load off the main thread; hold the
+                        // first frame until they land so the connect screen never flashes.
+                        !ready -> Box(Modifier.fillMaxSize().background(PulpitColors.bg))
                         serverDown -> ShutdownScreen(onTap = vm::reconnectFromShutdown)
                         board -> BoardScreen(vm)
                         else -> ConnectScreen(vm)

@@ -9,9 +9,43 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import okhttp3.*
+import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
+
+@Serializable
+internal data class OutFrame<T>(
+    val v: Int,
+    val id: String,
+    @SerialName("type") val type: String,
+    val payload: T,
+)
+
+internal fun <T> encodeOutFrame(
+    json: Json,
+    id: String,
+    type: String,
+    ser: KSerializer<T>,
+    payload: T,
+): String = json.encodeToString(OutFrame.serializer(ser), OutFrame(V2.PROTOCOL, id, type, payload))
+
+/** Disables Nagle's algorithm on every outgoing TCP socket so small tap/slider frames leave immediately. */
+internal object NoDelaySocketFactory : SocketFactory() {
+    private val delegate = getDefault()
+    private fun configure(s: Socket): Socket = s.apply { runCatching { tcpNoDelay = true } }
+    override fun createSocket(): Socket = configure(delegate.createSocket())
+    override fun createSocket(host: String, port: Int): Socket = configure(delegate.createSocket(host, port))
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+        configure(delegate.createSocket(host, port, localHost, localPort))
+    override fun createSocket(host: InetAddress, port: Int): Socket = configure(delegate.createSocket(host, port))
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+        configure(delegate.createSocket(address, port, localAddress, localPort))
+}
 
 sealed class ConnState {
     data object Disconnected : ConnState()
@@ -88,8 +122,8 @@ class V2Client(
         send(V2.TYPE_INTERACTION, InteractionPayload.serializer(), InteractionPayload(boardId, tileId, interaction, args))
 
     private fun <T> send(type: String, ser: KSerializer<T>, payload: T) {
-        val frame = Frame(V2.PROTOCOL, "c${requestCounter++}", type = type, payload = json.encodeToJsonElement(ser, payload))
-        if (webSocket?.send(json.encodeToString(Frame.serializer(), frame)) != true) Plog.w(TAG, "frame dropped, socket closed")
+        val text = encodeOutFrame(json, "c${requestCounter++}", type, ser, payload)
+        if (webSocket?.send(text) != true) Plog.w(TAG, "frame dropped, socket closed")
     }
 
     private fun setStateUnlessTerminal(st: ConnState) { if (!_state.value.isTerminal()) _state.value = st }
@@ -146,7 +180,12 @@ class V2Client(
             "series", "state.patch", "assets", "assets2",
             "gestures:long-press", "gestures:double-tap", "gestures:swipe-left", "gestures:swipe-right",
         )
-        val http: OkHttpClient = OkHttpClient.Builder().connectTimeout(6, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).pingInterval(30L, TimeUnit.SECONDS).build()
+        val http: OkHttpClient = OkHttpClient.Builder()
+            .socketFactory(NoDelaySocketFactory)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(30L, TimeUnit.SECONDS)
+            .build()
         val httpCalls: OkHttpClient = http.newBuilder().readTimeout(30, TimeUnit.SECONDS).pingInterval(0, TimeUnit.MILLISECONDS).build()
     }
 }

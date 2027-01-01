@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
+import androidx.compose.runtime.State
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -20,7 +21,6 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Request
 import java.io.File
 
@@ -31,12 +31,11 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("pulpit", Context.MODE_PRIVATE)
     private val tokenCipher = KeystoreTokenCipher()
     private val cache = BoardCache(File(app.filesDir, "cache"))
+    private val assetDisk = AssetDiskCache(File(app.cacheDir, "assets"))
 
-    private val _config = MutableStateFlow(loadConfig()); val config: StateFlow<ServerConfig> = _config
-    private val _hapticConfig = MutableStateFlow(
-        HapticConfig.fromPreferences(prefs.getBoolean(HapticConfig.PREF_KEY_ENABLED, true), prefs.getString(HapticConfig.PREF_KEY_INTENSITY, HapticIntensity.Normal.name)),
-    )
-    val hapticConfig: StateFlow<HapticConfig> = _hapticConfig
+    private val _config = MutableStateFlow(ServerConfig("", DEFAULT_PORT, "", null)); val config: StateFlow<ServerConfig> = _config
+    private val _ready = MutableStateFlow(false); val ready: StateFlow<Boolean> = _ready
+    private val _hapticConfig = MutableStateFlow(HapticConfig.DEFAULT); val hapticConfig: StateFlow<HapticConfig> = _hapticConfig
     private val _connState = MutableStateFlow<ConnState>(ConnState.Disconnected); val connState: StateFlow<ConnState> = _connState
     private val _serverDown = MutableStateFlow(false); val serverDown: StateFlow<Boolean> = _serverDown
     private val _linkStandby = MutableStateFlow(false); val linkStandby: StateFlow<Boolean> = _linkStandby
@@ -45,27 +44,49 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
     private val _boards = MutableStateFlow<List<Board>>(emptyList()); val boards: StateFlow<List<Board>> = _boards
     private val _currentBoard = MutableStateFlow<Board?>(null); val currentBoard: StateFlow<Board?> = _currentBoard
     private val _deviceName = MutableStateFlow(""); val deviceName: StateFlow<String> = _deviceName
-    private val _values = MutableStateFlow<Map<String, JsonElement>>(emptyMap()); val values: StateFlow<Map<String, JsonElement>> = _values
-    private val _series = MutableStateFlow<Map<String, List<Double>>>(emptyMap()); val series: StateFlow<Map<String, List<Double>>> = _series
+    private val channels = ChannelStore()
     private val _channelMeta = MutableStateFlow<Map<String, ChannelInfo>>(emptyMap()); val channelMeta: StateFlow<Map<String, ChannelInfo>> = _channelMeta
     private val _bitmaps = MutableStateFlow<Map<String, ImageBitmap>>(emptyMap()); val bitmaps: StateFlow<Map<String, ImageBitmap>> = _bitmaps
 
     data class PairRequestUi(val host: String, val port: Int, val code: String, val deviceName: String, val requestId: String)
     private val _pairRequest = MutableStateFlow<PairRequestUi?>(null); val pairRequest: StateFlow<PairRequestUi?> = _pairRequest
 
+    /** A decoded asset with its real footprint, so the budget counts bytes instead of assuming four per pixel. */
+    private class LoadedAsset(val image: ImageBitmap, val bytes: Long)
+
     private val assetFetches = mutableSetOf<String>()
     private val assetPermits = Semaphore(3)
-    private val bitmapLru = BoundedLru<String, ImageBitmap>(BITMAP_BUDGET_BYTES) { it.width.toLong() * it.height * 4L }.apply { onEvict = { assetFetches.remove(it) } }
+    private val bitmapLru = BoundedLru<String, LoadedAsset>(BITMAP_BUDGET_BYTES) { it.bytes }
+
+    /** Bumped on every (re)connect; tiles key their [ensureAsset] call on it so assets that gave up are retried. */
+    private val _assetEpoch = MutableStateFlow(0); val assetEpoch: StateFlow<Int> = _assetEpoch
 
     @Volatile private var foreground = false
     private var client: V2Client? = null
     private var eventJob: Job? = null; private var reconnectJob: Job? = null
     private var standbyJob: Job? = null; private var pairPollJob: Job? = null
+    private var persistJob: Job? = null; private var persistPending = false
     private var reconnectAttempts = 0; private var pendingPairCode: String? = null
-    private var seriesChannels: Set<String> = emptySet()
+
+    private class Boot(val config: ServerConfig, val haptics: HapticConfig, val cached: CachePayload?)
 
     init {
-        if (!_config.value.token.isNullOrBlank()) { loadCacheIntoUi(); connect(); keepAlive(true) }
+        scope.launch {
+            // The first SharedPreferences read, the KeyStore decrypt and the cache parse all hit
+            // disk. Running them here rather than in the constructor leaves the first frame free.
+            val boot = withContext(Dispatchers.IO) {
+                val cfg = loadConfig()
+                Boot(
+                    cfg,
+                    HapticConfig.fromPreferences(prefs.getBoolean(HapticConfig.PREF_KEY_ENABLED, true), prefs.getString(HapticConfig.PREF_KEY_INTENSITY, HapticIntensity.Normal.name)),
+                    if (!cfg.token.isNullOrBlank()) cache.load() else null,
+                )
+            }
+            _config.value = boot.config; _hapticConfig.value = boot.haptics
+            if (!boot.config.token.isNullOrBlank()) boot.cached?.let(::showCache)
+            _ready.value = true
+            if (!boot.config.token.isNullOrBlank()) { connect(); keepAlive(true) }
+        }
         scope.launch {
             while (true) {
                 delay(30_000L)
@@ -73,6 +94,11 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** The live value of channel [ch]; reading it in composition recomposes only on that channel's change. */
+    fun channelValue(ch: String): State<JsonElement?> = channels.value(ch)
+    /** The series of channel [ch]; its [SeriesFeed.version] changes on every appended point. */
+    fun channelSeries(ch: String): SeriesFeed = channels.series(ch)
 
     override fun onCleared() { disconnect(); scope.cancel() }
     private fun setFailed(msg: String, resId: Int, retryable: Boolean = false, arg: String? = null) { _connState.value = ConnState.Failed(msg, retryable, resId, arg) }
@@ -114,17 +140,26 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun loadCacheIntoUi() {
-        val snap = cache.load() ?: return
+    private fun showCache(snap: CachePayload) {
         Plog.i(TAG, "offline cache: ${snap.boards.size} boards restored")
         _boards.value = snap.boards.sortedBy { it.order }; _currentBoard.value = _boards.value.firstOrNull()
-        _values.value = snap.values; _series.value = snap.series
-        _channelMeta.value = snap.channels; seriesChannels = seriesChannelsOf(snap.channels)
+        channels.replace(snap.values, snap.series)
+        _channelMeta.value = snap.channels; channels.seriesChannels = seriesChannelsOf(snap.channels)
+    }
+
+    /** At most one write per [PERSIST_COALESCE_MS], always carrying the latest state. */
+    private fun schedulePersist() {
+        persistPending = true
+        if (persistJob?.isActive == true) return
+        persistJob = scope.launch {
+            delay(PERSIST_COALESCE_MS); persistJob = null
+            if (persistPending) { persistPending = false; persistCache() }
+        }
     }
 
     private fun persistCache() {
         if (_boards.value.isEmpty()) return
-        val payload = CachePayload(_boards.value, _values.value, _series.value, _channelMeta.value)
+        val payload = CachePayload(_boards.value, channels.valueSnapshot(), channels.seriesSnapshot(), _channelMeta.value)
         scope.launch(Dispatchers.IO) { cache.save(payload) }
     }
 
@@ -136,27 +171,71 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
             .onFailure { Plog.w(TAG, "keep-alive service refused to start: ${it.message}") }
     }
 
+    /**
+     * Makes sure the asset [hash] is decoded and cached for display. Already-cached assets
+     * only get their recency refreshed; otherwise a fetch runs at most once per hash at a
+     * time. A fetch that keeps failing gives up after [ASSET_MAX_ATTEMPTS] retries and
+     * releases the hash, so a reconnect (see [assetEpoch]) or a recomposition can retry it.
+     */
     fun ensureAsset(hash: String, maxDim: Int = ASSET_TILE_DIM, attempt: Int = 0) {
-        if (hash in bitmapLru || !assetFetches.add(hash)) return
-        val cfg = _config.value; val token = cfg.token ?: return
+        if (bitmapLru[hash] != null) return // cached; the lookup also marks it recently displayed
+        if (_config.value.token == null) return // nothing to fetch with - do not latch the hash
+        if (!assetFetches.add(hash)) return // already in flight
         scope.launch {
-            val bitmap = withContext(Dispatchers.IO) { assetPermits.withPermit { fetchAsset(cfg, token, hash, maxDim) } }
-            if (bitmap != null) { bitmapLru.put(hash, bitmap.asImageBitmap()); _bitmaps.value = bitmapLru.snapshot() }
-            else if (attempt < 3) { delay(30_000L * (attempt + 1)); assetFetches.remove(hash); ensureAsset(hash, maxDim, attempt + 1) }
+            try {
+                var tries = attempt
+                while (true) {
+                    val cfg = _config.value; val token = cfg.token ?: return@launch
+                    val bitmap = withContext(Dispatchers.IO) { assetPermits.withPermit { fetchAsset(cfg, token, hash, maxDim) } }
+                    if (bitmap != null) { publishBitmap(hash, bitmap); return@launch }
+                    if (++tries > ASSET_MAX_ATTEMPTS) { Plog.w(TAG, "asset $hash: giving up after $tries failed attempts"); return@launch }
+                    // Back off, but wake early on a reconnect so a fresh connection retries at once.
+                    val since = _assetEpoch.value
+                    withTimeoutOrNull(ASSET_RETRY_BASE_MS * tries) { _assetEpoch.first { it != since } }
+                }
+            } finally {
+                assetFetches.remove(hash)
+            }
         }
     }
 
+    private fun publishBitmap(hash: String, bitmap: Bitmap) {
+        bitmapLru.put(hash, LoadedAsset(bitmap.asImageBitmap(), bitmap.allocationByteCount.toLong()))
+        _bitmaps.value = bitmapLru.snapshot().mapValues { it.value.image }
+    }
+
     private fun fetchAsset(cfg: ServerConfig, token: String, hash: String, maxDim: Int): Bitmap? = runCatching {
+        val file = assetDisk.get(hash) ?: downloadAsset(cfg, token, hash) ?: return@runCatching null
+        decodeAsset(file, maxDim)
+    }.getOrNull()
+
+    /** Streams the asset straight into the disk cache; the bytes never pass through the heap. */
+    private fun downloadAsset(cfg: ServerConfig, token: String, hash: String): File? = runCatching {
         val req = Request.Builder().url("http://${cfg.host}:${cfg.port}/assets/$hash?token=$token").build()
         V2Client.httpCalls.newCall(req).execute().use { resp ->
             val body = resp.body?.takeIf { resp.isSuccessful && it.contentLength() <= ASSET_MAX_BYTES } ?: return@use null
-            val bytes = readAtMost(body.byteStream(), ASSET_MAX_BYTES.toInt()) ?: return@use null
-            val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, b)
-            val opts = BitmapFactory.Options().apply { inSampleSize = maxOf(b.outWidth / maxDim, b.outHeight / maxDim, 1) }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.also { it.prepareToDraw() }
+            assetDisk.putStream(hash, body.byteStream(), ASSET_MAX_BYTES)
         }
     }.getOrNull()
+
+    /** Decodes [file] to fit [maxDim] without over-subsampling into blurry bitmaps. Opaque JPEGs use RGB_565; PNG/WebP keep alpha. */
+    private fun decodeAsset(file: File, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, bounds)
+        val plan = computeDecodePlan(bounds.outWidth, bounds.outHeight, maxDim)
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = plan.inSampleSize
+            if (plan.inDensity > 0) {
+                inScaled = true
+                inDensity = plan.inDensity
+                inTargetDensity = plan.inTargetDensity
+            }
+            if (bounds.outMimeType == "image/jpeg") inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val bitmap = BitmapFactory.decodeFile(file.path, opts)
+        if (bitmap == null) file.delete() // unreadable or corrupt: drop it so the next attempt downloads again
+        return bitmap?.also { it.prepareToDraw() }
+    }
 
     private fun loadConfig(): ServerConfig {
         val load = planTokenLoad(prefs.getString("token", null), tokenCipher::decrypt)
@@ -164,18 +243,20 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
             Plog.i(TAG, if (load.token == null) "stored pairing token unreadable - re-pair" else "migrating plaintext token to keystore")
             storeToken(load.token)
         }
-        return ServerConfig(prefs.getString("host", "") ?: "", prefs.getInt("port", 8500), prefs.getString("name", "") ?: "", load.token)
+        return ServerConfig(prefs.getString("host", "") ?: "", prefs.getInt("port", DEFAULT_PORT), prefs.getString("name", "") ?: "", load.token)
     }
 
+    /** Persists [token] asynchronously; false only when a non-null token could not be encrypted. */
     private fun storeToken(token: String?): Boolean {
         val env = token?.let { tokenCipher.encrypt(it)?.let { (iv, data) -> encodeEnvelope(iv, data) } }
         if (token != null && env == null) Plog.w(TAG, "token vault: encrypt failed - token not persisted")
-        return prefs.edit().apply { if (env == null) remove("token") else putString("token", env) }.commit()
+        prefs.edit().apply { if (env == null) remove("token") else putString("token", env) }.apply()
+        return token == null || env != null
     }
 
     fun saveConfig(cfg: ServerConfig) {
         if (!storeToken(cfg.token)) Plog.w(TAG, "config write failed - pairing not persisted")
-        if (!prefs.edit().putString("host", cfg.host).putInt("port", cfg.port).putString("name", cfg.name).commit()) Plog.w(TAG, "config write failed")
+        prefs.edit().putString("host", cfg.host).putInt("port", cfg.port).putString("name", cfg.name).apply()
         _config.value = cfg
     }
 
@@ -201,8 +282,9 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
     fun forgetPairing() {
         _menuOpen.value = false; cancelPairRequest(); saveConfig(_config.value.copy(token = null)); keepAlive(false)
         disconnect(); cache.clear()
+        persistJob?.cancel(); persistJob = null; persistPending = false
         _boards.value = emptyList(); _currentBoard.value = null
-        _values.value = emptyMap(); _series.value = emptyMap(); _channelMeta.value = emptyMap(); seriesChannels = emptySet()
+        channels.clear(); channels.seriesChannels = emptySet(); _channelMeta.value = emptyMap()
         bitmapLru.clear(); _bitmaps.value = emptyMap(); assetFetches.clear()
     }
 
@@ -249,7 +331,8 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
     private fun handleEvent(ev: V2Event) = when (ev) {
         is V2Event.WelcomeReady -> {
             val catalog = mergeChannelMeta(ev.welcome.channels, _channelMeta.value)
-            seriesChannels = seriesChannelsOf(catalog); _channelMeta.value = catalog
+            channels.seriesChannels = seriesChannelsOf(catalog); _channelMeta.value = catalog
+            _assetEpoch.value++ // every displayed asset re-runs ensureAsset: the failed ones get a fresh attempt
             ev.issuedToken?.let { Plog.i(TAG, "paired, storing device token"); saveConfig(_config.value.copy(token = it)); keepAlive(true) }
             _deviceName.value = ev.welcome.device.name; pendingPairCode = null
         }
@@ -257,28 +340,15 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
             _boards.value = ev.boards.sortedBy { it.order }
             val curId = _currentBoard.value?.id
             _currentBoard.value = _boards.value.firstOrNull { it.id == curId } ?: _boards.value.firstOrNull()
-            persistCache()
+            schedulePersist()
         }
         is V2Event.Delta -> {
             _boards.value = applyBoardOps(_boards.value, ev.ops)
             _currentBoard.value?.id?.let { id -> _currentBoard.value = _boards.value.firstOrNull { it.id == id } ?: _boards.value.firstOrNull() }
         }
         is V2Event.SwitchBoard -> _currentBoard.value = _boards.value.firstOrNull { it.id == ev.boardId } ?: _currentBoard.value
-        is V2Event.State -> { _values.value = ev.values; _series.value = ev.series; persistCache() }
-        is V2Event.Patch -> {
-            val values = _values.value.toMutableMap()
-            var series: MutableMap<String, List<Double>>? = null
-            for (change in ev.changes) {
-                if (change.channel in seriesChannels) {
-                    (change.value as? JsonPrimitive)?.content?.toDoubleOrNull()?.let { pt ->
-                        val target = series ?: _series.value.toMutableMap().also { series = it }
-                        target[change.channel] = ((target[change.channel] ?: emptyList()) + pt).takeLast(V2.SERIES_CAP)
-                    }
-                }
-                values[change.channel] = change.value
-            }
-            _values.value = values; series?.let { _series.value = it }
-        }
+        is V2Event.State -> { channels.replace(ev.values, ev.series); schedulePersist() }
+        is V2Event.Patch -> channels.patch(ev.changes)
         is V2Event.ServerError -> Plog.w(TAG, "server error: ${ev.code} ${ev.message.orEmpty()}")
         is V2Event.Acked -> Unit
     }
@@ -312,9 +382,30 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val TAG = "PulpitViewModel"
+        private const val DEFAULT_PORT = 8500
         const val ASSET_TILE_DIM = 512; const val ASSET_BG_DIM = 1280
         const val BITMAP_BUDGET_BYTES = 32L * 1024 * 1024; const val ASSET_MAX_BYTES = 10L * 1024 * 1024
+        const val ASSET_MAX_ATTEMPTS = 3; const val ASSET_RETRY_BASE_MS = 30_000L
+        const val PERSIST_COALESCE_MS = 500L
     }
+}
+
+internal data class DecodePlan(val inSampleSize: Int, val inDensity: Int = 0, val inTargetDensity: Int = 0)
+
+/**
+ * Picks the largest power-of-two `inSampleSize` whose subsampled largest side stays `>= maxDim`,
+ * then uses `inDensity`/`inTargetDensity` to scale down to exact [maxDim] when needed.
+ * That avoids both the old 4 MB/14 MB unscaled decodes (e.g. 1023px icon, 2500px wallpaper)
+ * and blurry half-size decodes (e.g. 1920x1080 -> 960x540 or 600px -> 300px).
+ */
+internal fun computeDecodePlan(outWidth: Int, outHeight: Int, maxDim: Int): DecodePlan {
+    if (outWidth <= 0 || outHeight <= 0 || maxDim <= 0) return DecodePlan(1)
+    val largest = maxOf(outWidth, outHeight)
+    if (largest <= maxDim) return DecodePlan(1)
+    var sample = 1
+    while (largest / (sample * 2) >= maxDim) sample *= 2
+    val sampledLargest = largest / sample
+    return if (sampledLargest > maxDim) DecodePlan(sample, sampledLargest, maxDim) else DecodePlan(sample)
 }
 
 internal suspend fun pollPairDecisionLoop(

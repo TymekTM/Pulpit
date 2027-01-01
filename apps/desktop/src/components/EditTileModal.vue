@@ -27,7 +27,6 @@ const props = defineProps({
 });
 const emit = defineEmits(["save", "create", "delete", "close"]);
 
-refreshVmDevices();
 const isCreate = computed(() => !props.button);
 
 const form = reactive(
@@ -100,11 +99,16 @@ const actionGroups = computed(() => {
 });
 
 const obsChoices = ref({ scenes: [], sources: [], inputs: [], filters: [] });
+const localSpotifyDevices = ref([]);
+const localSpotifyPlaylists = ref([]);
+let vmLoaded = false;
+let spotifyDevicesLoaded = false;
+let spotifyPlaylistsLoaded = false;
 
 function dynamicOptions(dev) {
   if (dev === "audio") return props.audioDevices.map((d) => ({ value: d.id, label: d.name }));
-  if (dev === "spotify") return props.spotifyDevices.map((d) => ({ value: d.name, label: d.name }));
-  if (dev === "spotify-playlists") return props.spotifyPlaylists.map((p) => ({ value: p.uri, label: p.name }));
+  if (dev === "spotify") return (props.spotifyDevices.length ? props.spotifyDevices : localSpotifyDevices.value).map((d) => ({ value: d.name, label: d.name }));
+  if (dev === "spotify-playlists") return (props.spotifyPlaylists.length ? props.spotifyPlaylists : localSpotifyPlaylists.value).map((p) => ({ value: p.uri, label: p.name }));
   if (dev === "vm-strip") return vmDevicesState.value.strips;
   if (dev === "vm-bus") return vmDevicesState.value.buses;
   if (String(dev || "").startsWith("obs-")) {
@@ -231,6 +235,42 @@ function onGestureTypePicked(key, value) {
   if (!value) g.command = "";
   loadFieldsInto(fieldsShapeFor(g.type), g.command, g.fields);
 }
+
+const hasFieldDevice = (type, pred) => (catalogEntryFor(type)?.fields || []).some((f) => pred(String(f.devices || "")));
+const needsDevice = (pred) =>
+  hasFieldDevice(form.type, pred) ||
+  Object.values(gestures).some((g) => g.enabled && hasFieldDevice(g.type, pred));
+
+watch(
+  () => needsDevice((d) => d === "spotify"),
+  (need) => {
+    if (need && !spotifyDevicesLoaded && !props.spotifyDevices.length) {
+      spotifyDevicesLoaded = true;
+      api.spotifyDevices().then((d) => (localSpotifyDevices.value = Array.isArray(d) ? d : [])).catch(() => (localSpotifyDevices.value = []));
+    }
+  },
+  { immediate: true },
+);
+watch(
+  () => needsDevice((d) => d === "spotify-playlists"),
+  (need) => {
+    if (need && !spotifyPlaylistsLoaded && !props.spotifyPlaylists.length) {
+      spotifyPlaylistsLoaded = true;
+      api.spotifyPlaylists().then((p) => (localSpotifyPlaylists.value = Array.isArray(p) ? p : [])).catch(() => (localSpotifyPlaylists.value = []));
+    }
+  },
+  { immediate: true },
+);
+watch(
+  () => needsDevice((d) => d.startsWith("vm-")),
+  (need) => {
+    if (need && !vmLoaded) {
+      vmLoaded = true;
+      refreshVmDevices();
+    }
+  },
+  { immediate: true },
+);
 
 const gesturePickerGroups = computed(() => [
   { header: t("Gesture"), items: [{ value: "", label: t("Tile action (default)"), icon: "hand-pointer", color: "#4a6a8a" }] },

@@ -19,6 +19,11 @@ pub enum DbError {
     Serialize(String),
     #[error("malformed data: {0}")]
     Corrupt(String),
+    #[error(
+        "database {0} uses write-ahead logging, but its -wal/-shm files are missing and could not be created: \
+         make the data directory writable, or copy the files over from a running desktop"
+    )]
+    ReadOnlyWal(PathBuf),
 }
 pub type Result<T> = std::result::Result<T, DbError>;
 pub const MAX_BOARD_DIM: i64 = 32;
@@ -183,25 +188,85 @@ fn save_row<R: SqlRow>(conn: &Connection, row: &R, update: bool) -> Result<i64> 
     }
 }
 
+/// Connection tuning for the two writable opens. `busy_timeout` leads: moving
+/// a database into WAL takes a brief exclusive lock, so a reader in another
+/// process (the headless server) is waited out instead of failing the open.
+/// WAL then lets that read-only server keep serving while the editor writes,
+/// `synchronous=NORMAL` is its safe pairing (a crash loses nothing committed;
+/// only a power cut can drop the last transactions), and a 16 MiB page cache
+/// with in-memory temp tables keeps the multi-MB board images in RAM instead
+/// of re-reading them for every query. `:memory:` databases report their
+/// journal mode as `memory` and accept the rest unchanged.
+const RW_TUNING: &str = "PRAGMA busy_timeout=5000;\
+     PRAGMA journal_mode=WAL;\
+     PRAGMA synchronous=NORMAL;\
+     PRAGMA cache_size=-16000;\
+     PRAGMA temp_store=MEMORY;";
+/// A read-only connection keeps whatever journal mode the writer persisted
+/// in the file; it only waits out the writer's locks and caches the same way.
+const RO_TUNING: &str = "PRAGMA busy_timeout=5000;PRAGMA cache_size=-16000;";
+/// Every board read goes through `Shortcuts.board_id`; databases created
+/// before the index existed get it on open, not only on schema creation.
+const INDEX_SHORTCUTS_BOARD: &str =
+    "CREATE INDEX IF NOT EXISTS idx_shortcuts_board_id ON Shortcuts(board_id)";
+
+/// SQLite keeps the journal mode in the database header: bytes 18 and 19
+/// are both 2 only for a WAL database.
+fn is_wal_database(path: &Path) -> bool {
+    use std::io::Read as _;
+    std::fs::File::open(path)
+        .and_then(|mut f| {
+            let mut h = [0u8; 20];
+            f.read_exact(&mut h).map(|()| h)
+        })
+        .is_ok_and(|h| h[18] == 2 && h[19] == 2)
+}
+
+/// A WAL database is read through its `-wal` and `-shm` sidecars; a reader
+/// that finds them gone has to create them, which needs a writable directory.
+fn wal_sidecars_missing(path: &Path) -> bool {
+    !(sibling(path, "-wal").exists() && sibling(path, "-shm").exists())
+}
+
 #[derive(Debug)]
 pub struct Db {
     conn: Connection,
+    read_only: bool,
 }
 
 impl Db {
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
     pub fn open_read_only(path: Option<&Path>) -> Result<Db> {
         let path = path.map(Path::to_path_buf).unwrap_or_else(default_db_path);
         if !path.exists() {
             return Err(DbError::NotFound(path));
         }
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // `cache_size` reads page 1, so a database this connection cannot
+        // open properly fails here, at startup, rather than at the first query.
+        conn.execute_batch(RO_TUNING).map_err(|e| {
+            if is_wal_database(&path) && wal_sidecars_missing(&path) {
+                DbError::ReadOnlyWal(path.clone())
+            } else {
+                DbError::Sqlite(e)
+            }
+        })?;
         tracing::info!(path = %path.display(), "opened pulpitApp database (read-only)");
-        Ok(Db { conn })
+        Ok(Db {
+            conn,
+            read_only: true,
+        })
     }
     pub fn open_or_create(path: &Path) -> Result<Db> {
         let conn = Connection::open(path)?;
+        conn.execute_batch(RW_TUNING)?;
         create_schema(&conn)?;
-        Ok(Db { conn })
+        Ok(Db {
+            conn,
+            read_only: false,
+        })
     }
     pub fn open_read_write(path: Option<&Path>) -> Result<Db> {
         let path = path.map(Path::to_path_buf).unwrap_or_else(default_db_path);
@@ -218,18 +283,26 @@ impl Db {
                 OpenFlags::empty()
             };
         let conn = Connection::open_with_flags(&path, flags)?;
+        conn.execute_batch(RW_TUNING)?;
         let q = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='Boards')";
         if !conn.query_row(q, [], |r| r.get::<_, bool>(0))? {
             create_schema(&conn)?;
         }
+        conn.execute_batch(INDEX_SHORTCUTS_BOARD)?;
         tracing::info!(path = %path.display(), "opened pulpitApp database (read-write)");
-        Ok(Db { conn })
+        Ok(Db {
+            conn,
+            read_only: false,
+        })
     }
 
-    fn list<R: SqlRow>(&self, tail: &str, p: impl Params) -> Result<Vec<R>> {
-        let mut s = self.conn.prepare_cached(&select_sql::<R>(tail, false))?;
+    fn list_with<R: SqlRow>(&self, tail: &str, p: impl Params, strip: bool) -> Result<Vec<R>> {
+        let mut s = self.conn.prepare_cached(&select_sql::<R>(tail, strip))?;
         let rows = s.query_map(p, R::map)?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+    fn list<R: SqlRow>(&self, tail: &str, p: impl Params) -> Result<Vec<R>> {
+        self.list_with(tail, p, false)
     }
     fn one<R: SqlRow>(&self, tail: &str, p: impl Params, strip: bool) -> Result<Option<R>> {
         let mut s = self.conn.prepare_cached(&select_sql::<R>(tail, strip))?;
@@ -245,6 +318,31 @@ impl Db {
     }
     pub fn get_board(&self, id: i64) -> Result<Option<BoardRow>> {
         self.one("WHERE id=?1", [id], false)
+    }
+    /// `id -> name` without the `Boards.image` blobs: what a board-switch
+    /// tile's title and a delta need, at a fraction of `get_boards()`.
+    pub fn get_board_names(&self) -> Result<HashMap<i64, String>> {
+        let mut s = self.conn.prepare_cached("SELECT id,name FROM Boards")?;
+        let rows = s.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        Ok(rows
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|(id, name)| (id, name.unwrap_or_default()))
+            .collect())
+    }
+    /// `(width, height)` of one board, read with the same lenient defaults
+    /// as `BoardRow` (`NULL`, `''` or junk fall back to the 4x3 size), for
+    /// callers that only need a board's size.
+    pub fn get_board_dims(&self, id: i64) -> Result<Option<(i64, i64)>> {
+        let (rw, rh) = (col_int(4), col_int(3));
+        Ok(self
+            .conn
+            .query_row("SELECT width,height FROM Boards WHERE id=?1", [id], |r| {
+                Ok((rw(r, 0)?, rh(r, 1)?))
+            })
+            .optional()?)
     }
     pub fn get_buttons_by_board(&self, board_id: i64) -> Result<Vec<ButtonRow>> {
         self.list("WHERE board_id=?1 ORDER BY rowid", [board_id])
@@ -270,6 +368,10 @@ impl Db {
     }
     pub fn get_button_meta(&self, id: i64) -> Result<Option<ButtonRow>> {
         self.one("WHERE id=?1", [id], true)
+    }
+    /// Every button row across all boards without `img`/`img2` blobs.
+    pub fn get_all_buttons_meta(&self) -> Result<Vec<ButtonRow>> {
+        self.list_with("ORDER BY rowid", [], true)
     }
     pub fn insert_board(&self, name: &str, bg: &str, w: i64, h: i64) -> Result<i64> {
         let q = "SELECT COALESCE(MAX(COALESCE(\"order\",0)),-1)+1 FROM Boards";
@@ -410,7 +512,8 @@ fn create_schema(conn: &Connection) -> rusqlite::Result<()> {
             title_color2 text default '',position2 integer default 0,mode text default 'button',\
             x integer default null,y integer default null,w integer default 1,h integer default 1,\
             options text default null);",
-    )
+    )?;
+    conn.execute_batch(INDEX_SHORTCUTS_BOARD)
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -709,6 +812,141 @@ mod tests {
             (r.x, r.y, r.position, r.position2),
             (None, Some(1), None, 2)
         );
+    }
+
+    #[test]
+    fn wal_tuning_index_on_open_and_lightweight_board_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let pragma = |db: &Db, name: &str| -> String {
+            let v: rusqlite::types::Value = db
+                .conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                .unwrap();
+            match v {
+                rusqlite::types::Value::Text(s) => s,
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                other => format!("{other:?}"),
+            }
+        };
+        let has_index = |db: &Db| {
+            db.conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_shortcuts_board_id')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
+
+        let db = Db::open_or_create(&path).unwrap();
+        for (name, want) in [
+            ("journal_mode", "wal"),
+            ("synchronous", "1"),
+            ("busy_timeout", "5000"),
+            ("cache_size", "-16000"),
+            ("temp_store", "2"),
+        ] {
+            assert_eq!(pragma(&db, name), want, "PRAGMA {name}");
+        }
+        let mem = Db::open_or_create(Path::new(":memory:")).unwrap();
+        assert_eq!(pragma(&mem, "journal_mode"), "memory");
+        drop(mem);
+        assert!(has_index(&db));
+        db.conn
+            .execute("DROP INDEX idx_shortcuts_board_id", [])
+            .unwrap();
+        drop(db);
+
+        // A database from before the index existed gets it on open.
+        let db = Db::open_read_write(Some(&path)).unwrap();
+        assert!(has_index(&db) && pragma(&db, "journal_mode") == "wal");
+
+        let a = db.insert_board("First", "#2c3e50", 8, 5).unwrap();
+        let b = db.insert_board("Second", "#2c3e50", 4, 3).unwrap();
+        db.conn
+            .execute(
+                "UPDATE Boards SET image=?1 WHERE id=?2",
+                params![format!("data:image/png;base64,{}", "A".repeat(1 << 20)), a],
+            )
+            .unwrap();
+        db.conn
+            .execute("INSERT INTO Boards (name) VALUES (NULL)", [])
+            .unwrap();
+        let unnamed = db.conn.last_insert_rowid();
+        assert!(sibling(&path, "-wal").exists(), "writes land in the WAL");
+        let names = HashMap::from([
+            (a, "First".to_string()),
+            (b, "Second".to_string()),
+            (unnamed, String::new()),
+        ]);
+        assert_eq!(db.get_board_names().unwrap(), names);
+        assert_eq!(db.get_board_dims(a).unwrap(), Some((8, 5)));
+        assert_eq!(db.get_board_dims(b).unwrap(), Some((4, 3)));
+        assert_eq!(db.get_board_dims(999).unwrap(), None);
+        db.conn
+            .execute("UPDATE Boards SET width='',height=NULL WHERE id=?1", [a])
+            .unwrap();
+        let row_dims = db.get_board(a).unwrap().map(|r| (r.width, r.height));
+        assert_eq!(db.get_board_dims(a).unwrap(), row_dims);
+        assert_eq!(row_dims, Some((4, 3)));
+
+        // The headless server's read-only connection: same tuning limits, and
+        // it sees rows that still live only in the WAL.
+        let ro = Db::open_read_only(Some(&path)).unwrap();
+        assert_eq!(pragma(&ro, "journal_mode"), "wal");
+        assert_eq!(
+            (pragma(&ro, "busy_timeout"), pragma(&ro, "cache_size")),
+            ("5000".to_string(), "-16000".to_string())
+        );
+        assert!(has_index(&ro));
+        assert_eq!(ro.get_board_names().unwrap(), names);
+        assert_eq!(ro.get_board_dims(a).unwrap(), Some((4, 3)));
+    }
+
+    #[test]
+    fn readonly_open_explains_missing_wal_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("database.db");
+        let id = Db::open_read_write(Some(&path))
+            .unwrap()
+            .insert_board("First", "#2c3e50", 4, 3)
+            .unwrap();
+        // The last writer's clean close checkpoints and removes the sidecars.
+        assert!(is_wal_database(&path) && wal_sidecars_missing(&path));
+        let ro = Db::open_read_only(Some(&path)).unwrap();
+        assert_eq!(ro.get_board_names().unwrap()[&id], "First");
+        assert!(
+            !wal_sidecars_missing(&path),
+            "a reader with a writable directory creates them"
+        );
+        drop(ro);
+
+        // Without a writable directory a read-only connection cannot open
+        // the database at all; the error then names the fix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for suffix in ["-wal", "-shm"] {
+                std::fs::remove_file(sibling(&path, suffix)).unwrap();
+            }
+            let writable = std::fs::metadata(dir.path()).unwrap().permissions();
+            let mut sealed = writable.clone();
+            sealed.set_mode(writable.mode() & !0o222);
+            std::fs::set_permissions(dir.path(), sealed).unwrap();
+            let err = Db::open_read_only(Some(&path)).unwrap_err();
+            std::fs::set_permissions(dir.path(), writable).unwrap();
+            assert!(
+                matches!(&err, DbError::ReadOnlyWal(p) if *p == path),
+                "{err}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("-wal/-shm") && msg.contains("writable"),
+                "{msg}"
+            );
+            assert!(wal_sidecars_missing(&path));
+        }
     }
 
     #[test]

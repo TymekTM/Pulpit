@@ -56,8 +56,6 @@ const kebabOpen = ref(false);
 const editingTile = ref(null);
 const createFlow = ref(null);
 const boardModal = ref(null);
-const spotifyDevices = ref([]);
-const spotifyPlaylists = ref([]);
 const dragBoardId = ref(null);
 const dropIndex = ref(null);
 const dragSlotH = ref(0);
@@ -284,12 +282,25 @@ function onStatusUpdate(payload) {
   applyStatusUpdate(payload);
 }
 
+function syncVmState() {
+  api.getVmState().then((s) => {
+    if (s && typeof s === "object" && Object.keys(s).length) {
+      applyStatusUpdate({ app: "APP_CUSTOM_VALUE", data: s });
+    }
+  }).catch(() => {});
+}
+
 function onVisibilityChange() {
   hidden = document.hidden;
+  document.documentElement.classList.toggle("window-inactive", hidden);
   if (hidden) return;
   const buffered = pendingStatus;
   pendingStatus = {};
   for (const [app, data] of Object.entries(buffered)) applyStatusUpdate({ app, data });
+  // Re-sync pet and Voicemeeter snapshots on restore: transitions emitted while hidden
+  // were dropped by the backend, and unchanged values are replayed on WebView rebuild.
+  api.getPet().then((s) => { if (s) customValues.pet = s; }).catch(() => {});
+  syncVmState();
 }
 
 function applyStatusUpdate(payload) {
@@ -301,7 +312,8 @@ function applyStatusUpdate(payload) {
       customValues[key] = value;
     } else if (isGraphSample(value.value)) {
       const prev = customValues[key];
-      if (prev && Array.isArray(prev.values) && jsonEqual({ ...value, values: [] }, { ...prev, values: [] })) {
+      if (prev && Array.isArray(prev.values) && jsonEqual({ ...value, value: null, values: [] }, { ...prev, value: null, values: [] })) {
+        prev.value = value.value;
         prev.values.push(value.value);
         if (prev.values.length > GRAPH_SAMPLES) prev.values.shift();
       } else {
@@ -409,13 +421,6 @@ function fitScale(board, padX, padY) {
   if (!board || !canvasSize.w || !canvasSize.h) return 1;
   return clamp(Math.floor(Math.min((canvasSize.w - padX) / (board.width * CELL_W), (canvasSize.h - padY) / (board.height * ROW_H)) * 100) / 100, 0.5, 1.5);
 }
-
-watch([editingTile, createFlow], async ([edit, create]) => {
-  if (!edit && !create) return;
-  const [devices, playlists] = await Promise.all([api.spotifyDevices().catch(() => []), api.spotifyPlaylists().catch(() => [])]);
-  spotifyDevices.value = devices;
-  spotifyPlaylists.value = playlists;
-});
 
 const currentBoard = computed(() => boards.value.find((b) => b.id === currentId.value) || null);
 const boardBg = computed(() => currentBoard.value?.background || "#437072");
@@ -552,9 +557,11 @@ onMounted(async () => {
     await listen("change-board", (e) => { touchBoardId.value = e.payload; if (!touchMode.value) currentId.value = e.payload; }),
     await listen("app-status-update", (e) => onStatusUpdate(e.payload)),
   );
+  syncVmState();
   window.addEventListener("mousedown", onGlobalMousedown, true);
   window.addEventListener("keydown", onKeydown, true);
   document.addEventListener("visibilitychange", onVisibilityChange);
+  document.documentElement.classList.toggle("window-inactive", document.hidden);
   load().catch((e) => console.error("initial load failed", e)).finally(() => {
     api.takePendingTouchToggle().then((p) => { if (p) toggleTouch(); }).catch(() => {});
   });
@@ -563,6 +570,7 @@ onUnmounted(() => {
   window.removeEventListener("mousedown", onGlobalMousedown, true);
   window.removeEventListener("keydown", onKeydown, true);
   document.removeEventListener("visibilitychange", onVisibilityChange);
+  document.documentElement.classList.remove("window-inactive");
   unlisteners.forEach((f) => f());
   canvasObserver?.disconnect();
 });
@@ -609,7 +617,7 @@ function onKeydown(e) {
 
 const tileModalProps = computed(() => ({
   boards: boards.value, boardBackground: boardBg.value, knownInputs: knownInputs.value,
-  audioDevices: audioDevices.value, spotifyDevices: spotifyDevices.value, spotifyPlaylists: spotifyPlaylists.value,
+  audioDevices: audioDevices.value,
 }));
 </script>
 

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use pulpit_db::{BoardRow, ButtonRow, MAX_BOARD_DIM};
-use pulpit_legacy::{Backend, Mapper};
+use pulpit_legacy::{Backend, Mapper, TileMeta};
 use pulpit_proto::{
     background_from_legacy, Board, Interaction, Placement, StateRef, StateShape, Style, Tile,
     WidgetKind, WidgetManifest,
@@ -18,10 +18,11 @@ pub fn build_boards(
     assets: &AssetStore,
     engine: &StateEngine,
 ) -> Vec<Board> {
+    // One `Boards` read: the image blobs it carries are the expensive part.
+    let boards = backend.get_boards();
     let buttons = backend.all_buttons_by_board();
-    let names = board_names(backend);
-    backend
-        .get_boards()
+    let names = boards.iter().map(|b| (b.id, b.name.clone())).collect();
+    boards
         .iter()
         .map(|b| {
             let rows = buttons.get(&b.id).map(Vec::as_slice).unwrap_or(&[]);
@@ -31,11 +32,7 @@ pub fn build_boards(
 }
 
 pub fn board_names(backend: &dyn Backend) -> HashMap<i64, String> {
-    backend
-        .get_boards()
-        .into_iter()
-        .map(|b| (b.id, b.name))
-        .collect()
+    backend.get_board_names()
 }
 
 pub fn build_board(
@@ -104,11 +101,10 @@ pub fn build_tile(
     assets: &AssetStore,
     engine: &StateEngine,
 ) -> Tile {
-    let legacy = Mapper::new().shortcut_payload(row);
+    let meta = Mapper::new().tile_meta(row);
     let mut params = parse_options(row);
-    let (kind, interactions) =
-        widget_kind_for(row, legacy.get("app").and_then(Value::as_str), &params);
-    let state = state_ref(row, &legacy, engine);
+    let (kind, interactions) = widget_kind_for(row, meta.app.as_deref(), &params);
+    let state = state_ref(row, &meta, engine);
     let text_state = text_state_ref(row, engine);
     apply_implicit_params(row, &mut params);
     Tile {
@@ -125,7 +121,7 @@ pub fn build_tile(
             state,
             text_state,
             interactions,
-            style: Some(style(row, &legacy, names)),
+            style: Some(style(row, &meta, names)),
             web_package: None,
             asset_hash: import_opt_img(row.img.as_deref(), assets),
             asset_hash2: import_opt_img(row.img2.as_deref(), assets),
@@ -147,13 +143,21 @@ pub fn hold_repeat_config(params: &Value) -> Option<(u64, u64)> {
     (d > 0 && i > 0).then_some((d.clamp(50, 60_000), i.clamp(50, 60_000)))
 }
 
-pub fn slider_reset_value(kind: &str, params: &Value) -> Option<f64> {
+pub fn slider_reset_value(kind: &str, command: Option<&str>, params: &Value) -> Option<f64> {
     params
         .get("slider_default")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
         .or(match kind {
-            "vm-slider-strip" | "vm-slider-bus" => Some(60.0 / 72.0),
+            "vm-slider-strip" | "vm-slider-bus" => {
+                let is_zero = command
+                    .and_then(|c| serde_json::from_str::<Value>(c).ok())
+                    .and_then(|v| v.get("param")?.as_str().map(str::to_string))
+                    .is_some_and(|p| {
+                        p.eq_ignore_ascii_case("Comp") || p.eq_ignore_ascii_case("Gate")
+                    });
+                Some(if is_zero { 0.0 } else { 60.0 / 72.0 })
+            }
             "spotify-volume" | "user-volume" => Some(0.5),
             _ => None,
         })
@@ -225,7 +229,7 @@ fn widget_kind_for(
                 WidgetKind::Knob
             };
             let mut ix = vec![Interaction::Slide];
-            if slider_reset_value(&row.kind, params).is_some() {
+            if slider_reset_value(&row.kind, row.command.as_deref(), params).is_some() {
                 ix.push(Interaction::DoubleTap);
             }
             (base, ix)
@@ -300,12 +304,8 @@ pub fn gesture_action_override(params: &Value, gesture: &str) -> Option<(String,
     Some((kind.to_string(), command))
 }
 
-fn state_ref(row: &ButtonRow, legacy: &Value, engine: &StateEngine) -> Option<StateRef> {
-    let mut key = legacy
-        .get("extra")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+fn state_ref(row: &ButtonRow, meta: &TileMeta, engine: &StateEngine) -> Option<StateRef> {
+    let mut key = meta.extra.clone();
     if key.is_empty() && row.mode == "status" {
         key = row.kind.clone();
     }
@@ -365,14 +365,14 @@ fn non_zero_u8(v: i64) -> Option<u8> {
     u8::try_from(v).ok().filter(|&n| n != 0)
 }
 
-fn style(row: &ButtonRow, legacy: &Value, names: &HashMap<i64, String>) -> Style {
-    let lstr = |k| non_empty(legacy.get(k).and_then(Value::as_str));
+fn style(row: &ButtonRow, meta: &TileMeta, names: &HashMap<i64, String>) -> Style {
+    let lstr = |s: &str| non_empty(Some(s));
     Style {
-        color: lstr("color"),
-        color2: lstr("color2"),
-        icon: lstr("unicode"),
-        icon2: lstr("unicode2"),
-        icon_family: lstr("prefix"),
+        color: lstr(&meta.color),
+        color2: lstr(&meta.color2),
+        icon: lstr(&meta.unicode),
+        icon2: lstr(&meta.unicode2),
+        icon_family: lstr(&meta.prefix),
         title: tile_title(row, names),
         shape: (row.shape != 0).then(|| row.shape.to_string()),
         border_color: non_empty(row.border_color.as_deref()),
@@ -389,11 +389,17 @@ fn style(row: &ButtonRow, legacy: &Value, names: &HashMap<i64, String>) -> Style
     }
 }
 
+/// Whether `tile_title` consults the board-name map: a board-switch tile
+/// with no title of its own. Callers skip the `Boards` read for every other tile.
+pub fn needs_board_names(row: &ButtonRow) -> bool {
+    row.kind == "board" && non_empty(row.title.as_deref()).is_none()
+}
+
 fn tile_title(row: &ButtonRow, names: &HashMap<i64, String>) -> Option<String> {
     if let Some(title) = non_empty(row.title.as_deref()) {
         return Some(title);
     }
-    if row.kind != "board" {
+    if !needs_board_names(row) {
         return None;
     }
     row.command
@@ -480,7 +486,7 @@ mod tests {
         assert_eq!(allowed_interactions(&sl), vec![Slide]);
 
         assert_eq!(
-            slider_reset_value("speaker-volume", &json!({"slider_default": 0.4})),
+            slider_reset_value("speaker-volume", None, &json!({"slider_default": 0.4})),
             Some(0.4)
         );
         for junk in [
@@ -489,19 +495,58 @@ mod tests {
             json!({"slider_default": "x"}),
             json!({}),
         ] {
-            assert_eq!(slider_reset_value("spotify-volume", &junk), Some(0.5));
+            assert_eq!(slider_reset_value("spotify-volume", None, &junk), Some(0.5));
         }
         assert!(
-            (slider_reset_value("vm-slider-strip", &Value::Null).unwrap() - 60.0 / 72.0).abs()
+            (slider_reset_value("vm-slider-strip", None, &Value::Null).unwrap() - 60.0 / 72.0)
+                .abs()
                 < 1e-9
         );
         assert_eq!(
-            slider_reset_value("vm-slider-bus", &Value::Null),
+            slider_reset_value(
+                "vm-slider-strip",
+                Some(r#"{"number":0,"param":"Gain"}"#),
+                &Value::Null
+            ),
             Some(60.0 / 72.0)
         );
-        assert_eq!(slider_reset_value("user-volume", &Value::Null), Some(0.5));
-        assert_eq!(slider_reset_value("speaker-volume", &Value::Null), None);
-        assert_eq!(slider_reset_value("media-seek", &Value::Null), None);
+        assert_eq!(
+            slider_reset_value(
+                "vm-slider-strip",
+                Some(r#"{"number":0,"param":"Comp"}"#),
+                &Value::Null
+            ),
+            Some(0.0)
+        );
+        assert_eq!(
+            slider_reset_value(
+                "vm-slider-strip",
+                Some(r#"{"number":0,"param":"Gate"}"#),
+                &Value::Null
+            ),
+            Some(0.0)
+        );
+        assert_eq!(
+            slider_reset_value(
+                "vm-slider-strip",
+                Some(r#"{"number":0,"param":"Comp"}"#),
+                &json!({"slider_default": 0.3})
+            ),
+            Some(0.3)
+        );
+        assert_eq!(
+            slider_reset_value("vm-slider-bus", None, &Value::Null),
+            Some(60.0 / 72.0)
+        );
+        assert_eq!(
+            slider_reset_value("user-volume", None, &Value::Null),
+            Some(0.5)
+        );
+        assert_eq!(
+            slider_reset_value("speaker-volume", None, &Value::Null),
+            None
+        );
+        assert_eq!(slider_reset_value("media-seek", None, &Value::Null), None);
 
         assert_eq!(
             allowed_interactions(&row("vm-slider-strip", "slider", None)),

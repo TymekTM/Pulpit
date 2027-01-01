@@ -362,9 +362,16 @@ impl PushGate {
     }
 }
 
+/// Poll cadence for media push loops: `None` without a session, `Some(is_playing)` with
+/// one. A paused session only changes when someone presses something, so it backs off
+/// further than a playing one (track changes and the [`POSITION_HEARTBEAT`] ticks).
 #[cfg(any(windows, target_os = "linux"))]
-pub(crate) fn poll_interval(has_session: bool) -> Duration {
-    Duration::from_secs(if has_session { 1 } else { 10 })
+pub(crate) fn poll_interval(session: Option<bool>) -> Duration {
+    Duration::from_secs(match session {
+        None => 10,
+        Some(true) => 2,
+        Some(false) => 4,
+    })
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -647,5 +654,17 @@ mod tests {
             step(&mut gate, "Next", false, 90000, Some("b"), 75),
             (true, false)
         );
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn poll_interval_backs_off_when_paused_or_absent() {
+        assert_eq!(poll_interval(Some(true)), Duration::from_secs(2));
+        assert_eq!(poll_interval(Some(false)), Duration::from_secs(4));
+        assert_eq!(poll_interval(None), Duration::from_secs(10));
+        // Polling faster than half a heartbeat keeps the position tick on schedule.
+        assert!(poll_interval(Some(true)) <= POSITION_HEARTBEAT / 2);
+        assert!(poll_interval(Some(true)) < poll_interval(Some(false)));
+        assert!(poll_interval(Some(false)) < poll_interval(None));
     }
 }

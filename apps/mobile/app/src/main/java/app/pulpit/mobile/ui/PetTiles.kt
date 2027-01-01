@@ -16,6 +16,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import app.pulpit.mobile.proto.Tile
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.*
@@ -52,15 +55,41 @@ internal const val PET_LOW_STAT = 20
 fun petStatLow(value: Int) = value < PET_LOW_STAT
 fun petShowsZzz(pet: PetState) = petSpriteBranch(pet.stage) == "creature" && pet.activity == "sleep"
 
+/** Length of the pop-in that plays whenever the sprite's branch changes; it keeps the livelier frame rate. */
+internal const val PET_ENTER_MS = 500L
+/** Frame pacing: a settled sprite idles at a gentle pace, bouncy activities and the pop-in get more. */
+internal const val PET_FPS_IDLE = 20; internal const val PET_FPS_ACTIVE = 30
+
+/** Milliseconds between published frames for a pet in [stage]/[activity], [enterMs] after its pop-in began. */
+internal fun petFramePeriodMs(stage: String, activity: String, enterMs: Long): Long = when {
+    enterMs < PET_ENTER_MS -> 1000L / PET_FPS_ACTIVE
+    activity == "play" || activity == "eat" || activity == "pet" || stage == "hatching" -> 1000L / PET_FPS_ACTIVE
+    else -> 1000L / PET_FPS_IDLE
+}
+
 @Composable
 fun PetTile(tile: Tile, live: JsonElement?, onPress: () -> Unit, onGesture: (String) -> Unit, modifier: Modifier = Modifier) {
     val pet = parsePetState(live)
     val dead = pet.stage == "dead"
     val born = remember { System.nanoTime() }
     val frame = remember { mutableLongStateOf(born) }
-    LaunchedEffect(Unit) { while (isActive) withFrameNanos { frame.longValue = it } }
     val enteredAt = remember(petSpriteBranch(pet.stage)) { System.nanoTime() }
     val faceAt = remember(pet.mood, pet.activity == "sleep") { System.nanoTime() }
+
+    // The clock rides VSync but is published only at the pet's pace (about 20 FPS idle, 30 FPS while
+    // bouncy) instead of on every frame, and only while STARTED - a backgrounded tile stops animating.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, petSpriteBranch(pet.stage), pet.activity) {
+        val stage = pet.stage; val activity = pet.activity
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var last = 0L
+            val onFrame: (Long) -> Unit = { now ->
+                val period = petFramePeriodMs(stage, activity, (now - enteredAt) / 1_000_000) * 1_000_000
+                if (now - last >= period) { last = now; frame.longValue = now }
+            }
+            while (isActive) withFrameNanos(onFrame)
+        }
+    }
 
     BoxWithConstraints(
         modifier.fillMaxSize().pointerInput(tile.id) {

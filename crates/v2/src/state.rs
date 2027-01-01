@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use pulpit_proto::{ChannelInfo, ChannelValue, StateShape, StateSync};
 use serde_json::Value;
+use tokio::sync::Notify;
 
 pub fn ext_channel(key: &str) -> String {
     format!("ext.{key}")
@@ -44,6 +45,7 @@ fn series_point(value: &Value) -> Option<f64> {
 pub struct StateEngine {
     inner: Mutex<Inner>,
     default_cap: u32,
+    dirty_notify: Notify,
 }
 
 impl StateEngine {
@@ -51,6 +53,7 @@ impl StateEngine {
         Self {
             inner: Mutex::new(Inner::default()),
             default_cap,
+            dirty_notify: Notify::new(),
         }
     }
 
@@ -167,6 +170,8 @@ impl StateEngine {
             }
         }
         inner.dirty.insert(channel.into());
+        drop(inner);
+        self.dirty_notify.notify_one();
     }
 
     pub fn catalog(&self) -> BTreeMap<String, ChannelInfo> {
@@ -204,10 +209,38 @@ impl StateEngine {
 
     pub fn mark_dirty<'a>(&self, channels: impl IntoIterator<Item = &'a str>) {
         let mut inner = self.inner.lock().expect("state engine poisoned");
+        let mut any = false;
         for ch in channels {
             if inner.channels.contains_key(ch) {
                 inner.dirty.insert(ch.into());
+                any = true;
             }
+        }
+        drop(inner);
+        if any {
+            self.dirty_notify.notify_one();
+        }
+    }
+
+    pub fn has_dirty(&self) -> bool {
+        !self
+            .inner
+            .lock()
+            .expect("state engine poisoned")
+            .dirty
+            .is_empty()
+    }
+
+    /// Sleeps with zero wakeups until at least one channel is marked dirty.
+    pub async fn wait_dirty(&self) {
+        loop {
+            // Register the waiter before checking `dirty` so a concurrent `set()`
+            // between check and await can never lose its wakeup.
+            let notified = self.dirty_notify.notified();
+            if self.has_dirty() {
+                return;
+            }
+            notified.await;
         }
     }
 

@@ -1,6 +1,7 @@
 //! Session hub: connected devices, PRO/BASIC rooms, and polling/WS transports.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -123,11 +124,24 @@ impl Session {
 #[derive(Default)]
 pub struct Hub {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    slides: Arc<crate::slides::SlideLanes>,
+    connect_count: AtomicU64,
 }
 
 impl Hub {
     pub fn new() -> Hub {
         Hub::default()
+    }
+
+    pub(crate) fn slides(&self) -> &Arc<crate::slides::SlideLanes> {
+        &self.slides
+    }
+
+    /// Monotonic counter incremented on every legacy session creation so
+    /// stateful watchers can replay current values to newly joined or
+    /// reconnected clients even when nothing changed in the meantime.
+    pub fn connect_count(&self) -> u64 {
+        self.connect_count.load(Ordering::Relaxed)
     }
 
     pub async fn create(&self, backend: Arc<dyn Backend>, is_pro: bool) -> Arc<Session> {
@@ -141,6 +155,7 @@ impl Hub {
             transport: Mutex::new(Transport::Polling(Arc::default())),
         });
         self.sessions.lock().await.insert(sid, s.clone());
+        self.connect_count.fetch_add(1, Ordering::Relaxed);
         tracing::info!(sid = %s.sid, room = s.room(), "client connected");
         s
     }
@@ -184,8 +199,16 @@ impl Hub {
     }
 
     pub async fn broadcast(&self, event: &str, payload: Option<&str>) {
+        let targets: Vec<_> = {
+            let sessions = self.sessions.lock().await;
+            if sessions.is_empty() {
+                return;
+            }
+            sessions.values().cloned().collect()
+        };
+        // Formatted only once somebody is listening: status producers call
+        // this several times a second with no tablet in range.
         let pkt = event_packet(event, payload);
-        let targets: Vec<_> = self.sessions.lock().await.values().cloned().collect();
         for s in targets {
             s.send(pkt.clone()).await;
         }

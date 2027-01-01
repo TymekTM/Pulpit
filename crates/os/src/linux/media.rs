@@ -322,6 +322,61 @@ pub(crate) fn list_sessions() -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Drop the friendly names of bus names that vanished from the bus, so ephemeral
+/// `.instance*` Chromium / Electron players cannot grow the cache without bound.
+pub(crate) fn prune_names_cache(cache: &mut HashMap<String, String>, present: &[String]) {
+    cache.retain(|name, _| present.contains(name));
+}
+
+/// Cover art memo keyed by `(mpris:artUrl, file mtime, file len)`: the disk read in
+/// [`load_art`] and the SHA-256 in [`art_digest`] run only when the URL or file metadata
+/// changes. Failed reads (`None`) are never cached, so a cover file written a moment after
+/// the player announces its URL appears on the next poll.
+#[derive(Default)]
+struct ArtMemo {
+    key: Option<(String, Option<std::time::SystemTime>, u64)>,
+    art: Option<(Vec<u8>, &'static str)>,
+    digest: Option<String>,
+}
+
+fn art_file_stamp(url: &str) -> Option<(Option<std::time::SystemTime>, u64)> {
+    let path = percent_decode(url.strip_prefix("file://")?);
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+impl ArtMemo {
+    /// `(art, digest)` for `url`, re-reading and re-hashing only when the URL or its
+    /// underlying file stamp changed (or the previous read returned `None`).
+    fn get(&mut self, url: Option<&str>) -> (Option<&(Vec<u8>, &'static str)>, Option<&str>) {
+        let Some(u) = url else {
+            *self = Self::default();
+            return (None, None);
+        };
+        let Some((mtime, len)) = art_file_stamp(u) else {
+            *self = Self::default();
+            return (None, None);
+        };
+        let hit = self
+            .key
+            .as_ref()
+            .is_some_and(|(cu, cm, cl)| cu == u && *cm == mtime && *cl == len);
+        if !hit || self.art.is_none() {
+            match load_art(Some(u)) {
+                Some(art) => {
+                    self.digest = Some(art_digest(&art.0));
+                    self.art = Some(art);
+                    self.key = Some((u.to_string(), mtime, len));
+                }
+                None => {
+                    *self = Self::default();
+                }
+            }
+        }
+        (self.art.as_ref(), self.digest.as_deref())
+    }
+}
+
 pub(crate) fn spawn_push(
     consumers: Arc<dyn Fn() -> usize + Send + Sync + 'static>,
 ) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
@@ -329,15 +384,20 @@ pub(crate) fn spawn_push(
     std::thread::Builder::new()
         .name("mpris-push".into())
         .spawn(move || {
-            let (mut names_cache, mut gate, mut last_art) =
-                (HashMap::<String, String>::new(), PushGate::default(), None);
+            let (mut names_cache, mut memo, mut gate, mut last_art) = (
+                HashMap::<String, String>::new(),
+                ArtMemo::default(),
+                PushGate::default(),
+                None,
+            );
             loop {
                 if consumers() == 0 {
                     std::thread::sleep(Duration::from_secs(5));
                     continue;
                 }
-                let states: Vec<_> = mpris_players()
-                    .unwrap_or_default()
+                let names = mpris_players().unwrap_or_default();
+                prune_names_cache(&mut names_cache, &names);
+                let states: Vec<_> = names
                     .into_iter()
                     .map(|n| {
                         let f = names_cache
@@ -350,18 +410,23 @@ pub(crate) fn spawn_push(
                 let current = select_player(&states, None);
                 let to_send = match current {
                     Some(p) => {
-                        let art = load_art(p.art_url.as_deref());
-                        let key = art.as_ref().map(|(b, _)| art_digest(b));
+                        let (art, key) = memo.get(p.art_url.as_deref());
                         let mut snap = build_snapshot_keyed(
                             Some(&p.props),
                             Some(&p.playback),
                             Some(&p.timeline),
                             &p.friendly,
-                            key.as_deref(),
+                            key,
                         );
-                        decide_and_attach(&mut gate, &mut snap, art.as_ref(), key, &mut last_art)
-                            .send
-                            .then_some(snap)
+                        decide_and_attach(
+                            &mut gate,
+                            &mut snap,
+                            art,
+                            key.map(str::to_string),
+                            &mut last_art,
+                        )
+                        .send
+                        .then_some(snap)
                     }
                     None => {
                         let snap = build_snapshot_keyed(None, None, None, "", None);
@@ -373,7 +438,10 @@ pub(crate) fn spawn_push(
                         break;
                     }
                 }
-                std::thread::sleep(poll_interval(current.is_some()));
+                // Each tick forks `busctl` (one ListNames plus one GetAll per player), so a
+                // paused player is polled slower than a playing one and no player slowest.
+                let playing = current.is_some_and(|p| p.playback.is_playing);
+                std::thread::sleep(poll_interval(current.is_some().then_some(playing)));
             }
         })
         .expect("spawn mpris worker thread");
@@ -385,7 +453,8 @@ fn load_art(url: Option<&str>) -> Option<(Vec<u8>, &'static str)> {
     if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
         return None;
     }
-    Some((bytes.clone(), sniff_art_ext(&bytes)?))
+    let ext = sniff_art_ext(&bytes)?;
+    Some((bytes, ext))
 }
 
 pub(crate) fn percent_decode(text: &str) -> String {
@@ -559,5 +628,87 @@ mod tests {
         assert!(load_art(Some(&format!("file://{}", txt.display()))).is_none());
         let (bytes, ext) = load_art(Some(&format!("file://{}", png.display()))).unwrap();
         assert!(ext == "png" && bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
+    #[test]
+    fn art_memo_rereads_on_url_or_file_change_and_never_caches_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, late) = (
+            dir.path().join("a.png"),
+            dir.path().join("b.png"),
+            dir.path().join("late.png"),
+        );
+        let (pa, pb, pa2) = (
+            b"\x89PNG\r\n\x1a\nAAAA".to_vec(),
+            b"\x89PNG\r\n\x1a\nBBBB".to_vec(),
+            b"\x89PNG\r\n\x1a\nUPDATED-COVER".to_vec(),
+        );
+        std::fs::write(&a, &pa).unwrap();
+        std::fs::write(&b, &pb).unwrap();
+        let (ua, ub, ulate) = (
+            format!("file://{}", a.display()),
+            format!("file://{}", b.display()),
+            format!("file://{}", late.display()),
+        );
+        let mut memo = ArtMemo::default();
+        assert_eq!(memo.get(None), (None, None));
+
+        // Missing file returns None and is NOT cached: creating it afterwards loads immediately.
+        assert_eq!(memo.get(Some(&ulate)), (None, None));
+        std::fs::write(&late, &pa).unwrap();
+        assert_eq!(memo.get(Some(&ulate)).0.unwrap().0, pa);
+
+        let (art, digest) = memo.get(Some(&ua));
+        assert_eq!(
+            (art.unwrap().0.as_slice(), art.unwrap().1),
+            (pa.as_slice(), "png")
+        );
+        let digest = digest.unwrap().to_string();
+        assert_eq!(digest, art_digest(&pa));
+
+        // Unchanged URL + stamp hits memo.
+        let (art, again) = memo.get(Some(&ua));
+        assert_eq!(
+            (art.unwrap().0.as_slice(), again),
+            (pa.as_slice(), Some(digest.as_str()))
+        );
+
+        // Player overwrites the same path with a new cover: stamp changes, so memo reloads.
+        std::fs::write(&a, &pa2).unwrap();
+        let (art, d2) = memo.get(Some(&ua));
+        assert_eq!(art.unwrap().0, pa2);
+        assert_eq!(d2, Some(art_digest(&pa2).as_str()));
+
+        // Deleting the file clears memo cleanly; switching URLs works as expected.
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(memo.get(Some(&ua)), (None, None));
+        assert_eq!(memo.get(Some(&ub)).0.unwrap().0, pb);
+        assert_eq!(memo.get(None), (None, None));
+    }
+
+    #[test]
+    fn names_cache_pruning_drops_vanished_bus_names() {
+        let mut cache: HashMap<String, String> = [
+            ("org.mpris.MediaPlayer2.spotify", "Spotify"),
+            ("org.mpris.MediaPlayer2.firefox.instance_1", "Firefox"),
+            ("org.mpris.MediaPlayer2.vlc", "VLC"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let keep = [
+            "org.mpris.MediaPlayer2.spotify",
+            "org.mpris.MediaPlayer2.vlc",
+        ]
+        .map(String::from);
+        prune_names_cache(&mut cache, &keep);
+        assert_eq!(cache.len(), 2, "{cache:?}");
+        assert_eq!(cache.get("org.mpris.MediaPlayer2.firefox.instance_1"), None);
+        let before = cache.clone();
+        prune_names_cache(&mut cache, &keep);
+        assert_eq!(cache, before, "pruning with every name present is a no-op");
+
+        prune_names_cache(&mut cache, &[]);
+        assert!(cache.is_empty());
     }
 }

@@ -322,3 +322,64 @@ fn spotify_and_untitled_board_tiles_agree() {
     assert_eq!(style_of(&check("board", "not json", None).1).title, None);
     assert_eq!(style_of(&check("url", "https://x.co", None).1).title, None);
 }
+
+#[test]
+fn voicemeeter_toggles_and_sliders_agree() {
+    use Interaction::*;
+
+    for (kind, cmd, want_key) in [
+        (
+            "vm-toggle-strip",
+            r#"{"number":0,"param":"Mute"}"#,
+            "vm-strip-0-Mute",
+        ),
+        (
+            "vm-toggle-bus",
+            r#"{"number":2,"param":"EQ.on"}"#,
+            "vm-bus-2-EQ.on",
+        ),
+    ] {
+        let (leg, tile) = both(&row(kind, "button", Some(cmd)));
+        assert_eq!(leg["app"], "custom-value");
+        assert_eq!(leg["extra"], want_key);
+        assert_eq!(tile.manifest.kind, WidgetKind::Toggle);
+        assert_eq!(tile.manifest.interactions, vec![Tap]);
+        let st = tile.manifest.state.as_ref().expect("toggle state");
+        assert_eq!(st.channel, format!("ext.{want_key}"));
+        assert_eq!(st.shape, StateShape::Scalar);
+    }
+
+    for (kind, cmd, want_key) in [
+        (
+            "vm-slider-strip",
+            r#"{"number":1,"param":"Gain"}"#,
+            "vm-strip-1-Gain",
+        ),
+        (
+            "vm-slider-bus",
+            r#"{"number":0,"param":"Gain"}"#,
+            "vm-bus-0-Gain",
+        ),
+    ] {
+        let (leg, tile) = both(&row(kind, "slider", Some(cmd)));
+        assert_eq!(leg["mode"], "slider");
+        assert_eq!(leg["extra"], want_key);
+        assert_eq!(tile.manifest.kind, WidgetKind::Slider);
+        assert_eq!(tile.manifest.interactions, vec![Slide, DoubleTap]);
+        let st = tile.manifest.state.as_ref().expect("slider state");
+        assert_eq!(st.channel, format!("ext.{want_key}"));
+        assert_eq!(st.shape, StateShape::Scalar);
+    }
+
+    // Unconfigured Voicemeeter tiles do not bind a bogus channel.
+    for (kind, mode) in [
+        ("vm-toggle-strip", "button"),
+        ("vm-toggle-bus", "button"),
+        ("vm-slider-strip", "slider"),
+        ("vm-slider-bus", "slider"),
+    ] {
+        let (leg, tile) = both(&row(kind, mode, None));
+        assert_eq!(leg["extra"], "");
+        assert!(tile.manifest.state.is_none());
+    }
+}

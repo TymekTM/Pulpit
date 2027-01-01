@@ -53,26 +53,33 @@ pub fn screenshot_to_dir(dir: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(&target)
         .map_err(|e| OsError::Failed(format!("screenshot dir {}: {e}", target.display())))?;
     let path = unique_screenshot_path(&target, chrono::Utc::now());
-    let rgba = grab_screen_rgba()?;
-    write_png_atomic(&path, &rgba)?;
+    write_screen_png(&path)?;
     Ok(path)
 }
 
-fn write_png_atomic(path: &Path, rgba: &image::RgbaImage) -> Result<()> {
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".partial");
-    let tmp = PathBuf::from(tmp_name);
-    let res = image::save_buffer_with_format(
-        &tmp,
-        rgba.as_raw(),
-        rgba.width(),
-        rgba.height(),
-        image::ColorType::Rgba8,
-        image::ImageFormat::Png,
-    )
-    .map_err(|e| OsError::Failed(format!("png write {}: {e}", tmp.display())))
-    .and_then(|()| {
-        std::fs::rename(&tmp, path).map_err(|e| {
+/// Linux capture tools (`grim`, ImageMagick `import`) already emit PNG, so their bytes are
+/// published as-is instead of decoding every pixel to RGBA only to re-encode the same image.
+#[cfg(target_os = "linux")]
+fn write_screen_png(path: &Path) -> Result<()> {
+    crate::linux::capture::write_screen_png(path)
+}
+
+/// Elsewhere the pixels come from a GDI blit and are encoded here.
+#[cfg(not(target_os = "linux"))]
+fn write_screen_png(path: &Path) -> Result<()> {
+    write_png_atomic(path, &grab_screen_rgba()?)
+}
+
+fn partial_path(path: &Path) -> PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".partial");
+    PathBuf::from(tmp)
+}
+
+/// Land `tmp` on `path` by rename when `res` succeeded; drop the partial file otherwise.
+fn publish_partial(tmp: &Path, path: &Path, res: Result<()>) -> Result<()> {
+    let res = res.and_then(|()| {
+        std::fs::rename(tmp, path).map_err(|e| {
             OsError::Failed(format!(
                 "png rename {} -> {}: {e}",
                 tmp.display(),
@@ -81,9 +88,34 @@ fn write_png_atomic(path: &Path, rgba: &image::RgbaImage) -> Result<()> {
         })
     });
     if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp);
     }
     res
+}
+
+/// Encode `rgba` to PNG at `path` through a `.partial` sibling.
+#[cfg(any(not(target_os = "linux"), test))]
+fn write_png_atomic(path: &Path, rgba: &image::RgbaImage) -> Result<()> {
+    let tmp = partial_path(path);
+    let res = image::save_buffer_with_format(
+        &tmp,
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| OsError::Failed(format!("png write {}: {e}", tmp.display())));
+    publish_partial(&tmp, path, res)
+}
+
+/// [`write_png_atomic`] for bytes that are already PNG.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn write_png_bytes_atomic(path: &Path, png: &[u8]) -> Result<()> {
+    let tmp = partial_path(path);
+    let res = std::fs::write(&tmp, png)
+        .map_err(|e| OsError::Failed(format!("png write {}: {e}", tmp.display())));
+    publish_partial(&tmp, path, res)
 }
 
 #[cfg(windows)]
@@ -136,16 +168,12 @@ fn grab_screen_rgba() -> Result<image::RgbaImage> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn grab_screen_rgba() -> Result<image::RgbaImage> {
-    crate::linux::capture::grab_screen_rgba()
-}
 #[cfg(not(any(windows, target_os = "linux")))]
 fn grab_screen_rgba() -> Result<image::RgbaImage> {
     Err(OsError::Unsupported("screen capture"))
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -169,5 +197,20 @@ mod tests {
         assert!(!Path::new(&partial).exists());
         let gone = dir.path().join("removed/Pulpit_x.png");
         assert!(write_png_atomic(&gone, &rgba).is_err() && !gone.exists());
+    }
+
+    #[test]
+    fn pre_encoded_png_bytes_are_published_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("Pulpit_20260922000001.png");
+        let png = b"\x89PNG\r\n\x1a\nalready-encoded";
+        write_png_bytes_atomic(&out, png).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), png);
+        let mut partial = out.into_os_string();
+        partial.push(".partial");
+        assert!(!Path::new(&partial).exists());
+
+        let gone = dir.path().join("removed/Pulpit_x.png");
+        assert!(write_png_bytes_atomic(&gone, png).is_err() && !gone.exists());
     }
 }
