@@ -4,6 +4,8 @@ import app.pulpit.mobile.R
 import app.pulpit.mobile.net.ConnState
 import app.pulpit.mobile.proto.Board
 import app.pulpit.mobile.proto.BoardOp
+import app.pulpit.mobile.proto.ChannelInfo
+import app.pulpit.mobile.proto.V2
 import kotlinx.coroutines.flow.MutableStateFlow
 
 const val LINK_STANDBY_MS = 3 * 60_000L
@@ -30,6 +32,20 @@ fun linkStatus(conn: ConnState, host: String) = when (conn) {
 
 fun closesLinkOnBackground(keepAlive: Boolean, refused: Boolean, pairingInFlight: Boolean) =
     !(keepAlive && !refused && !pairingInFlight)
+
+/**
+ * The welcome catalog is the only time the desktop describes its channels. A
+ * client that reached it before its producers pushed gets entries without
+ * graph labels, so what the previous session cached fills those gaps; shape
+ * and cap always come from the server and channels it dropped stay dropped.
+ */
+fun mergeChannelMeta(server: Map<String, ChannelInfo>, cached: Map<String, ChannelInfo>): Map<String, ChannelInfo> =
+    server.mapValues { (name, info) ->
+        cached[name]?.let { c -> info.copy(title = info.title ?: c.title, suffix = info.suffix ?: c.suffix, max = info.max ?: c.max) } ?: info
+    }
+
+/** Names of the catalog entries whose patches append to a series rather than replace a value. */
+fun seriesChannelsOf(catalog: Map<String, ChannelInfo>): Set<String> = catalog.filterValues { it.shape == V2.SHAPE_SERIES }.keys
 
 internal fun applyBoardOps(boards: List<Board>, ops: List<BoardOp>): List<Board> {
     val result = boards.toMutableList()

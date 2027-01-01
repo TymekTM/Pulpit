@@ -77,15 +77,20 @@ impl StateEngine {
                     },
                 );
             }
-            Some((old, ..)) => {
+            // Display metadata belongs to the producer, not to the tile. The
+            // usual shape change is a `set` that landed before the first
+            // `register` (unseen channels default to scalar), so only the
+            // stored value migrates - stripping the labels here would send
+            // the first client a welcome catalog its graphs cannot scale.
+            Some((old, title, suffix, max)) => {
                 inner.channels.insert(
                     channel.into(),
                     ChannelMeta {
                         shape,
                         cap,
-                        title: None,
-                        suffix: None,
-                        max: None,
+                        title,
+                        suffix,
+                        max,
                     },
                 );
                 tracing::debug!(channel, from = ?old, to = ?shape, "channel shape changed, migrating value");
@@ -260,6 +265,26 @@ impl StateEngine {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn shape_change_keeps_display_metadata() {
+        // A producer that pushes before the first client triggers `register`
+        // lands its reading on the default scalar channel. The tile's
+        // `register` arrives right before the welcome catalog is built and
+        // must only migrate the stored value, not strip the graph labels.
+        let e = StateEngine::new(120);
+        e.set(
+            "ext.si-load-cpu",
+            json!({"title": "CPU Load", "value": "12", "suffix": "%", "max": 100}),
+        );
+        assert_eq!(e.catalog()["ext.si-load-cpu"].shape, StateShape::Scalar);
+        e.register("ext.si-load-cpu", StateShape::Series, None);
+        let ch = &e.catalog()["ext.si-load-cpu"];
+        assert_eq!(
+            (ch.shape, ch.title.as_deref(), ch.suffix.as_deref(), ch.max),
+            (StateShape::Series, Some("CPU Load"), Some("%"), Some(100.0))
+        );
+    }
 
     #[test]
     fn series_max_reaches_the_catalog_and_null_readings_are_skipped() {

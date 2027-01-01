@@ -144,6 +144,7 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
         Plog.i(TAG, "offline cache: ${snap.boards.size} boards restored")
         _boards.value = snap.boards.sortedBy { it.order }; _currentBoard.value = _boards.value.firstOrNull()
         channels.replace(snap.values, snap.series)
+        _channelMeta.value = snap.channels; channels.seriesChannels = seriesChannelsOf(snap.channels)
     }
 
     /** At most one write per [PERSIST_COALESCE_MS], always carrying the latest state. */
@@ -158,7 +159,7 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun persistCache() {
         if (_boards.value.isEmpty()) return
-        val payload = CachePayload(_boards.value, channels.valueSnapshot(), channels.seriesSnapshot())
+        val payload = CachePayload(_boards.value, channels.valueSnapshot(), channels.seriesSnapshot(), _channelMeta.value)
         scope.launch(Dispatchers.IO) { cache.save(payload) }
     }
 
@@ -283,7 +284,7 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
         disconnect(); cache.clear()
         persistJob?.cancel(); persistJob = null; persistPending = false
         _boards.value = emptyList(); _currentBoard.value = null
-        channels.clear(); _channelMeta.value = emptyMap()
+        channels.clear(); channels.seriesChannels = emptySet(); _channelMeta.value = emptyMap()
         bitmapLru.clear(); _bitmaps.value = emptyMap(); assetFetches.clear()
     }
 
@@ -329,8 +330,8 @@ class PulpitViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun handleEvent(ev: V2Event) = when (ev) {
         is V2Event.WelcomeReady -> {
-            channels.seriesChannels = ev.welcome.channels.filterValues { it.shape == V2.SHAPE_SERIES }.keys
-            _channelMeta.value = ev.welcome.channels
+            val catalog = mergeChannelMeta(ev.welcome.channels, _channelMeta.value)
+            channels.seriesChannels = seriesChannelsOf(catalog); _channelMeta.value = catalog
             _assetEpoch.value++ // every displayed asset re-runs ensureAsset: the failed ones get a fresh attempt
             ev.issuedToken?.let { Plog.i(TAG, "paired, storing device token"); saveConfig(_config.value.copy(token = it)); keepAlive(true) }
             _deviceName.value = ev.welcome.device.name; pendingPairCode = null
