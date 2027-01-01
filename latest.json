@@ -1,7 +1,7 @@
 {
-  "sha256": "f71574563f0ca8f0b54ce4f2597320871f5a238ccedbfa4a128591851927d33b",
-  "version": "1.12.0",
-  "url": "https://github.com/TymekTM/Pulpit/releases/download/v1.12.0/pulpit-desktop-1.12.0.exe",
-  "apk_sha256": "96088fcde2b361ecc2f5743702a1b9293f026427e781337748506f4fad4b4e68",
-  "apk_url": "https://github.com/TymekTM/Pulpit/releases/download/v1.12.0/pulpit-1.12.0.apk"
+  "sha256": "b5fe234099f5380f06359a13c8c47379dcdee657c13a3475c5ac5ed509f453ca",
+  "version": "1.13.0",
+  "url": "https://github.com/TymekTM/Pulpit/releases/download/v1.13.0/pulpit-desktop-1.13.0.exe",
+  "apk_sha256": "04ec2260d8a9134063ada90e56a21f81f7d2beb580a90091aaab247595d0a6cf",
+  "apk_url": "https://github.com/TymekTM/Pulpit/releases/download/v1.13.0/pulpit-1.13.0.apk"
 }
